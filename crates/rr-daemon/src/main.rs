@@ -15,6 +15,7 @@
 mod advertise;
 mod auth;
 mod bridge;
+mod buildinfo;
 mod cad;
 mod config;
 mod coverage;

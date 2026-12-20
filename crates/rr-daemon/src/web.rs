@@ -678,7 +678,11 @@ async fn index(
         .collect();
     let body = serde_json::to_vec(&json!({
         "name": "rustrepeater",
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::buildinfo::VERSION,
+        // The same build facts `/api/status` answers — the index is the first
+        // thing a machine client reads, so it says which build this is too.
+        "commit": crate::buildinfo::COMMIT,
+        "tag": crate::buildinfo::TAG,
         "radio": api.shared.radio,
         "mode": if api.shared.is_survey() {
             "survey"

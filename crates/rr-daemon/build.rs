@@ -1,11 +1,21 @@
-//! Copy the built dashboard (`ui/dist`) into `OUT_DIR/dist` so the binary can
-//! embed it. A build with no `ui/dist` — a fresh clone, or a CI job set up for
-//! the Rust tests only — writes a placeholder instead, so the daemon always
-//! builds and `GET /` still answers (with instructions to build the UI).
+//! Two jobs, both about what the binary *is*:
+//!
+//! 1. Copy the built dashboard (`ui/dist`) into `OUT_DIR/dist` so the binary can
+//!    embed it. A build with no `ui/dist` — a fresh clone, or a CI job set up for
+//!    the Rust tests only — writes a placeholder instead, so the daemon always
+//!    builds and `GET /` still answers (with instructions to build the UI).
+//! 2. Stamp the build identity (`src/buildinfo.rs`): the commit this tree was
+//!    at, and the release tag when that commit is tagged. Precedence is
+//!    **env, then git, then unknown** — a container build has no `.git` in its
+//!    context (`.dockerignore` keeps the repository's history out), so the
+//!    Dockerfile passes `RR_BUILD_COMMIT`/`RR_BUILD_TAG` as build args; a
+//!    dev-host build reads them from the checkout itself. Unknown is a `null`
+//!    on the wire and a `cargo:warning` in the build log — never a guess.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn main() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -28,6 +38,76 @@ fn main() {
         "cargo:rerun-if-changed={}",
         src.join("index.html").to_string_lossy()
     );
+
+    stamp_build_identity(&manifest);
+}
+
+/// Bake the commit and release tag into the binary. The env vars win so a
+/// container or CI build can stamp the tree it checked out even though the
+/// docker context carries no `.git`; git fills in for a build from a checkout;
+/// silence is recorded as silence (`buildinfo` answers `None`, the pages drop
+/// the clause) and the build log says so while there is still someone reading
+/// it.
+fn stamp_build_identity(manifest: &Path) {
+    let commit = env_stamp("RR_BUILD_COMMIT")
+        .or_else(|| git(manifest, &["rev-parse", "HEAD"]).map(|h| h.chars().take(7).collect()));
+    // `--exact-match` is the whole release rule: the tag only answers when the
+    // built commit *is* the tag. A package version is a declaration; a tag is
+    // a release someone cut, and only that earns the word.
+    let tag = env_stamp("RR_BUILD_TAG")
+        .or_else(|| git(manifest, &["describe", "--tags", "--exact-match", "HEAD"]));
+
+    match &commit {
+        Some(c) => println!("cargo:rustc-env=RR_BUILD_COMMIT={c}"),
+        None => println!(
+            "cargo:warning=rustrepeater: this build recorded no commit — /api/status answers \
+             `commit: null` and the dashboard shows the version alone. Container/CI builds: pass \
+             --build-arg RR_BUILD_COMMIT=$(git rev-parse --short=7 HEAD). Dev builds: build from \
+             a git checkout."
+        ),
+    }
+    if let Some(t) = &tag {
+        println!("cargo:rustc-env=RR_BUILD_TAG={t}");
+    }
+
+    // The env stamps are inputs like any watched file: without this, cargo
+    // keeps the previous run's baked values when the var moves and the script
+    // is not otherwise re-run — a container rebuild over the same target dir
+    // would carry the last build's commit.
+    println!("cargo:rerun-if-env-changed=RR_BUILD_COMMIT");
+    println!("cargo:rerun-if-env-changed=RR_BUILD_TAG");
+
+    // The reflog is the one file every move of HEAD touches — checkout, commit,
+    // reset, merge — and nothing else does (`git status` leaves it alone), so
+    // this is the watch that keeps a cached stamp honest without rebuilding on
+    // every command. A tree with no `.git` (a container context, an export) has
+    // no such file; cargo then re-runs this script every build, which is the
+    // safe direction: the stamp is never stale, only re-derived.
+    println!("cargo:rerun-if-changed=../../.git/logs/HEAD");
+}
+
+/// An env stamp, trimmed; empty is not a stamp.
+fn env_stamp(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// One `git` query against `dir`, or nothing: a missing git, a missing repo and
+/// a failing query are all the same answer here — the build cannot know.
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (!s.is_empty()).then_some(s)
 }
 
 /// Served when the SPA was never built. Kept in `OUT_DIR` so the binary still

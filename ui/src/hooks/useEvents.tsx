@@ -15,6 +15,11 @@ export type ConnStatus = "connecting" | "live" | "offline";
 
 export interface Hello {
   version?: string;
+  /** The build facts `/api/status` answers, on the handshake too: a client
+   * that stays connected across a daemon restart reads the new build from
+   * the new hello. Absent on a daemon older than the field. */
+  commit?: string | null;
+  tag?: string | null;
   radio?: string;
   mode?: string;
   filter?: string[];

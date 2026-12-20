@@ -3444,7 +3444,14 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             json!({
                 "ok": true,
                 "data": {
-                    "version": env!("CARGO_PKG_VERSION"),
+                    "version": crate::buildinfo::VERSION,
+                    // The build's own facts, baked in at compile time: the
+                    // commit this binary was built from, and the release tag
+                    // when that commit is tagged. `null` is unknown, never
+                    // "none" — a container build with no stamp recorded says
+                    // so here instead of guessing (see `buildinfo`).
+                    "commit": crate::buildinfo::COMMIT,
+                    "tag": crate::buildinfo::TAG,
                     // The clock every countdown on a page is measured against. The
                     // daemon's `next_epoch` values are Unix seconds and a browser's
                     // clock is not guaranteed to agree with this host's, so a
@@ -4496,6 +4503,22 @@ mod tests {
         assert_eq!(v["data"]["slots"][0]["tx_ms"], 1937);
         assert_eq!(v["data"]["slots"][0]["active"], true);
         assert_eq!(v["data"]["duty"]["used_ms"], 1937);
+        // The build facts are always on the wire — a string when the build
+        // recorded them, `null` when it did not — so a page can tell "unknown"
+        // from a field this daemon never answered. What the values *are*
+        // depends on how the test binary was built, which is not this test's
+        // fact; the shape is.
+        assert!(v["data"]["version"].is_string());
+        assert!(
+            v["data"]["commit"].is_string() || v["data"]["commit"].is_null(),
+            "commit: {}",
+            v["data"]["commit"]
+        );
+        assert!(
+            v["data"]["tag"].is_string() || v["data"]["tag"].is_null(),
+            "tag: {}",
+            v["data"]["tag"]
+        );
     }
 
     #[test]

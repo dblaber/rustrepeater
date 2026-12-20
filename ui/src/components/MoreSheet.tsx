@@ -6,7 +6,9 @@ import { RunControls } from "./RunControls";
 import { InstallApp, Logout } from "./InstallApp";
 import { ThemePicker } from "./ThemePicker";
 import { useAuth } from "../context/AuthContext";
+import { useEvents } from "../hooks/useEvents";
 import { useMedia } from "../hooks/useMedia";
+import { buildLine } from "../format";
 
 /**
  * The phone's More sheet: every section, the run controls and the two app-only
@@ -38,6 +40,10 @@ export function MoreSheet({
   onClose: () => void;
 }) {
   const auth = useAuth();
+  // The daemon's version and build, read from the stream's hello — the same
+  // source the desk sidebar's foot uses, so the two never disagree.
+  const { hello } = useEvents();
+  const buildLabel = hello ? buildLine(hello) : "";
   // The sheet is rendered at desk width but never visible there; its run card
   // would be a second poller of `/api/status` for a card the sidebar already
   // shows. Mount it for the width it is for; the CSS keeps it out of sight.
@@ -106,6 +112,11 @@ export function MoreSheet({
           <InstallApp variant="sheet" />
           <div className="sheet-foot">
             <Logout auth={auth} />
+            {buildLabel ? (
+              <div className="version" title="This daemon's version and build">
+                {buildLabel}
+              </div>
+            ) : null}
           </div>
         </div>
       </div>

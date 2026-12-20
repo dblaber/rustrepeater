@@ -716,6 +716,16 @@ export type RunMode = "run" | "monitor" | "survey";
 
 export interface Status {
   version: string;
+  /** Short hash of the commit this binary was built from, stamped at build
+   * time. `null` — and absent on a daemon older than the field — is
+   * **unknown, never "no commit"**: the build could not record one (a
+   * container context with no git and no build arg), it is not a statement
+   * that the binary has no commit. */
+  commit?: string | null;
+  /** The release tag, present only when the built commit is *tagged*; `null`
+   * means this build is not a tagged release, whatever `version` says.
+   * Absent on a daemon older than the field. */
+  tag?: string | null;
   radio: string;
   /** Absent from a daemon older than it — a page must not read a missing mode
    * as `run`. */

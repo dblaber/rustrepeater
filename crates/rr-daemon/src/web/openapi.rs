@@ -89,6 +89,8 @@ pub fn doc(claims: &[Credential]) -> Value {
                 "type": "object",
                 "properties": {
                     "version": {"type": "string"},
+                    "commit": {"type": ["string", "null"], "description": "Short hash of the commit this binary was built from. Null when the build recorded none — unknown, never \"no commit\"."},
+                    "tag": {"type": ["string", "null"], "description": "The release tag, present only when the built commit is tagged; null means this build is not a tagged release."},
                     "radio": {"type": "string"},
                     "monitor": {"type": "boolean", "description": "True when this run is RX-only."},
                     "survey": {"type": "boolean", "description": "True when this run is the passive survey (`[survey]`): it transmits nothing and `GET /api/scan` answers its grid."},

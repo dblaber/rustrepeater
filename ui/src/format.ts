@@ -7,6 +7,21 @@ export function protocolLabel(protocol: string | null | undefined): string {
   return protocol ?? "unknown";
 }
 
+/**
+ * One line naming a daemon's build: the release tag when the built commit is
+ * tagged, the package version otherwise, and the commit itself when the build
+ * recorded one. Nulls are dropped, never printed — an empty clause would read
+ * as a fact ("undefined · a181fee") this codebase does not have.
+ */
+export function buildLine(b: {
+  version?: string | null;
+  tag?: string | null;
+  commit?: string | null;
+}): string {
+  const head = b.tag || b.version || "";
+  return [head, b.commit].filter(Boolean).join(" · ");
+}
+
 export function freqMHz(hz: number): string {
   return (hz / 1e6).toFixed(3);
 }

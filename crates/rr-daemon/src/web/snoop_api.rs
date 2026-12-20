@@ -152,7 +152,10 @@ async fn pipe(
             "kind": "hello",
             "stream": "snoop",
             "seq": 0,
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": crate::buildinfo::VERSION,
+            // The same build facts the events hello and `/api/status` carry.
+            "commit": crate::buildinfo::COMMIT,
+            "tag": crate::buildinfo::TAG,
             "radio": api.shared.radio,
             "mode": if api.shared.is_survey() {
                 "survey"
