@@ -681,8 +681,8 @@ async fn index(
         "version": crate::buildinfo::VERSION,
         // The same build facts `/api/status` answers — the index is the first
         // thing a machine client reads, so it says which build this is too.
-        "commit": crate::buildinfo::COMMIT,
-        "tag": crate::buildinfo::TAG,
+        "commit": crate::buildinfo::commit(),
+        "tag": crate::buildinfo::tag(),
         "radio": api.shared.radio,
         "mode": if api.shared.is_survey() {
             "survey"

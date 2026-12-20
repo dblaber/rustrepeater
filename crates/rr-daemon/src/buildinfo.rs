@@ -21,12 +21,25 @@
 /// The package version, as declared in `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// `option_env!` reads the *compiler's* environment, and a container build
+/// that passed an empty `RR_BUILD_TAG` build arg leaves an empty string
+/// there that `build.rs`'s own filtering — which decides the git fallback —
+/// never sees. Empty is therefore filtered here, once, for every reader, so
+/// the wire answer is a string or `null` and never `""`.
+fn stamped(v: Option<&'static str>) -> Option<&'static str> {
+    v.map(str::trim).filter(|s| !s.is_empty())
+}
+
 /// Short hash of the commit this binary was built from; `None` when the build
 /// recorded none. Serialises to `null`, which readers must call unknown.
-pub const COMMIT: Option<&str> = option_env!("RR_BUILD_COMMIT");
+pub fn commit() -> Option<&'static str> {
+    stamped(option_env!("RR_BUILD_COMMIT"))
+}
 
 /// The release tag, present only when the built commit is tagged.
-pub const TAG: Option<&str> = option_env!("RR_BUILD_TAG");
+pub fn tag() -> Option<&'static str> {
+    stamped(option_env!("RR_BUILD_TAG"))
+}
 
 #[cfg(test)]
 mod tests {
@@ -41,12 +54,23 @@ mod tests {
 
     /// Whatever the build recorded, the two facts serialise the way the pages
     /// read them: a string, or JSON `null` — never an empty string, which a
-    /// page could not tell from "no answer". (`build.rs` filters empties
-    /// before baking; this pins the read side of that contract.)
+    /// page could not tell from "no answer". `build.rs` filters empties
+    /// before baking and `stamped` filters them again at the read (the
+    /// compiler's environment can carry an empty one the build script never
+    /// saw); this pins the read side of that contract.
     #[test]
     fn the_build_facts_are_a_string_or_null_and_never_empty() {
-        for v in [COMMIT, TAG] {
+        for v in [commit(), tag()] {
             assert!(v.is_none_or(|s| !s.trim().is_empty()), "{v:?}");
         }
+    }
+
+    /// The filter itself: blank is unknown, a stamp is a stamp.
+    #[test]
+    fn blank_stamps_are_unknown_not_empty_strings() {
+        assert_eq!(stamped(Some("")), None);
+        assert_eq!(stamped(Some("  \t")), None);
+        assert_eq!(stamped(Some("v0.1.0")), Some("v0.1.0"));
+        assert_eq!(stamped(None), None);
     }
 }
