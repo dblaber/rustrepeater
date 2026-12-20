@@ -21,7 +21,7 @@ import {
   type Status,
 } from "../api";
 import { useAuth } from "../context/AuthContext";
-import { dutyPct, formatNumber, ms, period, uptime } from "../format";
+import { buildLine, dutyPct, formatNumber, ms, period, uptime } from "../format";
 import { useNow } from "../hooks/useNow";
 
 function Row({ label, hint }: { label: string; hint?: string }) {
@@ -316,7 +316,7 @@ export function Dashboard() {
         />
       </div>
 
-      <Policy effective={effective} bus={data.mqtt} link={data.radio_link} now={clock} />
+      <Policy effective={effective} bus={data.mqtt} link={data.radio_link} now={clock} build={data} />
       <PhyFailureDialog open={phyOpen} onClose={closePhy} />
     </>
   );
@@ -337,11 +337,15 @@ function Policy({
   bus,
   link,
   now,
+  build,
 }: {
   effective: Effective | null;
   bus: { meshtastic: BusView; meshcore: BusView } | undefined;
   link?: RadioLink;
   now: number;
+  /** What the binary itself is — version, build commit, release tag — read
+   * from the same `/api/status` poll the rest of this page uses. */
+  build: Pick<Status, "version" | "commit" | "tag">;
 }) {
   if (!effective) return null;
   const relay = effective.mc_relay;
@@ -486,6 +490,22 @@ function Policy({
               note={`state ${effective.state_path}${
                 effective.monitor_only ? " · receive-only mode: transmissions refused" : ""
               }`}
+            />
+            {/* The binary's own identity, baked in at build time: the tag when
+                the built commit is a release, the version otherwise, and the
+                commit whenever the build recorded one. A build that recorded
+                no commit says so — the row is never blank, because a blank
+                reads as "not answered" rather than "unknown". */}
+            <Fact
+              k="Build"
+              v={buildLine(build)}
+              note={
+                build.tag
+                  ? "release build — the commit is tagged"
+                  : build.commit
+                    ? "the commit this binary was built from"
+                    : "no commit recorded in this build"
+              }
             />
           </tbody>
         </table>

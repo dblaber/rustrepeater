@@ -80,7 +80,13 @@ async fn pipe(
         json!({
             "kind": "hello",
             "seq": 0,
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": crate::buildinfo::VERSION,
+            // The build facts travel with the handshake: a client that stays
+            // connected across a daemon restart (a config write execs the same
+            // binary) reads the new build from the new hello, and two dev
+            // builds of one package version are told apart by the commit.
+            "commit": crate::buildinfo::COMMIT,
+            "tag": crate::buildinfo::TAG,
             "radio": api.shared.radio,
             "mode": if api.shared.is_survey() {
                 "survey"

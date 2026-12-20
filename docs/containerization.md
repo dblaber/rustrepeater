@@ -822,7 +822,15 @@ bench's hostname and `<checkout>` the repo's directory on it:
 #    Do not run two of these at once: same Dockerfile, same BuildKit vertices, so
 #    killing one client cancels the other's solve and a cancelled build can still
 #    leave its shell reporting exit 0. Check the image exists before shipping it.
-docker build --platform linux/arm64 -t rustrepeater:arm64-$(date +%Y%m%d) .
+#    The two build args stamp the build identity into the binary — the commit
+#    the dashboard and `/api/status` report — because `.dockerignore` keeps
+#    `.git` out of the context. The tag arg failing on an untagged HEAD is the
+#    normal case, hence the `2>/dev/null`; without them the build logs a
+#    `cargo:warning` and answers `commit: null`.
+docker build --platform linux/arm64 \
+  --build-arg RR_BUILD_COMMIT=$(git rev-parse --short=7 HEAD) \
+  --build-arg RR_BUILD_TAG=$(git describe --tags --exact-match HEAD 2>/dev/null) \
+  -t rustrepeater:arm64-$(date +%Y%m%d) .
 docker image inspect rustrepeater:arm64-$(date +%Y%m%d) --format '{{.Architecture}}'
 
 # 2. Check the new binary can read the deployed file BEFORE anything restarts: the

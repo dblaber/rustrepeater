@@ -5,6 +5,7 @@ import { useRoute } from "./router";
 import { useAuth } from "./context/AuthContext";
 import { gateOpen, observeNeeded } from "./authStore";
 import { get } from "./api";
+import { buildLine } from "./format";
 import { NAV, TAB_ROUTES, tabOf } from "./nav";
 import { Dashboard } from "./components/Dashboard";
 import { LivePage } from "./components/LivePage";
@@ -89,7 +90,7 @@ function AuthGate() {
 
 function Shell() {
   const { route, navigate } = useRoute();
-  const { status } = useEvents();
+  const { status, hello } = useEvents();
   const auth = useAuth();
   // One mount per width: the sidebar's copy on a desk, the sheet's on a phone.
   // Both would otherwise poll `/api/status` for the same three fields, and only
@@ -178,6 +179,12 @@ function Shell() {
   }, []);
   const dotClass = status === "live" ? "live" : status === "offline" ? "offline" : "";
   const dotLabel = status === "live" ? "live" : status === "offline" ? "reconnecting" : "connecting";
+  // The daemon's own version and build, from the stream's hello: no poll of
+  // its own, and it refreshes on every reconnect — which is exactly when a
+  // config write's exec has put a new build on the other end. Empty until the
+  // first hello arrives (or from a daemon that answers no build facts), and
+  // the foot prints nothing then rather than an empty line.
+  const buildLabel = hello ? buildLine(hello) : "";
   const blocking = gateOpen(auth);
 
   return (
@@ -246,6 +253,11 @@ function Shell() {
               two never read as one stack. */}
           <InstallApp variant="foot" />
           <Logout auth={auth} />
+          {buildLabel ? (
+            <div className="version" title="This daemon's version and build">
+              {buildLabel}
+            </div>
+          ) : null}
         </div>
       </aside>
 

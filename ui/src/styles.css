@@ -287,7 +287,9 @@ input:focus-visible {
 .live-dot.offline .pulse { background: var(--red); box-shadow: 0 0 10px var(--danger-glow); }
 .live-dot.offline { color: var(--red); }
 @keyframes pulse { 0%,100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.45); opacity: 0.55; } }
-.sidebar-foot .version { color: var(--dim); font-family: var(--mono); font-size: 10.5px; padding: 0 6px; }
+/* The daemon's version and build line — the foot on a desk, the More sheet on
+   a phone. One rule for both surfaces so they cannot drift. */
+.sidebar-foot .version, .sheet-foot .version { color: var(--dim); font-family: var(--mono); font-size: 10.5px; padding: 0 6px; }
 
 .main { flex: 1; min-width: 0; overflow-y: auto; }
 .main-inner { animation: page-in 0.18s ease-out; max-width: 1180px; margin: 0 auto; padding: 24px 28px 64px; display: flex; flex-direction: column; gap: 20px; }

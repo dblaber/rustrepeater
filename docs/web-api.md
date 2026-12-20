@@ -169,8 +169,8 @@ curl -s -D - -o /dev/null localhost:8080/api/status | grep -iE '^HTTP|auth'
 
 | Route | What it answers |
 | --- | --- |
-| `GET /` | the dashboard, when the client accepts HTML; otherwise name, version, radio, `mode`, route list |
-| `GET /api/status` | version, radio, `monitor`, `config` (`{path, pending}` — the file this process arms and whether that file has moved since), `now`, `identity` (who this radio transmits as), `radio_link` (the transport's own state: `up` or `lost`, why, and what the loop is doing about it), `mqtt` (**per airframe**: `{meshtastic, meshcore}`, what each session's publisher says about its own connection), `events` (the cursor) and `events_this_run` (what this process logged), per-slot counters + signal, duty used/budget |
+| `GET /` | the dashboard, when the client accepts HTML; otherwise name, version, build (`commit`, `tag`), radio, `mode`, route list |
+| `GET /api/status` | version, build (`commit` — the short hash of the commit this binary was built from, `tag` — the release tag when that commit is tagged; `null` is unknown or not a release, never a guess), radio, `monitor`, `config` (`{path, pending}` — the file this process arms and whether that file has moved since), `now`, `identity` (who this radio transmits as), `radio_link` (the transport's own state: `up` or `lost`, why, and what the loop is doing about it), `mqtt` (**per airframe**: `{meshtastic, meshcore}`, what each session's publisher says about its own connection), `events` (the cursor) and `events_this_run` (what this process logged), per-slot counters + signal, duty used/budget |
 | `GET /api/packets?n=&kind=&since=` | the event ring: newest-first, or by cursor |
 | `GET /api/nodes?n=&direct_only=` | every node this run knows, newest-first: the name and kind its own frames carried, whether we hear it direct or through a relay, its position where it published one, and the relay bytes heard on the air with what they resolve to |
 | `GET /api/config` | the config file, redacted, plus `matches_running` |
@@ -1686,7 +1686,7 @@ A websocket. Frames are JSON objects; `kind` says which:
 
 | Frame | Meaning |
 | --- | --- |
-| `{"kind":"hello", version, radio, mode, filter}` | sent on connect |
+| `{"kind":"hello", version, commit, tag, radio, mode, filter}` | sent on connect — the build facts travel with it, so a client that stays connected across a restart reads the new build from the new hello |
 | `{"kind":"backlog", events:[…]}` | catch-up, when you asked with `?since=` |
 | `{"kind":"truncated", before}` | the backlog could not reach your cursor |
 | `{seq, ts, kind, line}` | one event — the same text the daemon prints |

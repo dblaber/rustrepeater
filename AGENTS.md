@@ -3241,7 +3241,11 @@ is genuinely absent there).
   `mc_links.rs`/`mc_routes.rs` (the MeshCore overhear link model and detour router,
   ported from YayRF and moved out of `rustmesh-meshcore` for the same reason),
   `build.rs` (`ui/dist` → `OUT_DIR/dist`, placeholder when
-  absent), `web/assets.rs` (embedded SPA serving: `GET /` Accept branch,
+  absent; also stamps the build identity — the commit and the release tag when
+  that commit is tagged — env `RR_BUILD_COMMIT`/`RR_BUILD_TAG` first, then git,
+  then unknown, watched via `.git/logs/HEAD` so a checkout moves the stamp;
+  `buildinfo.rs` is the one place the baked values are read),
+  `web/assets.rs` (embedded SPA serving: `GET /` Accept branch,
   `/api/*` JSON 404, extension fallback), `web/snoop_api.rs` (`/api/snoop` + the
   `/api/snoop/events` stream: the same `SnoopFilter` walk as REST, `hello` carries
   `capacity`/`retained`/`heard`, a live row is a bare `SnoopEntry`), `web/metrics_api.rs`
@@ -3358,7 +3362,11 @@ is genuinely absent there).
   `txtest.rs`.
 - `Dockerfile` (3-stage: node builds `ui/dist` → cargo builds the daemon → a
   Debian-slim runtime with `libusb` and no toolchain; image `CMD` is
-  `run /etc/rustrepeater/config.toml`), `docker-compose.yml` (two profiles: `radio`,
+  `run /etc/rustrepeater/config.toml`; it takes `RR_BUILD_COMMIT`/`RR_BUILD_TAG`
+  build args that stamp the build identity into the binary — `.dockerignore`
+  keeps `.git` out of the context, so a container build passes the commit
+  explicitly or `build.rs` warns and the dashboard answers `commit: null`),
+  `docker-compose.yml` (two profiles: `radio`,
   which bind-mounts `./config` and grants the CH341 by device *type* —
   `device_cgroup_rules: ["c 189:* rmw"]` — not by host path, and `sim`, which needs
   no device access at all), `container/config.example.toml` +
@@ -3548,7 +3556,11 @@ are the `radio-settings.json` in an `openhop_repeater` checkout.
 - **The sidebar is not a control panel.** It carries exactly three things: the
   nav, the run card (mode badge + the mode switch) and the live metrics strip,
   plus the browser facts that end with the session — the **Auto/Dark/Light**
-  theme picker and **Logout** in the foot.
+  theme picker and **Logout** in the foot — and the one server fact the foot
+  also carries: the daemon's **version/build line** (`.version`, assembled by
+  `format.ts::buildLine` from the stream's `hello`, so it refreshes on every
+  reconnect — which is when a config write's exec has put a new build on the
+  other end; the More sheet's foot is the phone's copy).
   Destructive run actions (Stop daemon) belong to the pages that own a run —
   Overview and Config — behind `RunControls destructive`, and a browser
   credential belongs where a session ends (the foot's **Logout**), not in
