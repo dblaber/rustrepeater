@@ -87,6 +87,7 @@ async fn pipe(
             // builds of one package version are told apart by the commit.
             "commit": crate::buildinfo::commit(),
             "tag": crate::buildinfo::tag(),
+            "libs": crate::buildinfo::libs_view(),
             "radio": api.shared.radio,
             "mode": if api.shared.is_survey() {
                 "survey"

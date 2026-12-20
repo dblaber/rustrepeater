@@ -189,7 +189,12 @@ client_id = "rustrepeater-smoke-mt-$$"
 topic_root = "$root/mc"
 client_id = "rustrepeater-smoke-mc-$$"
 EOF
-mosquitto_sub -h "$broker_host" -p "$broker_port" -v -t "$root/#" >"$tmp/bus.log" 2>&1 &
+# `stdbuf -oL`: stdout redirected to a file is fully buffered by default, and a
+# subscriber killed at script exit loses whatever sits in the buffer — the anon
+# session's last few rows went missing from `bus.log` that way while the bus
+# row itself said `publishes: 3`. Line buffering makes the log honest at every
+# read instant.
+stdbuf -oL mosquitto_sub -h "$broker_host" -p "$broker_port" -v -t "$root/#" >"$tmp/bus.log" 2>&1 &
 sub=$!
 sleep 1
 "$bin" run "$tmp/smoke.toml" >"$tmp/daemon.log" 2>&1 &
@@ -468,24 +473,33 @@ topic_root = \"$root-msh\"
 [mqtt.meshcore.air]
 topic_root = \"$root-mc\""
 bus_toml "$tmp/nobus.toml" ""
-# A start that is refused before a socket opens: the file wants a bus, names a
-# broker, and names a `password_env` that is not in the environment, so no
-# publisher thread ever runs. Nothing can push a row, so `mqtt::start` answers it
-# from the table — and it has to answer it with the table's own identity, or a page
-# reads "no broker" about a file that names one.
+# A start that USED to be refused before a socket opened, and is not any more
+# (operator instruction, 2026-12-20: the broker password is a config field, not
+# an env requirement). The file wants a bus, names a broker, and names a
+# `password_env` that is not in the environment with no stored password to fall
+# back to — the session now carries no credential and connects anonymously to
+# this auth-free smoke broker. The roots sit under `$root/` so the retained
+# status line lands in the subscriber's log: the row must say `connected`, and
+# the bus must carry a frame published with no credential.
 bus_toml "$tmp/nostart.toml" "[mqtt]
 enabled = true
 url = \"mqtt://$BROKER\"
 password_env = \"RR_SMOKE_PW_UNSET\"
 
 [mqtt.meshtastic.air]
-topic_root = \"$root-msh\"
+topic_root = \"$root/anon-msh\"
 
 [mqtt.meshcore.air]
-topic_root = \"$root-mc\""
+topic_root = \"$root/anon-mc\""
 bus_view "$tmp/dead.toml" "$tmp/bus_dead.json"
 bus_view "$tmp/nobus.toml" "$tmp/bus_nobus.json"
+# The main `$root/#` subscriber died after its own phase (line ~250), so the anon
+# session's rows need a subscriber of their own, alive for exactly this run.
+stdbuf -oL mosquitto_sub -h "$broker_host" -p "$broker_port" -v -t "$root/#" >"$tmp/bus_anon.log" 2>&1 &
+anonsub=$!
+sleep 0.5
 bus_view "$tmp/nostart.toml" "$tmp/bus_nostart.json"
+kill "$anonsub" 2>/dev/null || true
 
 # --------------------------------------------------------------------------
 # The write that applies itself. Every config route parks the run's own
@@ -770,28 +784,27 @@ check("a broker that refuses us says so, and keeps retrying",
 check("a run with no [mqtt] says the file never asked, rather than a bare false",
       nobus_view.get("configured") is False and "[mqtt]" in (nobus_view.get("note") or ""),
       f"note={nobus_view.get('note')!r}")
-# The third silence: a file that asks for a bus and is refused before a socket
-# opens. `connected: false` would be read as "the broker is down" — which is a
-# different diagnosis, and the wrong one: no thread ran, so no connect was ever
-# attempted. The identity the file named has to be in the row for the same reason:
-# a page that prints "no broker is configured" about a file that names
-# mqtt://broker.lan:1883 sends the operator to the wrong key.
+# The third silence, reworked: this file used to be the refused start, and now
+# it is the proof that the credential chain never refuses. An unset `password_env`
+# with no stored password carries no credential and connects anonymously; the row
+# must say `connected` with a `since_epoch` (the thread ran), and the identity the
+# file named has to be in it — the same rule the refused row had: a page that
+# prints "no broker is configured" about a file that names mqtt://broker.lan:1883
+# sends the operator to the wrong key.
 nostart_views = json.loads(reads("bus_nostart.json"))["data"].get("mqtt") or {}
 nostart_view = nostart_views.get("meshtastic") or {}
-check("a start refused before a socket opened names why, and claims no connect",
-      nostart_view.get("configured") is True and nostart_view.get("connected") is False
-      and nostart_view.get("publishes") == 0 and "since_epoch" not in nostart_view
-      and "password_env" in (nostart_view.get("last_error") or "")
-      and "did not start" in (nostart_view.get("note") or ""),
-      f"last_error={nostart_view.get('last_error')!r} note={nostart_view.get('note')!r}")
-check("a refused start still names the broker and root the file asked for",
+check("an unset password_env with no stored password no longer refuses the start",
+      nostart_view.get("configured") is True and nostart_view.get("connected") is True
+      and "since_epoch" in nostart_view,
+      f"view={json.dumps(nostart_view)}")
+check("the anonymous session still names the broker and root the file asked for",
       nostart_view.get("broker") == broker
-      and nostart_view.get("topic_root") == f"{root}-msh",
+      and nostart_view.get("topic_root") == f"{root}/anon-msh",
       f"broker={nostart_view.get('broker')} "
       f"topic_root={nostart_view.get('topic_root')}")
-check("a run whose publisher never started put nothing on the bus",
-      f"{root}-msh" not in bus and f"{root}-mc" not in bus,
-      f"roots={root}-msh {root}-mc")
+check("the credential-less session published to the bus",
+      f"{root}/anon-msh" in reads("bus_anon.log"),
+      f"root={root}/anon-msh absent from its own subscriber log")
 
 
 # --------------------------------------------------------------------------

@@ -406,6 +406,17 @@ pub fn summary(cfg: &Config) -> Value {
                     Some((_, from_slot)) => Value::from(if from_slot { "slot" } else { "relay" }),
                     None => Value::Null,
                 },
+                // The MeshCore switch as the run resolves it: the slot's own
+                // `relay` when it names one, else `[mc_relay] enabled`. Null on
+                // a Meshtastic slot — its forwarding is `[relay] role`'s.
+                "relay": match s.relay_view(cfg) {
+                    Some((v, _)) => Value::from(v),
+                    None => Value::Null,
+                },
+                "relay_source": match s.relay_view(cfg) {
+                    Some((_, from_slot)) => Value::from(if from_slot { "slot" } else { "mc_relay" }),
+                    None => Value::Null,
+                },
                 "ldro": match s.ldro() { Some(true) => "on", Some(false) => "off", None => "auto" },
                 "sync_word": format!("{:#06X}", s.sync_word()),
                 "preamble": s.preamble(),

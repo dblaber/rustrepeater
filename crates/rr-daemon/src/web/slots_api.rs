@@ -122,6 +122,12 @@ pub struct SlotDraft {
     pub duty_pct: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// The MeshCore relay switch for this slot's air (operator ask,
+    /// 2026-12-20): `None` inherits `[mc_relay] enabled`, `Some(bool)` is the
+    /// slot's own answer. Absent, not empty, like every other optional key —
+    /// a save that never touched it leaves the file's line alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<bool>,
     /// The identity entity this slot carries. A list because the file's key is
     /// `identities = […]`, but a slot carries **one** entity (2026-12-14): the
     /// picker is a single select, `Config::validate` and the draft check refuse
@@ -152,6 +158,7 @@ impl From<&Slot> for SlotDraft {
             radio: s.radio.clone(),
             duty_pct: s.duty_pct,
             role: s.role.clone(),
+            relay: s.relay,
             identities: s.identities.clone(),
             identity: s.identity.clone(),
         }
@@ -178,6 +185,7 @@ impl From<&SlotDraft> for Slot {
             radio: d.radio.clone(),
             duty_pct: d.duty_pct,
             role: d.role.clone(),
+            relay: d.relay,
             identities: d.identities.clone(),
             identity: d.identity.clone(),
         }
@@ -730,6 +738,19 @@ fn role_row(
     }
 }
 
+/// The resolved MeshCore relay row for one slot: `(forwards, from_slot)`, or
+/// `None` in the two cases where there is nothing true to say — a Meshtastic
+/// slot (its forwarding is `[relay] role`'s business), and a MeshCore slot with
+/// no config to resolve the `[mc_relay]` default against (the file's own
+/// `relay` key still states itself).
+fn relay_row(s: &Slot, cfg: Option<&Config>) -> Option<(bool, bool)> {
+    match (cfg, s.protocol.as_str()) {
+        (Some(c), "meshcore") => s.relay_view(c),
+        (None, "meshcore") => s.relay.map(|v| (v, true)),
+        _ => None,
+    }
+}
+
 pub(crate) fn slot_view(slots: &[&Slot], cfg: Option<&Config>) -> Vec<Value> {
     let cov = crate::coverage::coverage(slots, DWELL_FRAME_BYTES);
     // `[relay] role` is a file fact, so with no file a slot that does not name
@@ -787,6 +808,15 @@ pub(crate) fn slot_view(slots: &[&Slot], cfg: Option<&Config>) -> Vec<Value> {
                 "role": role_row(s, plan_role).map(|(n, _)| n).map(Value::from).unwrap_or(Value::Null),
                 "role_source": role_row(s, plan_role)
                     .map(|(_, from_slot)| if from_slot { "slot" } else { "relay" })
+                    .map(Value::from)
+                    .unwrap_or(Value::Null),
+                // The MeshCore switch: resolved (slot's own key when it names
+                // one, else `[mc_relay] enabled`) and where it came from.
+                "relay": relay_row(s, cfg)
+                    .map(|(v, _)| Value::from(v))
+                    .unwrap_or(Value::Null),
+                "relay_source": relay_row(s, cfg)
+                    .map(|(_, from_slot)| if from_slot { "slot" } else { "mc_relay" })
                     .map(Value::from)
                     .unwrap_or(Value::Null),
                 "effective": {
@@ -1181,6 +1211,17 @@ pub(crate) fn render_slot_keys(
             "role",
             prev.and_then(|s| s.role.as_deref()) == Some(v.as_str()),
             quoted(v),
+        ));
+    }
+    if let Some(v) = d.relay {
+        // The slot's own MeshCore switch. `None` omits the key — the slot then
+        // inherits `[mc_relay] enabled`, which is how "back to the default" is
+        // written — and `Some(bool)` is the explicit choice, so the absent-vs-
+        // empty discipline every other optional key follows holds here too.
+        out.push_str(&kept(
+            "relay",
+            prev.is_some_and(|s| s.relay == Some(v)),
+            v.to_string(),
         ));
     }
     if let Some(v) = &d.identities {

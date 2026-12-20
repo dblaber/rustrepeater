@@ -230,6 +230,7 @@ fn an_added_a_removed_and_an_edited_slot_all_show_up_in_the_diff() {
         radio: None,
         duty_pct: Some(2),
         role: None,
+        relay: None,
         identities: None,
         identity: None,
     };
@@ -1107,6 +1108,7 @@ sf = 12
         radio: None,
         duty_pct: Some(7),
         role: None,
+        relay: None,
         identities: None,
         identity: None,
     }];
@@ -1470,4 +1472,53 @@ async fn a_dry_run_preview_answers_the_diff_and_writes_nothing() {
     assert_eq!(v["data"]["changed"], true);
     let written = std::fs::read_to_string(&run.path).expect("re-read the file");
     assert!(written.contains("sf = 12"), "the write landed: {written}");
+}
+
+/// The per-slot MeshCore switch round-trips: an explicit `relay` is written as
+/// its own key, `None` omits it (the slot then inherits `[mc_relay] enabled`,
+/// which is how "back to the default" is written), and the view answers the
+/// resolved value together with where it came from.
+#[test]
+fn a_slots_relay_key_round_trips_and_the_view_resolves_it() {
+    // BASE holds no `[mc_relay]`, and a slot that opts in needs a path hash:
+    // the table goes on after the plan, outside the region the rewrite replaces.
+    let base = format!("{BASE}\n[mc_relay]\nenabled = false\npath_hash = \"0x7D1B09\"\n");
+    let mut drafts = base_drafts();
+    drafts[1].relay = Some(true); // meshcore-us opts in
+    let new = rewrite_slots(&base, &drafts).expect("rewrite");
+    assert!(
+        new.contains("relay = true"),
+        "the opt-in was written:\n{new}"
+    );
+    assert!(
+        new.contains("path_hash"),
+        "the table outside the region survives:\n{new}"
+    );
+
+    drafts[1].relay = Some(false);
+    let off = rewrite_slots(&base, &drafts).expect("rewrite");
+    assert!(
+        off.contains("relay = false"),
+        "the opt-out was written:\n{off}"
+    );
+
+    // `None` is inheritance, not a written `false`: the key leaves again.
+    drafts[1].relay = None;
+    let back = rewrite_slots(&base, &drafts).expect("rewrite");
+    assert!(
+        !back.contains("relay ="),
+        "an inherited slot writes no key:\n{back}"
+    );
+
+    // The view resolves the override and names where it came from; a
+    // Meshtastic slot answers none.
+    let cfg = parse(&new);
+    let slots: Vec<&Slot> = cfg.scan_plan();
+    let views = slot_view(&slots, Some(&cfg));
+    assert_eq!(views[0]["relay"], serde_json::Value::Null);
+    assert_eq!(views[1]["relay"], serde_json::Value::Bool(true));
+    assert_eq!(
+        views[1]["relay_source"],
+        serde_json::Value::String("slot".into())
+    );
 }

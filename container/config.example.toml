@@ -229,16 +229,16 @@ live_capacity = 512
 # a password set from a browser lands there and not here. This table stays the
 # shared default a one-broker file has.
 #
-# The seed carries no credential, and it keeps the interlock that stops an
-# un-configured run dialing the broker with none: `password_env` names a variable,
-# and a run with neither that variable nor a stored password refuses to publish and
-# says why, rather than connecting anonymously. Set the password on the config
-# screen — it lands in the protocol's own table, written 0600, and no endpoint
-# serves it back — or export RR_MQTT_PASSWORD, which wins while it is set. Note
-# that a protocol's own password **replaces** this line for that protocol alone:
-# set it for both protocols if both are to publish, or export the variable that
-# both fall back to. `GET /api/status`' `mqtt` block answers each protocol's own
-# broker and state, which is the whole reason that block exists.
+# The seed carries no credential. The broker password lives in this file —
+# `[mqtt] password`, written 0600 by the config screen, or by hand — and that is
+# the normal shape: an unset variable or a missing password no longer refuses
+# anything, the run simply connects without one and the broker says if it needs
+# a credential (on `GET /api/status`' `mqtt` block). Set the password on the
+# config screen — it lands in the protocol's own table, and no endpoint serves
+# it back. Note that a protocol's own password **replaces** this table's for that
+# protocol alone: set it for both protocols if both are to publish. `GET
+# /api/status`' `mqtt` block answers each protocol's own broker and state, which
+# is the whole reason that block exists.
 [mqtt]
 enabled = false
 
@@ -262,16 +262,16 @@ url = "tcp://mqtt.example.net:1883"
 # own `[mqtt.<airframe>.air]` table carrying `topic_root` and `client_id`) are below.
 # Broker user: firmware's own default (`Default.h:78-79` — `meshdev` and the
 # password it ships by default, `large4cats`), so a stock gateway accepts
-# the pair. The seed carries no password: export the variable below, or set the
-# password on the config screen (which removes a name this host never exported).
+# the pair. The seed carries no password: set it on the config screen (it lands
+# in the protocol's own table), or uncomment `password_env` below and export the
+# variable.
 username = "meshdev"
 
-# Name of the environment variable that holds the password. Compose passes it
-# through from the host environment / ./.env; it is not in this file, not in the
-# image, and not served by any endpoint. The variable wins while it is set; unset,
-# a `[mqtt] password` from the config screen is what the run carries, and with
-# neither the publisher refuses rather than connecting anonymously.
-password_env = "RR_MQTT_PASSWORD"
+# Optional: name of an environment variable that holds the password, and wins
+# over a stored `[mqtt] password` while its variable is set and non-empty. It is
+# an override, not a requirement — unset, the run simply uses the stored
+# password, and with neither it connects anonymously.
+# password_env = "RR_MQTT_PASSWORD"
 
 # 0 = fire and forget, 1 = PUBACK. 2 is refused: nothing here implements the
 # four-way handshake, and publishing at 1 while reporting 2 would put a weaker

@@ -32,10 +32,12 @@
 //! gateway while the other publishes elsewhere. The credential rule is
 //! shadowing: a slice that holds a `password` or a `password_env` resolves its
 //! credential from those two keys alone; `url` and `username` fall back field
-//! by field. The table's two credential rules the slice gets too — the silent
-//! dead-`password_env` removal and the unset-variable refusal — because a dead
-//! name behind a new password is the same dead button whichever broker it
-//! pointed at.
+//! by field. The table's silent dead-`password_env` removal is a rule the slice
+//! gets too — a dead name behind a new password is the same dead button whichever
+//! broker it pointed at. Naming a variable that is not in this daemon's
+//! environment is **not** refused any more (operator instruction, 2026-12-20): the
+//! password is a config field, and an unset variable simply resolves to no
+//! credential rather than blocking the write or the start.
 //!
 //! ## What this route does not do
 //!
@@ -685,7 +687,6 @@ fn plan_air(
             .as_str()
             .map(str::to_string)
     };
-    let file_pw = file_value_in("password");
     let file_env = file_value_in("password_env");
     let mut set = |key: &'static str, value: Tv| {
         air_edits.push(AirEdit {
@@ -796,39 +797,11 @@ fn plan_air(
             }
         }
     }
-    // The one merged shape that is refused rather than written, per airframe:
-    // the body names a variable that is not in this daemon's environment and
-    // the slice stores no password, so the publisher would refuse at startup
-    // rather than connect anonymously. Only when this body is what named the
-    // variable, and only when the slice holds a chain of its own — an
-    // all-absent slice resolves the table's chain, which `plan` refuses there.
-    let env_after = match body.password_env.as_deref() {
-        Some(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
-        // `""` removes the name — the operator's own decision, so nothing
-        // below re-adds or refuses it.
-        Some(_) => None,
-        None => file_env,
-    };
-    let pw_after = match body.password.as_deref() {
-        Some(v) if !v.is_empty() => Some(v.to_string()),
-        Some(_) => None,
-        None => file_pw,
-    };
-    if let Some(env) = &env_after {
-        if std::env::var_os(env).is_none()
-            && pw_after.is_none()
-            && body
-                .password_env
-                .as_deref()
-                .is_some_and(|v| !v.trim().is_empty())
-        {
-            return Err(format!(
-                "[mqtt.{name}] password_env = {env:?} is unset and [mqtt.{name}] holds \
-                     no password: export {env} before the restart, or set the broker \
-                     password on the config screen."
-            ));
-        }
-    }
+    // The dead-`password_env` removal above is the whole credential story now:
+    // naming a variable that is not in this daemon's environment is allowed, and
+    // resolves to no password at startup rather than a refusal (operator
+    // instruction, 2026-12-20: the password is a config field, not an env
+    // requirement). A broker that needs a credential says so on the bus row.
 
     if let Some(root) = body.topic_root.as_deref() {
         let root = root.trim().trim_matches('/');
@@ -1858,14 +1831,15 @@ listen = "127.0.0.1:0"
         );
     }
 
-    /// The same name in a protocol that stores **no** password of its own is the
-    /// refusal: a slice that holds a credential chain of its own does not inherit
-    /// the table's, so the publisher would refuse at startup rather than connect
-    /// anonymously. The route says so and names both fixes.
+    /// The same name in a protocol that stores **no** password of its own is now
+    /// allowed, not a refusal: the write lands, and the slice resolves to no
+    /// password. The env requirement is gone (operator instruction, 2026-12-20) —
+    /// a slice that holds a credential chain of its own does not inherit the
+    /// table's, so it carries no credential rather than refusing to start; a
+    /// broker that needs one says so on the bus row.
     #[tokio::test]
-    async fn naming_an_unset_variable_with_no_password_is_refused() {
+    async fn naming_an_unset_variable_with_no_password_is_allowed() {
         let run = Run::new(BASE);
-        let before = run.bytes();
         let (status, v, _) = post(
             run.api(),
             &serde_json::json!({ "meshcore": { "password_env": "RR_MQTT_PW_REFUSE_UNSET" } })
@@ -1873,12 +1847,22 @@ listen = "127.0.0.1:0"
             local(),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
-        let err = v["error"].as_str().expect("a reason");
-        assert!(err.contains("RR_MQTT_PW_REFUSE_UNSET"), "{err}");
-        assert!(err.contains("export"), "the first fix: {err}");
-        assert!(err.contains("config screen"), "the second: {err}");
-        assert_eq!(run.bytes(), before, "a refusal writes nothing");
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let written = std::fs::read_to_string(&run.path).expect("the file is readable");
+        assert!(
+            written.contains("RR_MQTT_PW_REFUSE_UNSET"),
+            "the name was written: {written}"
+        );
+        // And the slice resolves to no password: the variable is unset and the
+        // slice stores none, so the run carries no credential rather than refusing.
+        let cfg: Config = crate::config::load(&run.path).expect("the file loads");
+        assert_eq!(
+            cfg.mqtt
+                .resolve_password_for(Air::Meshcore)
+                .unwrap()
+                .as_deref(),
+            None
+        );
     }
 
     /// `restart_required` is true for a real change and false for a no-op that
@@ -2167,14 +2151,14 @@ listen = "127.0.0.1:0"
         );
     }
 
-    /// The slice's unset-variable refusal: a body that names a variable this
-    /// daemon does not carry, on a slice that stores no password, is refused —
-    /// the publisher would refuse at startup rather than connect anonymously,
-    /// and the route says so with the slice's key named.
+    /// The slice's unset variable is allowed, not refused: a body that names a
+    /// variable this daemon does not carry, on a slice that stores no password,
+    /// writes the name and resolves to no credential. The env requirement is gone
+    /// (operator instruction, 2026-12-20); the slice's own chain simply carries no
+    /// password until one is stored or the variable is exported.
     #[tokio::test]
-    async fn a_slice_password_env_with_no_slice_password_is_refused() {
+    async fn a_slice_password_env_with_no_slice_password_is_written_not_refused() {
         let run = Run::new(BASE);
-        let before = run.bytes();
         let (status, v, _) = post(
             run.api(),
             &serde_json::json!({ "meshcore": { "password_env": "RR_MQTT_SLICE_REFUSE_UNSET" } })
@@ -2182,14 +2166,21 @@ listen = "127.0.0.1:0"
             local(),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
-        let err = v["error"].as_str().expect("a reason");
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let written = std::fs::read_to_string(&run.path).expect("the file is readable");
         assert!(
-            err.contains("[mqtt.meshcore]") && err.contains("RR_MQTT_SLICE_REFUSE_UNSET"),
-            "the refusal names the slice's keys: {err}"
+            written.contains("RR_MQTT_SLICE_REFUSE_UNSET"),
+            "the name was written: {written}"
         );
-        assert!(err.contains("export"), "the first fix: {err}");
-        assert_eq!(run.bytes(), before, "a refusal writes nothing");
+        let cfg: Config = crate::config::load(&run.path).expect("the file loads");
+        assert_eq!(
+            cfg.mqtt
+                .resolve_password_for(Air::Meshcore)
+                .unwrap()
+                .as_deref(),
+            None,
+            "an unset variable with no stored password resolves to no credential"
+        );
     }
 
     // ---------------------------------------------------------------------

@@ -169,13 +169,15 @@ fn is_on_air(kind: &str) -> bool {
 /// The broker address and the password are resolved **per airframe**, here, on
 /// the calling thread: an airframe whose slice names its own `[mqtt.<air>] url`
 /// dials that broker with that slice's credential, and the rest inherit
-/// `[mqtt]`'s. A typo or a `password_env` with nothing behind it is a startup
-/// message the operator sees rather than a publisher thread that silently never
-/// connects — and it is a refusal for **that airframe's row**, not for both:
-/// the other session still starts, because one protocol's broken broker is not
-/// the other protocol's silence. A named variable that is unset falls back to
-/// the chain's stored password and says so once; with neither, the refusal
-/// names both fixes.
+/// `[mqtt]`'s. A malformed broker url is a startup message the operator sees
+/// rather than a publisher thread that silently never connects — and it is a
+/// refusal for **that airframe's row**, not for both: the other session still
+/// starts, because one protocol's broken broker is not the other protocol's
+/// silence. The password is a config field, not an env requirement (operator
+/// instruction, 2026-12-20): a `password_env` whose variable is unset falls
+/// through to the chain's stored password and says so once, and with neither the
+/// session simply carries no credential — it starts and connects without one,
+/// and a broker that needs a password says so on the bus row.
 ///
 /// Returns `Ok(None)` when `[mqtt]` is off, or when every air this plan scans
 /// was refused (each refusal is its own row): both rows are still pushed in the
@@ -2803,18 +2805,29 @@ cr = 5
         );
     }
 
+    /// A named variable that is not set is **not** an error any more (operator
+    /// instruction, 2026-12-20: the password is a config field, not an env
+    /// requirement). With no stored password either, the run simply carries no
+    /// credential — it starts and connects without one, and a broker that needs a
+    /// password says so on the bus row rather than the daemon refusing to boot.
     #[test]
-    fn a_named_password_env_that_is_unset_is_an_error() {
+    fn a_named_password_env_that_is_unset_resolves_to_no_password() {
         let mut m = mqtt("mqtt://127.0.0.1:1883");
         m.password_env = Some("RR_MQTT_PASSWORD_DEFINITELY_UNSET".into());
-        let err = m.resolve_password().unwrap_err().to_string();
-        assert!(err.contains("RR_MQTT_PASSWORD_DEFINITELY_UNSET"), "{err}");
-        // The refusal names both fixes, not only the problem: the variable, or a
-        // password stored in the file (which is what the config screen writes).
-        assert!(err.contains("export"), "and the first fix: {err}");
-        assert!(
-            err.contains("config screen"),
-            "and the second, in the operator's own words: {err}"
+        assert_eq!(m.resolve_password().unwrap(), None);
+    }
+
+    /// The same, with a stored password beside the unset name: the stored
+    /// password is what the run carries. The env name is an optional override,
+    /// not a requirement.
+    #[test]
+    fn an_unset_password_env_with_a_stored_password_uses_the_stored_one() {
+        let mut m = mqtt("mqtt://127.0.0.1:1883");
+        m.password_env = Some("RR_MQTT_PASSWORD_DEFINITELY_UNSET".into());
+        m.password = Some("file-stored-secret".into());
+        assert_eq!(
+            m.resolve_password().unwrap().as_deref(),
+            Some("file-stored-secret")
         );
     }
 

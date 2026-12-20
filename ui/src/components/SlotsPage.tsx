@@ -451,6 +451,10 @@ export function SlotsPage() {
   // list of what a role means, or it could offer a role the daemon refuses.
   const roleChoices = data?.effective?.role_choices ?? [];
   const planRole = data?.effective?.role ?? null;
+  // The plan-wide MeshCore switch the per-slot select falls back to, so its
+  // "default" option can name what it means on this file (operator ask,
+  // 2026-12-20: the relay switch belongs to the slot, not the table).
+  const mcRelayDefault = data?.effective?.mc_relay?.enabled === true;
   const isPendingRestart = matchesRunning === false;
 
   const fileSnapshotCurrent = useMemo(() => {
@@ -670,6 +674,7 @@ export function SlotsPage() {
             presets={presets}
             roleChoices={roleChoices}
             planRole={planRole}
+            mcRelayDefault={mcRelayDefault}
             identityOptions={identityOptions}
             onChange={(patch) => updateSlot(i, patch)}
             onPickIdentity={(value) => pickIdentity(i, value)}
@@ -824,6 +829,7 @@ function SlotCard({
   presets,
   roleChoices,
   planRole,
+  mcRelayDefault,
   identityOptions,
   onChange,
   onPickIdentity,
@@ -845,6 +851,9 @@ function SlotCard({
   presets: PresetsData | null;
   roleChoices: { name: string; note: string }[];
   planRole: string | null;
+  /** The plan-wide `[mc_relay] enabled`: what this slot inherits when its own
+   * switch is absent. */
+  mcRelayDefault: boolean;
   /** The server-driven identity kinds a slot may carry, each tagged with the
    * airframe that has to own it. */
   identityOptions: IdentityOption[];
@@ -1136,6 +1145,39 @@ function SlotCard({
           <input className="input mono" type="number" min={5} max={8} step={1} value={draft.cr || ""} onChange={(e) => setNum("cr", e.target.value)} />
         </label>
       </div>
+
+      {draft.protocol === "meshcore" ? (
+        // The relay switch lives on the slot (operator ask, 2026-12-20): the
+        // air it repeats on decides, not the plan-wide table. "default" writes
+        // no key — the slot then inherits `[mc_relay] enabled`, which is also
+        // how a hand-set switch goes back to following the table.
+        <div className="fgrid fgrid-2" style={{ marginTop: 12 }}>
+          <label className="field">
+            MeshCore relay
+            <select
+              className="input"
+              value={draft.relay === undefined ? "" : draft.relay ? "on" : "off"}
+              onChange={(e) =>
+                onChange({ relay: e.target.value === "" ? undefined : e.target.value === "on" })
+              }
+              title="Whether frames heard on this air are forwarded. The default is the plan-wide [mc_relay] enabled switch."
+            >
+              <option value="">
+                {`default — ${mcRelayDefault ? "on" : "off"} ([mc_relay] enabled)`}
+              </option>
+              <option value="on">on — forward what this slot hears</option>
+              <option value="off">off — hear and count, never repeat</option>
+            </select>
+            <span className="muted-note">
+              {draft.relay === undefined
+                ? `Inherits the plan-wide switch (${mcRelayDefault ? "on" : "off"}).`
+                : draft.relay
+                  ? "This slot forwards, whatever the plan-wide switch says."
+                  : "This slot stays receive-only, whatever the plan-wide switch says."}
+            </span>
+          </label>
+        </div>
+      ) : null}
 
       <details className="adv">
         <summary>Advanced — leave empty to derive automatically</summary>
