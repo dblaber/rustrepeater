@@ -5,12 +5,11 @@ import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
 import { useRoute } from "../router";
 import { MqttPanel } from "./MqttPanel";
-import { McRelayToggle } from "./McRelayToggle";
+import { RunControls } from "./RunControls";
 import { PageTitle } from "./PageTitle";
 import { WriteOutcome, writeOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 import { freqMHz, msTrim, period } from "../format";
 import "../styles/config.css";
-import { RunControls } from "./RunControls";
 import { PasswordCard } from "./PasswordCard";
 
 interface EffectivePlan {
@@ -31,6 +30,10 @@ interface EffectivePlan {
     name: string; protocol: string; freq_hz: number; sf: number; bw_khz: number; cr: number;
     ldro: string; sync_word: number; preamble: number; dwell_ms: number;
     airtime_128b_ms: number; window_ms: number; coverage_pct: number; duty_pct: number;
+    /** Resolved MeshCore forwarding for this slot (the slot's own `relay` when
+     * it names one, else `[mc_relay] enabled`); null on a Meshtastic slot. */
+    relay: boolean | null;
+    relay_source: "slot" | "mc_relay" | null;
   }>;
   /** The shared row type, not a local copy: `hash` is null exactly when the key
    * does not decode, and a page that re-declared the shape would print "null". */
@@ -213,15 +216,24 @@ export function ConfigPage() {
 
   const eff = data?.effective;
   if (!eff) return null;
-  // The switch's target is the **file's** value, not this run's: a write answers
-  // `restart_required`, so `eff.mc_relay.enabled` stays at the armed value until
-  // the next start — which is what the "restart to arm" badge contrasts.
-  const fileMcRelay = data?.source ? data.config?.mc_relay?.enabled === true : false;
+  // The relay switch belongs to the slot now (operator ask, 2026-12-20), so
+  // this row states the resolved state and points at /slots instead of
+  // writing anything. A slot overrides `[mc_relay] enabled` in both
+  // directions; "relaying" is what the run actually does, per slot.
+  const mcSlots = eff.slots.filter((s) => s.protocol === "meshcore");
+  const relaying = mcSlots.some((s) => s.relay === true);
   const relayDetail = `${eff.mc_relay.same_slot ? "same-slot relay" : "other-slot relay"} · contention delay ${
     eff.mc_relay.contention ? "on" : "off"
   } · flood-path hash ${eff.mc_relay.path_hash ?? "unset"} · transport scopes: ${
     eff.mc_relay.transport_codes.length ? eff.mc_relay.transport_codes.join(", ") : "wildcard (unscoped floods)"
   }`;
+  const relayState = !mcSlots.length
+    ? "no MeshCore slot in this plan"
+    : relaying
+      ? mcSlots
+          .map((s) => `${s.name} ${s.relay === true ? "on" : "off"}${s.relay_source === "slot" ? " (slot)" : ""}`)
+          .join(" · ")
+      : `off — ${eff.mc_relay.enabled ? "every slot sets relay = false" : "[mc_relay] enabled = false, no slot opts in"}`;
 
   // Identity-aware broadcast facts: a `[[identities]]` row is the advert or
   // nodeinfo this file actually declares, and the legacy singletons above are
@@ -267,12 +279,12 @@ export function ConfigPage() {
   } else if (status?.mode === "survey" || status?.survey === true) {
     problems.push({ k: "Mode", v: "survey — the scan window is open" });
   }
-  if (!eff.mc_relay.enabled) {
+  if (mcSlots.length && !relaying) {
     problems.push({
       k: "MeshCore relay",
-      v: "off — packets are counted, never relayed; the switch is in Running plan",
+      v: "off — packets are counted, never relayed; the per-slot switches are on Slots",
     });
-  } else if (!eff.mc_relay.path_hash) {
+  } else if (relaying && !eff.mc_relay.path_hash) {
     problems.push({ k: "MeshCore relay", v: "armed, but no flood-path hash — forwards are dropped" });
   }
   if (!status?.monitor && status?.identity) {
@@ -336,6 +348,7 @@ export function ConfigPage() {
             version: status.version,
             commit: status.commit ?? null,
             tag: status.tag ?? null,
+            libs: status.libs ?? null,
             mode: status.mode ?? null,
             monitor: status.monitor,
             started: status.started,
@@ -433,14 +446,19 @@ export function ConfigPage() {
         <Row
           k="MeshCore relay"
           v={
-            <McRelayToggle
-              armed={eff.mc_relay.enabled}
-              file={fileMcRelay}
-              hasFile={!!data?.source}
-              detail={relayDetail}
-              onWritten={refresh}
-            />
+            <>
+              {relayState} · {relayDetail}{" "}
+              <button
+                type="button"
+                className="btn sm ghost"
+                onClick={() => navigate("/slots")}
+                title="Each MeshCore slot's own relay switch is on the Slots page"
+              >
+                Edit on Slots
+              </button>
+            </>
           }
+          mono
         />
         {/* All three scheduled broadcasts in one row, plus where they are
             actually written. These are the values this section always reports —

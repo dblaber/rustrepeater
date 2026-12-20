@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { get, wsUrl, type LogEvent, type PacketsPage } from "../api";
+import { get, wsUrl, type LibsView, type LogEvent, type PacketsPage } from "../api";
 import { useAuth } from "../context/AuthContext";
 
 export type ConnStatus = "connecting" | "live" | "offline";
@@ -20,6 +20,9 @@ export interface Hello {
    * the new hello. Absent on a daemon older than the field. */
   commit?: string | null;
   tag?: string | null;
+  /** The published rustmesh tree this daemon links; absent on a daemon older
+   * than the field, null in a dev workspace. */
+  libs?: LibsView | null;
   radio?: string;
   mode?: string;
   filter?: string[];

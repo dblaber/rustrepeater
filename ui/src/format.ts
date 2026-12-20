@@ -11,15 +11,23 @@ export function protocolLabel(protocol: string | null | undefined): string {
  * One line naming a daemon's build: the release tag when the built commit is
  * tagged, the package version otherwise, and the commit itself when the build
  * recorded one. Nulls are dropped, never printed — an empty clause would read
- * as a fact ("undefined · a181fee") this codebase does not have.
+ * as a fact ("undefined · a181fee") this codebase does not have. The library
+ * stamp (`libs`, the published rustmesh tree the lock pinned) rides at the end
+ * when the daemon reported one; a dev workspace's null drops the clause.
  */
 export function buildLine(b: {
   version?: string | null;
   tag?: string | null;
   commit?: string | null;
+  libs?: { name?: string | null; tag?: string | null; commit?: string | null } | null;
 }): string {
   const head = b.tag || b.version || "";
-  return [head, b.commit].filter(Boolean).join(" · ");
+  const parts = [head, b.commit].filter(Boolean);
+  if (b.libs) {
+    const lib = [b.libs.name || "rustmesh", b.libs.tag || b.libs.commit].filter(Boolean).join(" ");
+    if (lib) parts.push(lib);
+  }
+  return parts.join(" · ");
 }
 
 export function freqMHz(hz: number): string {

@@ -512,6 +512,11 @@ export interface EffectiveSlot {
   /** Per-slot Meshtastic role, as `/api/status` names it; null for MeshCore. */
   role: string | null;
   role_source: "slot" | "relay" | null;
+  /** Resolved MeshCore forwarding: the slot's own `relay` key when it names
+   * one, else `[mc_relay] enabled`. Null for a Meshtastic slot — their
+   * forwarding is `[relay] role`'s business. */
+  relay: boolean | null;
+  relay_source: "slot" | "mc_relay" | null;
   airtime_128b_ms: number;
   /** `dwell − airtime`: 0 means this slot cannot receive the modelled frame. */
   window_ms: number;
@@ -714,6 +719,15 @@ export type BusAirName = (typeof BUS_AIRS)[number];
  * disagree with themselves while a scan is closing its window. */
 export type RunMode = "run" | "monitor" | "survey";
 
+/** The published rustmesh tree this binary links (operator ask, 2026-12-20:
+ * the library's version/hash beside the daemon's). Null facts inside are
+ * unknown, the same contract as `Status.commit`/`tag`. */
+export interface LibsView {
+  name: string;
+  tag?: string | null;
+  commit?: string | null;
+}
+
 export interface Status {
   version: string;
   /** Short hash of the commit this binary was built from, stamped at build
@@ -726,6 +740,11 @@ export interface Status {
    * means this build is not a tagged release, whatever `version` says.
    * Absent on a daemon older than the field. */
   tag?: string | null;
+  /** The published rustmesh tree this binary links, as the workspace lock
+   * pinned it. `null` — and absent on a daemon older than the field — means a
+   * dev workspace built the family from path dependencies, not that there is
+   * no library. */
+  libs?: LibsView | null;
   radio: string;
   /** Absent from a daemon older than it — a page must not read a missing mode
    * as `run`. */
@@ -1059,6 +1078,10 @@ export interface SlotDraft {
   /** This air's Meshtastic rebroadcast role. Absent means `[relay] role`; the
    * daemon ignores it on a MeshCore slot, so the page does not offer it there. */
   role?: string;
+  /** This air's MeshCore relay switch. Absent means the slot inherits
+   * `[mc_relay] enabled`; `true`/`false` is the slot's own answer. The daemon
+   * ignores it on a Meshtastic slot (their forwarding is `[relay] role`'s). */
+  relay?: boolean;
   /** Identity kinds this slot carries (`mc_advertise`, `nodeinfo`, `position`).
    * Omit it to keep a legacy file's table-owned assignment; `[]` is an explicit
    * “carries none” in a file that already assigns identities on slots. */
@@ -1111,6 +1134,10 @@ export interface SlotView {
    * no file to read `[relay] role` from. */
   role: string | null;
   role_source: "slot" | "relay" | null;
+  /** Resolved MeshCore forwarding for this slot and where it came from. Null
+   * for a Meshtastic slot. */
+  relay: boolean | null;
+  relay_source: "slot" | "mc_relay" | null;
   /** Identity kinds this slot carries right now (explicit list, or the legacy
    * assignment it inherited). Never null; an empty array is “none”. */
   identities: string[];

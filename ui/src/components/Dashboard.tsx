@@ -344,9 +344,10 @@ function Policy({
   bus: { meshtastic: BusView; meshcore: BusView } | undefined;
   link?: RadioLink;
   now: number;
-  /** What the binary itself is — version, build commit, release tag — read
-   * from the same `/api/status` poll the rest of this page uses. */
-  build: Pick<Status, "version" | "commit" | "tag">;
+  /** What the binary itself is — version, build commit, release tag, and the
+   * published rustmesh tree it links — read from the same `/api/status` poll
+   * the rest of this page uses. */
+  build: Pick<Status, "version" | "commit" | "tag" | "libs">;
   /** The run's armed identity view, for the adverts row: a row-based advert
    * lives in no legacy table, so `effective.mc_advertise` alone reported "off"
    * over a run that was advertising (operator report, 2026-12-20). */
