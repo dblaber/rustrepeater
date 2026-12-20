@@ -3387,15 +3387,16 @@ is genuinely absent there).
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
   omits `docker`); the bench host's is still root-only, so load and recreate there are
   `ssh root@<bench-host>` work. **Today's build is what the bench runs** (2026-12-20,
-   the LoRa PHY failure viewer round, `e887317`:
+   the most-failed-sources round, `a181fee`:
    `rustrepeater:local` =
-   `arm64-20261220a` = image `6b35dc4dd27c` on the dev host; the served bundle is
-   `index-Dd6Vk-P3.js` + `index-D-A6_21u.css`, sha256-identical to the local
-   `ui/dist` — both hashes moved because the round added the dialog and its
-   styles. Note `docker save | docker load`
+   `arm64-20261220b` = image `edd9780857ff` on the dev host; the served bundle is
+   `index-DyLrBxTd.js` + `index-Bs5dm2HD.css`, sha256-identical to the local
+   `ui/dist` — both hashes moved because the round added the tally panel and
+   its styles. Note `docker save | docker load`
    gives a different id on each host, so an id never proves a deploy landed. The
-   previous run is `rustrepeater:prev` = `arm64-20261219c` (the one-vocabulary
-   terminology sweep, `3df63328442a` on the dev host), with `arm64-20261219b`,
+   previous run is `rustrepeater:prev` = `arm64-20261220a` (the LoRa PHY failure
+   viewer round, `6b35dc4dd27c` on the dev host), with `arm64-20261219c`
+   (the one-vocabulary terminology sweep, `3df63328442a`), `arm64-20261219b`,
    `arm64-20261219a` behind it, and then
    `arm64-20261213f` (the rust-palettes round, `5e1728dffc1e` dev /
    `24153024d3da` <bench-host>), with `arm64-20261213e` (the one-identity-per-slot +
@@ -3408,19 +3409,21 @@ is genuinely absent there).
    it, so a rollback is one retag), and a merged change is a *running* change
    until something older replaces it — check `docker ps` before blaming a restart
    step that was skipped. The deploy was proved by the served bundle: local
-   `ui/dist/assets/index-Dd6Vk-P3.js` / `index-D-A6_21u.css` are byte-identical
+   `ui/dist/assets/index-DyLrBxTd.js` / `index-Bs5dm2HD.css` are byte-identical
    to what `http://<bench-host>:8081/assets/…` answered (`sha256` equal); the
    container is `healthy` after `--force-recreate` with the same USB grant
    (`/dev/bus/usb/006/002`, re-resolved from `.env`, matching `lsusb`), the API
    still answers `401` with the Basic scheme, the startup banner reads
    the identity trio unchanged (`[mc_advertise] node 0225c4 …`, `[nodeinfo]
    !9d211c4e …`, `mc relay ENABLED … path_hash=0225c4 (our identity)` — the keys
-   live in the named volume, so a recreate cannot move them), `/openapi.json`
-   lists `/api/phy/failures` (401 without a credential), the served JS contains
-   `LoRa PHY failure viewer`, and within 43 s of the restart the scan loop put a
-   real CRC failure through the new retained-FIFO path — `phy-err … irq=0x0056
-   … buf=98@0x00 <hex>` on air, the very bytes the viewer renders. The bench
-   checkout was fast-forwarded to `e887317` as part of the deploy.
+   live in the named volume, so a recreate cannot move them), and
+   `/openapi.json` lists `/api/phy/failures` with `sources`/`unsourced`/
+   `sources_note` and the `PhySourceTally` schema (still 401 without a
+   credential). The ring tally itself is graded offline: 735 daemon tests, and
+   22 CDP checks on a sim run at 1440/390/320 px covering the card's top-source
+   line, the viewer's Most failed sources panel under all three kind filters,
+   the metrics strip and the empty-ring fallback. The bench checkout was
+   fast-forwarded to `a181fee` as part of the deploy.
   **A deploy of an identity change is verified by the startup
   banner, not just the bundle**: `[mc_advertise] node <id> …` / `[nodeinfo]
   !<id> …` / `mc relay ENABLED … path_hash=<id> (our identity)` must read
