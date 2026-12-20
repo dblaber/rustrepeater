@@ -191,6 +191,11 @@ export function MetricsPage() {
   // A MeshCore frame is only ever in one of the two shares, and a frame the PHY
   // could not read is its own term, so the column height *is* the frame count.
   const heard = binMinutes(series, (i) => [series[i].mt, series[i].mc, series[i].crc]);
+  const hasHeaderSplit = summary?.hdr != null;
+  const phyFailures = binMinutes(series, (i) => [
+    series[i].crc,
+    hasHeaderSplit ? (series[i].hdr ?? 0) : 0,
+  ]);
   const decoded = one((b) => b.decoded);
   const txRelay = binMinutes(series, (i) => [
     series[i].relayed,
@@ -326,6 +331,43 @@ export function MetricsPage() {
           </div>
         </ChartCard>
       </div>
+
+      <ChartCard
+        title="LoRa CRC/header failures"
+        hint={hasHeaderSplit ? "CRC/combined + header-only per minute" : "total PHY failures per minute"}
+      >
+        <ColumnChart
+          series={[
+            {
+              name: hasHeaderSplit ? "CRC / combined" : "CRC/header failures",
+              color: RED,
+              values: phyFailures.columns.map((column) =>
+                hasHeaderSplit ? Math.max(0, column[0] - column[1]) : column[0],
+              ),
+              stack: hasHeaderSplit,
+            },
+            ...(hasHeaderSplit
+              ? [
+                  {
+                    name: "Header only",
+                    color: AMBER,
+                    values: phyFailures.columns.map((column) => column[1]),
+                    stack: true,
+                  },
+                ]
+              : []),
+          ]}
+          bins={phyFailures.bins}
+          minutesPerColumn={phyFailures.minutesPerColumn}
+          yLabel="failures"
+        />
+        <div className="chart-note">
+          {summary?.crc.toLocaleString() ?? 0} total ·{" "}
+          {hasHeaderSplit
+            ? `${summary?.hdr?.toLocaleString() ?? 0} header-only`
+            : "header split unavailable from this daemon"}
+        </div>
+      </ChartCard>
 
       {/* Full width on purpose. It used to sit alone in a two-column grid —
           the card that shared its row was dropped in an earlier round — and

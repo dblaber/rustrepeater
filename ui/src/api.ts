@@ -634,6 +634,8 @@ export interface Stats {
   relayed: number;
   tx_err: number;
   crc_err: number;
+  /** Header-only subset of `crc_err`; absent on an older daemon. */
+  hdr_err?: number;
   budget_drops: number;
   slot_switches: number;
   neighbours: number;
@@ -980,6 +982,8 @@ export interface MetricBucket {
   drop: number;
   errors: number;
   crc: number;
+  /** Header-only subset of `crc`; absent on an older daemon. */
+  hdr?: number;
   duty_ms: number;
   neighbours: number;
   /** Per-slot RX/TX, in plan order (`slot_order`), so a stacked chart cannot shuffle. */
@@ -1007,6 +1011,7 @@ export interface MetricsData {
     dup: number;
     drop: number;
     crc: number;
+    hdr?: number;
     errors: number;
     duty_ms: number;
     peak_frames_per_minute: number;
@@ -2132,6 +2137,64 @@ export async function getPacket(
     `/api/snoop/packet/${encodeURIComponent(which)}${qs ? `?${qs}` : ""}`,
   );
 }
+
+/* ------------------------------------------------------------ PHY failures --- */
+
+/** One LoRa CRC/header failure, as answered by `/api/phy/failures`.
+ * Optional fields are absent when the chip or framer could not supply them. */
+export interface PhyFailureRow {
+  seq: number;
+  ts: number;
+  protocol: string;
+  slot: string;
+  kind: "crc" | "header" | string;
+  irq: number;
+  len: number;
+  offset: number;
+  rssi?: number;
+  snr?: number;
+  from?: string;
+  to?: string;
+  id?: string;
+  hop_limit?: number;
+  hop_start?: number;
+  channel_hash?: number;
+  packet?: string;
+  path?: string;
+  hops?: number;
+  mc_dest_hash?: number;
+  mc_src_hash?: number;
+  read_error?: string;
+  raw_hex?: string;
+  header_hex?: string;
+  payload_hex?: string;
+  from_known: boolean;
+  to_known: boolean;
+  from_name?: string;
+  to_name?: string;
+  summary: string;
+  caveats: string[];
+}
+
+export interface PhyFailuresData {
+  events: PhyFailureRow[];
+  cursor: number;
+  count: number;
+  retained: number;
+  capacity: number;
+  heard: number;
+  note: string;
+}
+
+export async function getPhyFailures(
+  n = 100,
+  kind?: "crc" | "header",
+): Promise<PhyFailuresData> {
+  const q = new URLSearchParams({ n: String(n) });
+  if (kind) q.set("kind", kind);
+  return get<PhyFailuresData>(`/api/phy/failures?${q.toString()}`);
+}
+
 /* -------------------------------------------------------- daemon restart --- */
 
 /** The answer to `POST /api/restart` — the envelope `/api/shutdown` answers:

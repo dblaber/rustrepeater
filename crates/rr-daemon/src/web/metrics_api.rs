@@ -97,6 +97,7 @@ pub async fn metrics(State(api): State<Arc<Api>>, Query(q): Query<MetricsQ>) -> 
             "dup": sum(|b| b.dup),
             "drop": sum(|b| b.drop),
             "crc": sum(|b| b.crc),
+            "hdr": sum(|b| b.hdr),
             "errors": sum(|b| b.errors),
             "duty_ms": sum(|b| b.duty_ms),
             "peak_frames_per_minute": buckets.iter().map(|b| b.frames).max().unwrap_or(0),
@@ -150,7 +151,8 @@ mod tests {
     /// `crc_err` moves with `rx` on purpose: the identity the buckets claim
     /// (`frames == mt + mc + crc`) only means something if the fixture obeys it
     /// the way the engine does — the per-slot counters count *every* hearing the
-    /// PHY reported, while `rx` counts only the frames that parsed.
+    /// PHY reported, while `rx` counts only the frames that parsed. The counter
+    /// includes both CRC and header failures.
     fn stats(rx: u64, mc_raw: u64, crc_err: u64) -> StatsView {
         StatsView {
             rx,
@@ -185,6 +187,31 @@ mod tests {
         // Every bucket carries the plan's slots in plan order, even an empty
         // plan, so the chart's shape never depends on what was heard.
         assert!(v["data"]["slot_order"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn header_failures_are_a_subset_of_the_phy_failure_trend() {
+        let api = shared();
+        api.shared.set_slots(vec![slot("longfast-us", 0, 0)]);
+        api.shared.set_stats(StatsView::default());
+        api.shared.set_slots(vec![slot("longfast-us", 5, 0)]);
+        api.shared.set_stats(StatsView {
+            rx: 2,
+            crc_err: 3,
+            hdr_err: 1,
+            ..StatsView::default()
+        });
+
+        let v = read(&api, "/api/metrics?minutes=5").await;
+        let d = &v["data"];
+        assert_eq!(d["summary"]["frames"], 5);
+        assert_eq!(d["summary"]["mt"], 2);
+        assert_eq!(d["summary"]["crc"], 3);
+        assert_eq!(d["summary"]["hdr"], 1);
+        assert_eq!(
+            d["summary"]["crc"].as_u64().unwrap() - d["summary"]["hdr"].as_u64().unwrap(),
+            2
+        );
     }
 
     #[tokio::test]

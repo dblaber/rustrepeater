@@ -139,6 +139,18 @@ carries a strict `Content-Security-Policy` (`script-src 'self'`, no inline scrip
 `rename` and `remove` carry no key at all, and every refusal leaves the file
 byte-identical.
 
+**LoRa PHY failure viewer and metrics split (2026-12-20).** The overview's
+**CRC/header failures** card opens `PhyFailureDialog`, backed by the separate
+`GET /api/phy/failures` ring (`phy.rs`, `web/phy_api.rs`). The scan loop keeps
+the FIFO bytes it already reads, plus IRQ/signal and best-effort framing; it
+never probes a header-error buffer unconditionally because fact 18's stale-frame
+risk applies. The dialog shows raw/header/payload hex and labels damaged header
+addresses unverified, with known-neighbour names as claims and MeshCore hashes
+as hashes. `stats.crc_err` remains the combined PHY-failure counter for the
+existing frame identity; `stats.hdr_err` / `MetricBucket.hdr` are the header-only
+subset, and Metrics has a dedicated CRC/combined + header-only trend. Empty,
+short, failed-read and malformed frames all have explicit caveats.
+
 **The snoop feed, metrics and the air pulse landed 2026-11-28.** `/api/snoop` +
 `/api/snoop/events` (`web/snoop_api.rs`) are a second ring beside the event log —
 `SNOOP_CAP = 5000` **structured** rows (`server::SnoopEntry`: airframe, slot, channel
@@ -3280,6 +3292,8 @@ is genuinely absent there).
   /`note_failed`, monotonic `last_ts` persisted so a restart cannot re-advertise
   inside the interval), `nodeinfo.rs` (`[nodeinfo]`: the signed Meshtastic identity,
   `plan_frame` → `emit_frame`, same persistence; the key decides the node number),
+  `phy.rs` (the bounded LoRa CRC/header failure record and its unverified
+  framing view; `web/phy_api.rs` serves it without touching the radio),
   `position.rs` (`[position]`: the fixed-position broadcast — `FixedPosition::
   effective_interval_s` applies firmware's 21 960 s stationary raise instead of
   refusing the file's smaller number; `plan_frame` builds a **signed** Meshtastic

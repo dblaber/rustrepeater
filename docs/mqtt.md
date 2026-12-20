@@ -419,7 +419,7 @@ held.
  "monitor":false,"survey":false,"uptime_s":3721,
  "radio_link":{"state":"up","since_epoch":1764400000,"reconnect_attempts":0},
  "rx":412,"mc_raw":18,"mc_dup":9,"mc_fwd":3,"dup":77,"skip":0,"relayed":26,
- "tx_err":0,"crc_err":31,"budget_drops":0,"slot_switches":1860,
+ "tx_err":0,"crc_err":31,"hdr_err":4,"budget_drops":0,"slot_switches":1860,
  "neighbours":13,"snoop_retained":5000,
  "duty":{"used_ms":184220,"budget_ms":3600000},
  "slots":[{"name":"longfast-us","protocol":"meshtastic","freq_hz":906875000,
@@ -549,7 +549,7 @@ names this session's shape and what it could not uplink:
 ```json
 {"ts":1764400060,"radio":"primary","uptime_s":3781,
  "counters":{"rx":415,"mc_raw":18,"mc_dup":9,"mc_fwd":3,"dup":77,"skip":0,
-             "relayed":26,"tx_err":0,"crc_err":31,"budget_drops":0,
+             "relayed":26,"tx_err":0,"crc_err":31,"hdr_err":4,"budget_drops":0,
              "slot_switches":1890,"bridge_offer":0,"bridge_tx":0,"bridge_drop":0},
  "gauge":{"neighbours":13,"snoop_retained":5000,"events_retained":200,
           "duty_used_ms":184220,"duty_budget_ms":3600000},
@@ -562,7 +562,8 @@ names this session's shape and what it could not uplink:
 * `counters` are the engine's **since-start** totals, not deltas. A dashboard that
   wants per-minute rates subtracts two samples, and a daemon restart resets them —
   the same identity `/api/metrics` documents: `rx` counts every hearing the PHY
-  reported, so a CRC failure is its own term (`crc_err`) and MeshCore frames also
+  reported, so a PHY failure is its own term (`crc_err`, with `hdr_err` the
+  header-only subset) and MeshCore frames also
   appear in `mc_raw`.
 * `gauge` is the value at the instant of the sample. `neighbours` in particular is
   never a delta.
