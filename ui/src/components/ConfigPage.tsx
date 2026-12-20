@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, ChevronDown, ChevronUp } from "lucide-react";
-import { get, post, ApiError, type ChannelRow, type McAdvertiseView, type NodeInfoView, type PositionFileView, type ReloadAnswer } from "../api";
+import { get, post, ApiError, type ChannelRow, type IdentityEntity, type McAdvertiseView, type NodeInfoView, type PositionFileView, type ReloadAnswer, type Status } from "../api";
 import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
 import { useRoute } from "../router";
@@ -52,6 +52,11 @@ interface EffectivePlan {
   mc_advertise: McAdvertiseView;
   nodeinfo?: NodeInfoView | null;
   position?: PositionFileView | null;
+  /** The named identity entities the file declares (the legacy tables included
+   * as their implicit ids, enabled ones only): what the Broadcasts row and the
+   * Troubleshooting section read, so a `[[identities]]` row is never reported
+   * as "disabled" by the singleton table it replaced. */
+  identities?: IdentityEntity[] | null;
   bridge: { enabled: boolean; mt_shift: boolean; mt_require_channel: boolean; mc_shift: boolean };
   state_path: string;
   server_port: number | null;
@@ -145,6 +150,10 @@ export function ConfigPage() {
   const credential = useAuth().version();
   const { navigate } = useRoute();
   const { data, error, loading, refresh } = usePoll<ConfigData>(() => get<ConfigData>("/api/config"), 5000, [credential]);
+  // The run's own report — radio link, armed identities, the bus, the pending
+  // restart — which `/api/config` does not carry. The Troubleshooting section
+  // reads it; a daemon that never answers it leaves the section saying so.
+  const { data: status } = usePoll<Status>(() => get<Status>("/api/status"), 5000, [credential]);
   const [editor, setEditor] = useState("");
   /** The editor's one answer, in the shape every write on this app answers:
    * title, one clause, the paths as chips — and the wait when the daemon parked
@@ -154,7 +163,7 @@ export function ConfigPage() {
   const [busy, setBusy] = useState<"validate" | "apply" | null>(null);
   /** What the operator touches stays open; the set-once facts and the paste box
    * fold into one Advanced disclosure (operator ask, 2026-12-11). */
-  const [open, setOpen] = useState<Record<string, boolean>>({ plan: true, web: true, slots: true, bus: true, advanced: false });
+  const [open, setOpen] = useState<Record<string, boolean>>({ plan: true, web: true, slots: true, bus: true, trouble: true, advanced: false });
   const toggle = (k: string) => setOpen((o) => ({ ...o, [k]: !o[k] }));
 
   const runValidate = async () => {
@@ -213,6 +222,144 @@ export function ConfigPage() {
   } · flood-path hash ${eff.mc_relay.path_hash ?? "unset"} · transport scopes: ${
     eff.mc_relay.transport_codes.length ? eff.mc_relay.transport_codes.join(", ") : "wildcard (unscoped floods)"
   }`;
+
+  // Identity-aware broadcast facts: a `[[identities]]` row is the advert or
+  // nodeinfo this file actually declares, and the legacy singletons above are
+  // the fallback for a daemon older than the field. An enabled row no slot
+  // carries is **dormant** — the row says so, because "disabled" would be
+  // wrong and a cadence would be a schedule nothing runs.
+  const ents = eff.identities;
+  const mcE = ents?.find((e) => e.kind === "mc_advertise" && e.enabled);
+  const niE = ents?.find((e) => e.kind === "nodeinfo" && e.enabled);
+  const posE = ents?.find((e) => e.kind === "position" && e.enabled);
+  const dormantTag = " — no slot carries it";
+  const mcBroadcast = mcE
+    ? `MeshCore advert ${mcE.name ?? "?"} every ${period(mcE.interval_s)}${mcE.slot ? "" : dormantTag}`
+    : eff.mc_advertise.enabled
+      ? `MeshCore advert ${eff.mc_advertise.name ?? "?"} every ${period(eff.mc_advertise.interval_s)}`
+      : "MeshCore advert disabled";
+  const niBroadcast = niE
+    ? `Meshtastic nodeinfo ${niE.long_name ?? "?"} every ${period(niE.interval_s)}${niE.slot ? "" : dormantTag}`
+    : eff.nodeinfo?.enabled
+      ? `Meshtastic nodeinfo every ${period(eff.nodeinfo.interval_s)}`
+      : "Meshtastic nodeinfo disabled";
+  const posBroadcast = posE
+    ? `Fixed position every ${period(posE.interval_s)}${posE.slot ? "" : dormantTag}`
+    : eff.position?.enabled
+      ? `Fixed position every ${period(eff.position.interval_s)}`
+      : "Fixed position disabled";
+
+  // The Troubleshooting list: what is wrong or worth knowing about **this
+  // run**, each line pointing at the page that fixes it. The rows above state
+  // the plan; this states its problems, so "why is nothing repeating" has one
+  // answer on one page. A fact the daemon does not report (an old daemon
+  // without `identity`) is skipped, never guessed.
+  const problems: Array<{ k: string; v: string }> = [];
+  const link = status?.radio_link;
+  if (link?.state === "lost") {
+    problems.push({
+      k: "Radio link",
+      v: `lost — ${link.last_error ?? "no error recorded"} · ${link.reconnect_attempts} reconnect attempt${link.reconnect_attempts === 1 ? "" : "s"}`,
+    });
+  }
+  if (status?.monitor) {
+    problems.push({ k: "Mode", v: "monitor — this run receives and decodes, never transmits" });
+  } else if (status?.mode === "survey" || status?.survey === true) {
+    problems.push({ k: "Mode", v: "survey — the scan window is open" });
+  }
+  if (!eff.mc_relay.enabled) {
+    problems.push({
+      k: "MeshCore relay",
+      v: "off — packets are counted, never relayed; the switch is in Running plan",
+    });
+  } else if (!eff.mc_relay.path_hash) {
+    problems.push({ k: "MeshCore relay", v: "armed, but no flood-path hash — forwards are dropped" });
+  }
+  if (!status?.monitor && status?.identity) {
+    // Armed is the run's truth; an enabled entity no slot carries is dormant,
+    // which is a state to fix rather than a value to print.
+    if (status.identity.meshcore?.armed !== true) {
+      if (mcE) {
+        problems.push({
+          k: "MeshCore adverts",
+          v: `“${mcE.name ?? mcE.id}” is enabled, but no slot carries it — assign it on Slots`,
+        });
+      } else if (!eff.mc_advertise.enabled) {
+        problems.push({ k: "MeshCore adverts", v: "off — peers cannot learn this node's name" });
+      }
+    }
+    if (status.identity.meshtastic?.armed !== true && niE) {
+      problems.push({
+        k: "Meshtastic nodeinfo",
+        v: `“${niE.long_name ?? niE.id}” is enabled, but no slot carries it — assign it on Slots`,
+      });
+    }
+  }
+  const badKeys = eff.channels.filter((c) => !c.key.ok);
+  if (badKeys.length > 0) {
+    problems.push({
+      k: "Channel keys",
+      v: `${badKeys.map((c) => c.name).join(", ")} ${badKeys.length === 1 ? "does" : "do"} not decode${badKeys[0].key.error ? ` — ${badKeys[0].key.error}` : ""}`,
+    });
+  }
+  const blind = eff.slots.filter((s) => s.window_ms <= 0);
+  if (blind.length > 0) {
+    problems.push({
+      k: "Scan plan",
+      v: `${blind.map((s) => s.name).join(", ")} — the dwell holds no 128-byte frame, so the slot hears nothing`,
+    });
+  }
+  if (eff.scan === "cad" && !eff.cad.fits) {
+    problems.push({ k: "Scan plan", v: `CAD cycle does not fit the shortest preamble — ${eff.cad.report}` });
+  }
+  if (status?.mqtt) {
+    for (const air of ["meshtastic", "meshcore"] as const) {
+      const bus = status.mqtt[air];
+      if (bus.configured && !bus.connected) {
+        problems.push({ k: `MQTT (${air})`, v: bus.last_error ?? "not connected" });
+      }
+    }
+  }
+  if (status?.config?.pending === true) {
+    problems.push({ k: "Config file", v: "the file differs from this run — restart to apply" });
+  }
+
+  /** The dump: everything a remote diagnosis needs, assembled from the two
+   * polls this page already makes — no new endpoint, no secret (the config
+   * half is the API's own redacted view, and the identity half carries public
+   * keys and paths only). */
+  const downloadDump = () => {
+    const payload = {
+      generated: new Date().toISOString(),
+      daemon: status
+        ? {
+            version: status.version,
+            commit: status.commit ?? null,
+            tag: status.tag ?? null,
+            mode: status.mode ?? null,
+            monitor: status.monitor,
+            started: status.started,
+            now: status.now ?? null,
+          }
+        : null,
+      radio_link: status?.radio_link ?? null,
+      mqtt: status?.mqtt ?? null,
+      identity: status?.identity ?? null,
+      config_file: data?.source ?? null,
+      config: data?.config ?? null,
+      redacted_settings: data?.redacted ?? [],
+      effective: data?.effective ?? null,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `rustrepeater-dump-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
 
   return (
     <>
@@ -306,17 +453,7 @@ export function ConfigPage() {
           k="Broadcasts"
           v={
             <>
-              {eff.mc_advertise.enabled
-                ? `MeshCore advert ${eff.mc_advertise.name ?? "?"} every ${period(eff.mc_advertise.interval_s)}`
-                : "MeshCore advert disabled"}{" "}
-              ·{" "}
-              {eff.nodeinfo?.enabled
-                ? `Meshtastic nodeinfo every ${period(eff.nodeinfo.interval_s)}`
-                : "Meshtastic nodeinfo disabled"}{" "}
-              ·{" "}
-              {eff.position?.enabled
-                ? `Fixed position every ${period(eff.position.interval_s)}`
-                : "Fixed position disabled"}{" "}
+              {mcBroadcast} · {niBroadcast} · {posBroadcast}{" "}
               <button
                 type="button"
                 className="btn sm ghost"
@@ -329,6 +466,29 @@ export function ConfigPage() {
           }
           mono
         />
+      </Section>
+
+      {/* The one place that answers "why is nothing happening": the run's own
+          problems, each with the page that fixes it, plus a dump of the
+          redacted config and the run's status for a remote diagnosis. */}
+      <Section title="Troubleshooting" open={open.trouble} onToggle={() => toggle("trouble")}>
+        {status === undefined ? (
+          <p className="n" style={{ marginTop: 0 }}>Reading the run's status…</p>
+        ) : problems.length === 0 ? (
+          <p className="n" style={{ marginTop: 0 }}>No problems found in this run.</p>
+        ) : (
+          <div>
+            {problems.map((p) => (
+              <Row key={p.k} k={p.k} v={p.v} />
+            ))}
+          </div>
+        )}
+        <div style={{ display: "flex", gap: 10, alignItems: "center", marginTop: 12 }}>
+          <button type="button" className="btn sm" onClick={downloadDump}>
+            <FileText size={13} /> Download dump
+          </button>
+          <span className="hist-label">JSON with the redacted config and this run's status — no secrets, safe to share.</span>
+        </div>
       </Section>
 
       <Section title="Slots" open={open.slots} onToggle={() => toggle("slots")}>
