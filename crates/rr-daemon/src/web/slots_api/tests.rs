@@ -1522,3 +1522,132 @@ fn a_slots_relay_key_round_trips_and_the_view_resolves_it() {
         serde_json::Value::String("slot".into())
     );
 }
+
+/// A slot that arms MeshCore relaying on a file with no `path_hash` gets the one
+/// derivable stamp in the same write — the slots half of the repair
+/// `POST /api/config/mc_relay` has always performed. It exists because the
+/// dashboard has no `path_hash` editor: without it, the one click that turns
+/// relaying on answered a wall of validation prose with no way to act on it.
+/// The deployed shape is the fixture: the armed MeshCore identity is an
+/// `[[identities]]` row, and the file has no `[mc_relay]` table at all.
+#[tokio::test]
+async fn arming_meshcore_relaying_writes_the_auto_path_hash_repair() {
+    let base = format!(
+        "{BASE}\n[[identities]]\nid = \"mc-main\"\nkind = \"mc_advertise\"\nenabled = \
+         true\nname = \"repair bench\"\n"
+    );
+    let run = Run::new(&base);
+    let api = run.api();
+    let before = std::fs::read_to_string(&run.path).expect("read the file");
+
+    let mut drafts = base_drafts();
+    drafts[1].relay = Some(true); // meshcore-us opts in
+    let body_text = body(serde_json::to_value(&drafts).unwrap(), None);
+
+    // Preview: the repair is in the candidate and the warnings, and the file is
+    // untouched — Preview answers what Apply would.
+    let mut preview: Value = serde_json::from_str(&body_text).expect("the body");
+    preview["dry_run"] = json!(true);
+    let (status, v) = call(
+        api.clone(),
+        Method::POST,
+        "/api/config/slots",
+        &preview.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let warnings = v["data"]["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("path_hash")),
+        "the preview names the repair: {warnings:?}"
+    );
+    assert!(
+        v["data"]["new_toml"]
+            .as_str()
+            .unwrap()
+            .contains("path_hash = \"auto\""),
+        "the preview's candidate carries the stamp: {:?}",
+        v["data"]["new_toml"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(&run.path).expect("re-read the file"),
+        before,
+        "the preview wrote nothing"
+    );
+
+    // The write: the repair landed in the file beside the opt-in.
+    let (status, v) = call(api, Method::POST, "/api/config/slots", &body_text).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let written = std::fs::read_to_string(&run.path).expect("re-read the file");
+    assert!(
+        written.contains("path_hash = \"auto\""),
+        "the repair landed: {written}"
+    );
+    assert!(
+        written.contains("relay = true"),
+        "and so did the opt-in: {written}"
+    );
+}
+
+/// The repair is for the **absent** key only: a typed value keeps its bytes even
+/// when malformed (overwriting an operator's bytes is worse than the refusal),
+/// and a file with no armed MeshCore identity keeps the validation refusal —
+/// which names both fixes. Both refusals leave the file untouched.
+#[tokio::test]
+async fn the_relay_stamp_repair_never_overwrites_and_never_invents() {
+    // Typed but malformed: the validator's refusal, and the value is untouched.
+    let base = format!(
+        "{BASE}\n[mc_relay]\nenabled = false\npath_hash = \"not-hex\"\n[[identities]]\nid = \
+         \"mc-main\"\nkind = \"mc_advertise\"\nenabled = true\nname = \"repair bench\"\n"
+    );
+    let run = Run::new(&base);
+    let api = run.api();
+    let before = std::fs::read_to_string(&run.path).expect("read the file");
+    let mut drafts = base_drafts();
+    drafts[1].relay = Some(true);
+    let (status, v) = call(
+        api.clone(),
+        Method::POST,
+        "/api/config/slots",
+        &body(serde_json::to_value(&drafts).unwrap(), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["new_toml"].as_str().unwrap().contains("not-hex"),
+        "a typed value is never overwritten: {:?}",
+        v["new_toml"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(&run.path).expect("re-read the file"),
+        before,
+        "a refusal writes nothing"
+    );
+
+    // No armed identity: nothing to derive, so the refusal stands.
+    let run2 = Run::new(&format!("{BASE}\n[mc_relay]\nenabled = false\n"));
+    let api2 = run2.api();
+    let before2 = std::fs::read_to_string(&run2.path).expect("read the file");
+    let mut drafts2 = base_drafts();
+    drafts2[1].relay = Some(true);
+    let (status, v) = call(
+        api2,
+        Method::POST,
+        "/api/config/slots",
+        &body(serde_json::to_value(&drafts2).unwrap(), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    let err = v["error"].as_str().expect("the refusal");
+    assert!(
+        err.contains("storm") || err.contains("path_hash"),
+        "the refusal names the stamp: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&run2.path).expect("re-read the file"),
+        before2,
+        "a refusal writes nothing"
+    );
+}

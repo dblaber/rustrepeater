@@ -3226,6 +3226,25 @@ each amending or extending one above.
   option names the table's value. The outage this fixed was configuration (the
   deployed file's `[mc_relay] enabled = false`), but the operator's ask stands:
   the switch belongs where the slot is edited.
+  **The same operator's first click found two gaps the round's tests could not
+  see**, both fixed the same day: (a) a slot opt-in on a file with no
+  `path_hash` answered the validation wall with no UI way to act on it — the old
+  toggle route repaired that (auto-wrote `path_hash = "auto"`), the new write
+  path did not, and the repair's own condition was stale (legacy
+  `[mc_advertise].enabled` only, blind to `[[identities]]` rows). `slots_api` now
+  performs the same repair — absent key only, armed identity required
+  (`mc_advert_armed`), warning in the answer, Preview included — and the mc_relay
+  route's repair asks `mc_advert_armed` too. (b) **The startup stamp resolution
+  was gated on the table's bit** (`if cfg.mc_relay.enabled`), so a slot opt-in
+  with `path_hash = "auto"` resolved nothing and forwarding stayed off — heard,
+  decoded, never repeated, with the banner the only witness. The gate is
+  `any_mc_slot_relaying()` now, the same resolver the relay itself asks, and
+  `a_slot_opt_in_with_an_auto_path_hash_stamps_its_forward` pins it (verified to
+  fail with the old gate restored — the both-directions test above missed it
+  because both of its runs name an explicit hash, which resolves at `Run::new`).
+  `replay.rs` and the presets starter follow the resolver too, and the
+  advertiser banner prints the key path and interval the entity actually loaded
+  (it used to print the legacy table's, naming a key file the run never opened).
 - **The MQTT credential chain never refuses** (operator instruction): 
   `resolve_chain` is env-if-set-and-non-empty → stored `password` → `None`, and 
   both startup bails (unset variable with nothing stored; empty-string variable) 

@@ -684,8 +684,8 @@ curl -s -u admin:pass -X POST localhost:8080/api/config/mqtt \
      -H 'content-type: application/json' -d '{"meshcore":{"password":"hunter2"}}' \
      | jq '.data | {changed, restart_required, warnings, new_toml}'
 
-# MeshCore relay on/off — the one bit that decides whether a heard MeshCore
-# frame may leave this radio (see *MeshCore relay* below).
+# MeshCore relay — the plan-wide default a slot's `relay` key overrides
+# (the switch itself is per slot; see *MeshCore relay* below).
 curl -s -X POST localhost:8080/api/config/mc_relay -H 'content-type: application/json' \
      -d '{"enabled":true}' | jq '.data | {enabled, changed, restart_required, warnings}'
 ```
@@ -870,6 +870,10 @@ at all, fact 30) and an absent `dwell_ms` is what keeps a dwell following the
 slot's own airtime — so posting a plan back untouched changes nothing about the
 slots it did not mention. The thirteenth key is `role`, and it is absent more often
 than not: a slot that names none takes `[relay] role` (see *Meshtastic role* above).
+A MeshCore slot may also carry `relay` (a bool): the per-slot MeshCore forwarding
+switch, absent = inherit `[mc_relay] enabled`, `true`/`false` overriding it either
+way (see *MeshCore relay* below). A `relay` on a Meshtastic slot does nothing —
+the key stays in the file with a startup WARN, the same treatment `role` gets.
 Next to each draft, `effective` splits the two answers:
 `preamble`/`sync_word`/`ldro` are what the file said (a string, null when it said
 nothing) and `derived_*` is what the radio is told; `dwell_ms`,
@@ -880,7 +884,14 @@ derivation, and a role is not one.
 
 `POST` takes the whole plan and answers what applying it would do. Only the
 `[slot]`/`[[slots]]` region is rewritten — every other table keeps its bytes,
-comments included — and inside it a key whose value did not move keeps the text
+comments included — with **one exception**: a plan that arms MeshCore relaying
+(a slot's `relay = true`, or the file's `[mc_relay] enabled`) on a file whose
+`[mc_relay] path_hash` is absent gets `path_hash = "auto"` written in the same
+write — the one stamp the engine can derive, taken from the armed MeshCore
+identity (`[mc_advertise]` or an enabled `[[identities]]` row) — and the answer
+says so in `warnings`. A typed value is never overwritten (a malformed one still
+refuses, with the file's bytes intact), and with no armed identity the validation
+refusal stands. Inside the region a key whose value did not move keeps the text
 the file used for it, so `freq_hz = 906_875_000` and `sync_word = 0x1424` come
 back unchanged and the diff lists only what was actually edited. The blocks
 themselves are rebuilt from the canonical key set, so a comment sitting *between*
@@ -924,18 +935,26 @@ not this endpoint's call.
   what the write overwrites: a stale buffer shows up as the change it would make
   to the file, not as a no-op.
 
-### MeshCore relay — `POST /api/config/mc_relay`
+### MeshCore relay — the slot switch, and `POST /api/config/mc_relay`
 
 ```sh
+# The switch itself is per slot: /slots carries a relay select per MeshCore
+# slot, and POST /api/config/slots writes it (see *The slot editor* above).
 curl -s -X POST localhost:8080/api/config/mc_relay -H 'content-type: application/json' \
-     -d '{"enabled":true}'   # or {"enabled":false}
+     -d '{"enabled":true}'   # or {"enabled":false} — the plan-wide default
 ```
 
-`[mc_relay] enabled` is the one bit that decides whether a MeshCore frame the scan
-loop heard may be forwarded. It is small and easy to get wrong silently: with
-`enabled = false` the loop returns before the relay decision is logged, so RX
-looks healthy (a decoded frame, a snoop row) and TX stays at zero with no refusal
-line to explain it — the dashboard's `/config` row is the switch.
+MeshCore forwarding is decided **per slot**: a MeshCore slot's `relay` key
+overrides `[mc_relay] enabled` in either direction, and the question the engine,
+the validator and the banner all ask is `Config::any_mc_slot_relaying()` — one
+resolver, so a slot that opted in cannot be told "relay is off" by the table it
+overrides. `[mc_relay] enabled` remains the default a slot inherits when it names
+no `relay` of its own, and this route still moves that one bit for callers that
+want the plan-wide default. It is small and easy to get wrong silently: with
+relaying off the loop returns before the relay decision is logged, so RX looks
+healthy (a decoded frame, a snoop row) and TX stays at zero with no refusal line
+to explain it — the dashboard's `/slots` is the switch, and /config's row is a
+read-only resolved view pointing at it.
 
 The body moves **only** `enabled`; `same_slot`, `contention`, `max_hops` and
 `transport_codes` stay as the file states them, and an unknown key is a 400, not
@@ -946,10 +965,13 @@ cannot leak through diff context.
 Two things are answered rather than assumed:
 
 * **A missing stamp.** A relayed copy must carry this node's flood-path hash. If
-  the file has no `path_hash` and arms `[mc_advertise]`, the same write puts
-  `path_hash = "auto"` beside the bit (the identity the engine can resolve it
-  from) and says so in `warnings`. A file with no enabled advert is refused by
-  the startup validator instead — 400 with `new_toml` and `diff`, file untouched.
+  the file has no `path_hash` and arms a MeshCore identity — `[mc_advertise]`
+  **or** an enabled `[[identities]]` row — the same write puts `path_hash =
+  "auto"` beside the bit (the identity the engine can resolve it from) and says
+  so in `warnings`. The slots route performs the same repair when a slot's
+  `relay = true` arms relaying (see *The slot editor*). A file with no armed
+  identity is refused by the startup validator instead — 400 with `new_toml` and
+  `diff`, file untouched.
 * **A one-radio plan.** `enabled = true` with `same_slot = false` has no egress
   slot for a MeshCore forward. The route does not change that direction for the
   operator; the answer carries a `warnings` line naming `same_slot`.
