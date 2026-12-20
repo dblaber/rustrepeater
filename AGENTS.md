@@ -3239,6 +3239,31 @@ each amending or extending one above.
   `replay.rs` and the presets starter follow the resolver too, and the
   advertiser banner prints the key path and interval the entity actually loaded
   (it used to print the legacy table's, naming a key file the run never opened).
+ - **`[mc_relay] max_hops` defaults to firmware's ceiling (64), not 3** (2026-12-20
+   evening, the operator's "still not turning on … route display … ping" round).
+   The relay was armed and stamping (`path_hash=788344 (our identity)`) but the
+   deployed net's traffic arrives at 6–19 flood stamps and the gate
+   `path_hops() >= max_hops` defaulted `max_hops` to 3, so **every** deep flood
+   was refused with `mc fwd skip: max_hops`. Firmware has no such threshold:
+   `Mesh::routeRecvPacket` (`mc:src/Mesh.cpp:344-357`) relays any flood where
+   `(n+1)*getPathHashSize() <= MAX_PATH_SIZE` (64 B), and
+   `forward_for_relay`→`append_path` already enforces exactly that ("path full").
+   `path_hops()` is bounded at 63 (6-bit count), so a default of 64 makes the
+   invented gate provably never fire; it stays as an opt-in tightening. The stamp
+   itself was proven **byte-faithful** (the operator's "check the way the path is
+   being stamped … please compare"): firmware appends `Identity::copyHashTo` =
+   `pub_key[..frame's hash_size]` and bumps the count, `append_path` does the same
+   and keeps the size bits — confirmed against the live b4/35 captured-copy test
+   and the three frames fadeface emitted (`21 01 78`, `09 43 …78 83`,
+   `15 81 78 83 44`), each decoding exactly as firmware would build it. Two things
+   that round also settled: the net carries 2-/3-byte path-hash frames that shipped
+   firmware never produces (`PATH_HASH_SIZE 1`, origination writes `path_len = 0`)
+   — a non-firmware sender's, relayed faithfully, not our stamp; and a 1-byte stamp
+   resolves only on a client holding our advert, whose next flood-advert was ~43 h
+   out (the 47 h default), so "Send Broadcast Now" or a shorter interval is the fix
+   for a client that missed it. `a_deep_path_flood_is_relayed_because_firmware_has_no_hop_threshold`
+   grades a 16-stamp copy byte-for-byte and was verified to FAIL with 3 restored.
+   **The deployed container needs the new image (or `max_hops = 64`) to benefit.**
 - **The MQTT credential chain never refuses** (operator instruction): 
   `resolve_chain` is env-if-set-and-non-empty → stored `password` → `None`, and 
   both startup bails (unset variable with nothing stored; empty-string variable) 

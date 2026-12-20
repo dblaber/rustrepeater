@@ -891,8 +891,15 @@ copy.
   byte-for-byte (`relay::tests::
   our_forward_is_byte_identical_to_a_captured_repeater_copy`). So when a repeat
   goes unattributed, suspect the *value* of the stamp, not the framing.
-- Hop limits: `max_hops` is compared against the **ingress** count before we
-  stamp, like upstream (`n >= flood_max` → drop).
+- Hop limits: firmware has **no** hop threshold. `Mesh::routeRecvPacket`
+  (`mc:src/Mesh.cpp:344-357`) relays any flood whose path still fits one more
+  stamp — `(n + 1) * getPathHashSize() <= MAX_PATH_SIZE` (64 bytes) — and
+  `forward_for_relay`/`append_path` enforce exactly that ceiling ("path full").
+  `[mc_relay] max_hops` is an **optional tightening** on top; its default (64)
+  is past the deepest `path_hops()` can hold (63), so it never fires and a deep
+  mesh is relayed like every other repeater on it. The old default of 3 was a
+  bug: it refused every frame on a net whose traffic arrived at 6–19 hops,
+  leaving the relay armed, stamped and silent (the 2026-12-20 outage).
 - **No delay is needed to be faithful.** Upstream's retransmit delay is
   `rand(0, 5*t+1)` with `t = est_airtime * tx_delay_factor`, and
   `tx_delay_factor` defaults to `0` (`CommonCLI.h`), so a stock repeater

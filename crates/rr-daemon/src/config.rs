@@ -1737,8 +1737,10 @@ pub struct McChannel {
 /// MeshCore is flood-routed, so a repeater that retransmits everything it
 /// hears can storm a live net. This relay therefore charges the egress slot's
 /// airtime budget, drops frames whose flood path already contains our own hash
-/// (armed when `path_hash` is configured), refuses anything past `max_hops`,
-/// and by default refuses the slot a frame arrived on — see `same_slot`. The
+/// (armed when `path_hash` is configured), optionally refuses anything deeper
+/// than `max_hops` (the default is firmware's own path-capacity ceiling, so by
+/// default a deep mesh is relayed like every other repeater on it), and by
+/// default refuses the slot a frame arrived on — see `same_slot`. The
 /// copy it transmits is the heard frame with our `path_hash` appended to the
 /// flood path and the hop count bumped, which is what a real MeshCore repeater
 /// does (`Mesh::routeRecvPacket`, fact 20); a verbatim copy is what storms a
@@ -1747,7 +1749,21 @@ pub struct McChannel {
 #[serde(default, deny_unknown_fields)]
 pub struct McRelay {
     pub enabled: bool,
-    /// Stop forwarding once a frame's path has this many hops.
+    /// Optional tightening: refuse to forward once a frame's flood path already
+    /// carries this many stamps.
+    ///
+    /// **Firmware has no such threshold.** `Mesh::routeRecvPacket`
+    /// (`mc:src/Mesh.cpp:344-357`) relays any flood whose path still fits one
+    /// more stamp — `(n + 1) * hash_size <= MAX_PATH_SIZE`, 64 bytes, i.e. up
+    /// to 63 one-byte hashes — and `forward_for_relay` enforces exactly that
+    /// ceiling ("path full"). The default (64) therefore *is* the firmware
+    /// behaviour: `path_hops()` never exceeds 63, so this check never fires and
+    /// a deep mesh is relayed like every other repeater on it.
+    ///
+    /// A lower value is an operator choice to stop repeating earlier and save
+    /// airtime, but it makes this node deaf to traffic deeper than it — the
+    /// 2026-12-20 outage was the old default of 3 refusing every frame on a net
+    /// whose traffic arrived at 9–19 hops, leaving the relay armed and silent.
     pub max_hops: usize,
     /// Also forward `ADVERT` floods (they storm harder than chat traffic).
     pub adverts: bool,
@@ -1824,7 +1840,7 @@ impl Default for McRelay {
     fn default() -> Self {
         Self {
             enabled: false,
-            max_hops: 3,
+            max_hops: 64,
             adverts: false,
             same_slot: false,
             path_hash: None,
