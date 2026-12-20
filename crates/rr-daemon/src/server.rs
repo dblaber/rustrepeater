@@ -2347,6 +2347,13 @@ pub struct Shared {
     /// on its timer. A parked request for the same reason as `tx_req` — the scan
     /// loop owns the radio, and only `emit_frame` reaches the air (fact 32).
     advert_req: Mutex<Option<String>>,
+    /// Why each identity protocol has nothing armed, pushed by the scan loop at
+    /// startup: `None` = nothing to explain (armed, or nothing enabled).
+    /// `Some(id)` = an enabled identity of that kind exists but no slot carries
+    /// it — dormant — and `id` names the first such entity, so the `not_armed`
+    /// refusal can point at the row the operator has to assign instead of
+    /// telling them to enable something the file already enables.
+    identity_dormant: Mutex<(Option<String>, Option<String>)>,
     /// The TX-capable channel rows the scan loop armed at startup, for the
     /// `/tx` form and for validating `send`'s `channel`. Pushed by the engine,
     /// read by both transports — the same rule as every other view here: the
@@ -3341,6 +3348,24 @@ impl Shared {
         (v.meshtastic.armed, v.meshcore.armed)
     }
 
+    /// Record why each identity protocol has nothing armed (see the field).
+    /// Pushed by the scan loop at startup; every config change re-execs the
+    /// run, so this cannot go stale within one.
+    pub fn note_identity_dormant(&self, meshtastic: Option<String>, meshcore: Option<String>) {
+        *self
+            .identity_dormant
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = (meshtastic, meshcore);
+    }
+
+    /// The dormant identities recorded at startup: `(meshtastic, meshcore)`.
+    pub fn identity_dormant(&self) -> (Option<String>, Option<String>) {
+        self.identity_dormant
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     /// What the TX form offers. Called once by the scan loop after it has built
     /// its keyrings, so a row here is a row the loop can actually sign with —
     /// not a table parsed back out of the config file.
@@ -3431,6 +3456,33 @@ fn serve_stream(stream: TcpStream, shared: Arc<Shared>) {
 /// repeater for a week — a longer survey is a CLI run with `--seconds`.
 const DEFAULT_SCAN_MINUTES: u64 = 15;
 const MAX_SCAN_MINUTES: u64 = 1440;
+
+/// One airframe's `not_armed` sentence: the state this run is actually in,
+/// and the remedy that matches it. An identity that is **enabled but dormant**
+/// (no slot carries it) must not be told "enable the table and restart" — that
+/// is the wrong thing to do for something the file already enables, and it is
+/// what the operator's 2026-12-20 report hit: the row was enabled, no slot
+/// carried it, and the refusal advised a restart that would change nothing.
+/// `other` names the armed airframe, for the one hint that is always true.
+fn advert_unarmed_reason(
+    kind: &str,
+    table: &str,
+    dormant: Option<String>,
+    other: Option<&str>,
+) -> String {
+    match dormant {
+        Some(id) => format!(
+            "The {kind} identity {id:?} is enabled but no slot carries it — a dormant \
+             identity cannot transmit; assign it on /slots."
+        ),
+        None => {
+            let alt = other
+                .map(|o| format!(", or choose {o}"))
+                .unwrap_or_default();
+            format!("No {kind} broadcast is active in this run. Enable {table} and restart{alt}.")
+        }
+    }
+}
 
 /// Pure request dispatch (unit-testable without hardware).
 pub fn dispatch(shared: &Shared, req: Value) -> Value {
@@ -3778,19 +3830,37 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 )});
             }
             let (mt, mc) = shared.advert_sides();
+            let (dorm_mt, dorm_mc) = shared.identity_dormant();
             let want_mt = matches!(which.as_str(), "meshtastic" | "both" | "any");
             let want_mc = matches!(which.as_str(), "meshcore" | "both" | "any");
-            if (want_mt && !mt) && (want_mc && !mc) {
-                return json!({"ok": false, "code": "not_armed", "error":
-                    "No identity broadcast is active in this run — monitor mode never transmits. Enable [nodeinfo] or [mc_advertise] and restart"});
-            }
+            // One sentence per airframe asked for and not armed, each naming
+            // its own state and its own remedy: an identity that is enabled
+            // but **dormant** (no slot carries it) is a different fact from
+            // nothing enabled, and "enable [mc_advertise] and restart" is
+            // wrong advice for a row the file already enables — the operator's
+            // 2026-12-20 report was exactly that sentence over an enabled,
+            // unassigned row. "both" against a run with neither answers both
+            // reasons at once. The "or choose X" clause appears only when the
+            // other airframe is armed, so the hint is always true.
+            let mut reasons: Vec<String> = Vec::new();
             if want_mt && !mt {
-                return json!({"ok": false, "code": "not_armed", "error":
-                    "No Meshtastic nodeinfo broadcast is active in this run. Enable [nodeinfo] and restart, or choose MeshCore."});
+                reasons.push(advert_unarmed_reason(
+                    "Meshtastic nodeinfo",
+                    "[nodeinfo]",
+                    dorm_mt,
+                    mc.then_some("MeshCore"),
+                ));
             }
             if want_mc && !mc {
-                return json!({"ok": false, "code": "not_armed", "error":
-                    "No MeshCore advert broadcast is active in this run. Enable [mc_advertise] and restart, or choose Meshtastic."});
+                reasons.push(advert_unarmed_reason(
+                    "MeshCore advert",
+                    "[mc_advertise]",
+                    dorm_mc,
+                    mt.then_some("Meshtastic"),
+                ));
+            }
+            if !reasons.is_empty() {
+                return json!({"ok": false, "code": "not_armed", "error": reasons.join(" ")});
             }
             shared.park_advert(&which);
             json!({"ok": true, "data": {
@@ -4492,6 +4562,60 @@ mod tests {
         );
         assert_eq!(v["ok"], true);
         assert_eq!(v["data"]["channel"], Value::Null);
+    }
+
+    /// The `not_armed` refusal states the run's actual state (operator report,
+    /// 2026-12-20): an identity that is enabled but dormant — no slot carries
+    /// it — must be named, with the assignment as the remedy. Telling that
+    /// operator to "enable [mc_advertise] and restart" is advice to do the one
+    /// thing the file has already done.
+    #[test]
+    fn an_advert_request_names_the_dormant_identity_instead_of_advising_a_restart() {
+        let s = shared();
+        // The run armed nothing for MeshCore, and the scan loop recorded why.
+        s.note_identity_dormant(None, Some("mc_advertise-2".into()));
+        let v = dispatch(&s, json!({"cmd": "advert", "protocol": "meshcore"}));
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["code"], "not_armed");
+        let err = v["error"].as_str().unwrap();
+        assert!(err.contains("mc_advertise-2"), "{err}");
+        assert!(err.contains("/slots"), "{err}");
+        assert!(
+            !err.contains("Enable [mc_advertise]"),
+            "an already-enabled row must not be advised to enable itself: {err}"
+        );
+        assert!(s.take_advert().is_none(), "a refusal parks nothing");
+    }
+
+    /// With nothing enabled the old advice is the right advice — the refusal
+    /// only changes shape when the run has a dormant fact to report.
+    #[test]
+    fn an_advert_request_with_nothing_enabled_still_says_enable_and_restart() {
+        let s = shared();
+        let v = dispatch(&s, json!({"cmd": "advert", "protocol": "meshcore"}));
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["code"], "not_armed");
+        let err = v["error"].as_str().unwrap();
+        assert!(err.contains("Enable [mc_advertise] and restart"), "{err}");
+        assert!(s.take_advert().is_none());
+    }
+
+    /// The armed half of the same route: queued, and the loop takes it.
+    #[test]
+    fn an_advert_request_on_an_armed_run_is_queued() {
+        let s = shared();
+        s.set_identity(IdentityView {
+            meshcore: IdentitySide {
+                enabled: true,
+                armed: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let v = dispatch(&s, json!({"cmd": "advert", "protocol": "meshcore"}));
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["data"]["queued"], true);
+        assert_eq!(s.take_advert().as_deref(), Some("meshcore"));
     }
 
     #[test]

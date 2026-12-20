@@ -42,6 +42,7 @@ ap, not three (26, ~4 h), MeshCore `PATH`/`REQ` (29). Nothing started there; the
 mirror, `rustmesh`'s `v0.1.0` came across with it, and `.github/workflows/ci.yml` has now run and passed there on the mirrored push — the container-build job included. It took two findings to get there (host keys are a create-time field; a mirror's SSH key belongs to its row, so a re-created row needs its key re-registered on GitHub), and both are written up in `docs/publishing.md` |
 | — | "Update the CI/CD so the container image is built for arm64 and riscv64 in addition to amd64, published as a multi-arch image" (2026-12-18) | **built; first publish run hit a platform-attribution bug, fixed** — the GitHub workflow now builds three architectures and merges them into one manifest list. amd64 and arm64 build natively (arm64 on the free `ubuntu-24.04-arm` runner, no emulation); riscv64 is cross-compiled through a new `Dockerfile.riscv64` whose builder stages run natively and whose COPY-only runtime stage needs no qemu to *build* — qemu is registered only for its smoke run. The riscv64 build is **verified on the dev host** (`arch=riscv64`, both binaries `UCB RISC-V … static-pie linked, stripped`, no binfmt registered). The **first publish run has since run** (2026-12-18): all three architectures built and pushed, but the merged `latest` failed its own verify — the docker driver's attestation index attributed the cross-built riscv64 image to the *host's* platform, so it held two amd64 entries and no riscv64. Fixed with `--provenance=false` on the build step; the next run's verify step is the re-check. See *Multi-arch container image* below |
 | — | "When I DO TRANSMIT, it is showing on a FRESH DEVICE as rustrepeater … NOT ONLY MESHMONITOR. official MESHCORE APP ITSELF!!!" (2026-12-20) | **fixed 2026-12-20** — the sender name was **hardcoded**: `tx_from_socket` built every MeshCore group text with `build_group_txt(&secret, "rustrepeater", …)`, and a group text's plaintext is `"<sender>: <text>"` (firmware's `sendGroupMessage`, `BaseChatMesh.cpp:523`), so **every** text the daemon sent carried the literal string `rustrepeater: <text>` inside the ciphertext — which the official app, meshmonitor and every repeater decrypt and display as the sender, because the frame itself carries no sender address. The old comment in the loop said "a MeshCore send is unaffected: a group text carries no sender identity at all (fact 23)" — true of the frame, false of the message. The embedded name is now the run's **MeshCore identity name** (the primary `[mc_advertise]`/`[[identities]]` entity, captured into `Run.mc_name` at startup beside `adv_pubkey`), the TX receipt carries it (`tx mc GRP_TXT [Public] hash=11 as "<name>" …`), and a run with no armed MeshCore identity is **refused** on `tx-refused` naming `[mc_advertise]` — gap 20's rule ("no identity, no transmit") applied to the one frame that carries a name. The loop's early refusal and `mc_socket_frame` (the radio-free split, graded by `a_group_text_embeds_the_identity_name_and_refuses_without_one`, which decrypts the frame with the published key) both enforce it. `rmesh mc-send`'s `--mc-name` default is unchanged but its help now says the default is the software's own name and peers see it. The fadeface container's legacy `[mc_advertise] name = "rustrepeater"` (enabled, 92 adverts, relay stamp `02`) was taken off the production airs the same day — that ghost is a config, this one is code; both were real |
+| — | "sendbroadcast now is not working anymore — 'No MeshCore advert broadcast is active in this run. Enable [mc_advertise] and restart, or choose Meshtastic.'" (2026-12-20) | **fixed 2026-12-20** — not a TX bug: the bench file had `[mc_advertise]` off (taken off the same day, above) and the new `[[identities]]` row (`corruptedstack rr fadeface`) **carried by no slot** — dormant, so the run armed no advertiser and `POST /api/advert` refused with "enable [mc_advertise] and restart": advice to do the one thing the file already did, over a restart that would change nothing. The refusal now states the run's actual state — the scan loop pushes a dormant fact at startup (`Config::dormant_identity` names the first enabled row no slot carries): enabled-but-dormant → *assign it on /slots*; nothing enabled → the old advice, and the "or choose X" hint only when the other airframe is armed. The dashboard's **Send Broadcast Now** is disabled with that reason for an identity no slot carries (a dormant identity has no scheduler; offering the click and then a refusal was the dead-button failure). The bench itself was unblocked by assigning `mc_advertise-2` to its MeshCore slot. See below |
 
 Two sessions earlier in this round reported "done" without writing any files, so
 treat a subagent report as a claim until `git status` shows the file. `neighbours`
@@ -1971,3 +1972,61 @@ references were updated to match. All eight README images were recaptured from
 the current dashboard in dark and light themes on a clean simulated two-slot
 run; the Live images use the Raw log so both protocols' transmit receipts are
 visible without implying real RF.
+
+## "sendbroadcast now is not working anymore" — a dormant identity was told to enable itself — 2026-12-20 (operator report)
+
+The report, verbatim: *"sendbroadcast now is not working anymore 'No MeshCore
+advert broadcast is active in this run. Enable [mc_advertise] and restart, or
+choose Meshtastic.' please fix, push to public"*.
+
+**Diagnosis, from the deployed container's own state** (fadeface, the file
+bind-mounted at `/etc/rustrepeater`): the legacy `[mc_advertise]` was off —
+taken off the production airs the same day as the sender-name fix above — and
+the operator's new identity (`[[identities]] mc_advertise-2`,
+"corruptedstack rr fadeface", key `mc-identity-mc_advertise-2.key`, created by
+the Generate flow at 19:11Z) was **carried by no slot**: the MeshCore slot
+still named the legacy id `mc_advertise`, whose entity no longer exists while
+the table is off. A declared row no slot names is **dormant by design**
+(`identity_egress_id`: "a DECLARED entity with no slot referencing it is
+dormant: it must not borrow the first slot of its kind"), so the run armed no
+advertiser, `advert_sides()` answered `(false, false)`, and the route refused.
+
+The refusal was honest that the run could not send, but it stated the **wrong
+state**: "Enable [mc_advertise] and restart" told an operator whose identity
+was already enabled to enable it, and a restart re-read the same file and
+changed nothing. The dashboard compounded it: **Send Broadcast Now** was
+gated only on `entity.enabled`, so a dormant identity's card offered a click
+that could only earn a refusal — the dead-button failure this project has hit
+before ("a control to change a setting must never be gated on that setting
+already being on", inverted: a control that cannot work must say so).
+
+**The fix, three parts:**
+
+1. **The refusal names the run's actual state.** `Config::dormant_identity(kind)`
+   returns the first **enabled** identity of a kind that no slot carries. The
+   scan loop pushes it into `Shared` at startup (only while the scheduler list
+   is empty — then there is something to explain), and the `not_armed` refusal
+   answers one sentence per airframe asked for: dormant → *The MeshCore advert
+   identity "mc_advertise-2" is enabled but no slot carries it — a dormant
+   identity cannot transmit; assign it on /slots.*; nothing enabled → the old
+   *Enable [mc_advertise] and restart*, with the "or choose X" hint only when
+   the other airframe is armed, so the hint is always true. "both"
+   against a run with neither answers both reasons at once.
+2. **The dashboard gates the button on what the daemon resolved.** The card's
+   `Send Broadcast Now` is disabled when no slot carries the identity
+   (`carriedSlot(entity)` null), with *assign it to a slot first — a dormant
+   identity cannot transmit* as the tooltip. The card's own carrier line
+   ("No slot is assigned this identity — assign it on Slots.") already said
+   the fact; the button now agrees with it.
+3. **The bench was unblocked where it stood**: `mc_advertise-2` assigned to
+   the MeshCore slot on the deployed container (the association the Generate
+   flow leaves to `/slots`), verified by an on-demand advert leaving the air
+   (`on air … irq=0x0001`) under the new identity.
+
+**Graded:** five new tests — `a_dormant_identity_is_named_by_its_id` (config:
+the dead-reference shape, the assigned shape, the off row, the legacy
+fallback), the three `an_advert_request_*` dispatch tests (dormant named /
+old advice kept / armed queued), and
+`a_dormant_identity_is_pushed_at_startup_and_named_by_the_refusal` (a sim run
+whose file enables a row no slot carries: the push happens, and the refusal
+consumes it end to end). 743 `rr-daemon` tests green; `npm run build` clean.
