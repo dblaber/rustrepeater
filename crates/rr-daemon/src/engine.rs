@@ -1502,6 +1502,25 @@ pub fn relay_run_view(
     // exists after the first frame a run happens to send — a card that is
     // missing for the first 30 s reads as "not configured".
     push_identity_with(cfg, Some(&shared), &nodeinfos, &advertisers, &positions);
+    // …and why a protocol has nothing armed, for the `not_armed` refusal
+    // (`POST /api/advert`, `rmesh ctl advert`): an enabled identity no slot
+    // carries is dormant, and telling that operator to "enable [mc_advertise]
+    // and restart" is wrong advice for a row the file already enables. Pushed
+    // once here — every config change re-execs the run, so this cannot go
+    // stale within one — and only while the scheduler list is empty, because
+    // then there is nothing to explain.
+    shared.note_identity_dormant(
+        if nodeinfos.is_empty() {
+            cfg.dormant_identity("nodeinfo")
+        } else {
+            None
+        },
+        if advertisers.is_empty() {
+            cfg.dormant_identity("mc_advertise")
+        } else {
+            None
+        },
+    );
     // History first, then the listeners: a client that connects to the socket or
     // the API should see what the last run heard, not an empty ring.
     shared.restore_log(std::mem::take(&mut restored_log));
@@ -9028,6 +9047,102 @@ path = "{state_s}"
             Some("meshcore-us"),
             "and it names the air it will leave on"
         );
+    }
+
+    /// **The operator's report, graded end to end** (2026-12-20): a run whose
+    /// file enables a MeshCore identity that no slot carries must answer
+    /// `POST /api/advert` by naming that row — not by advising "enable
+    /// [mc_advertise] and restart", which asks for the one thing the file has
+    /// already done. This pins the whole chain: the dormant fact the scan loop
+    /// pushes at startup, and the refusal that reads it.
+    #[test]
+    fn a_dormant_identity_is_pushed_at_startup_and_named_by_the_refusal() {
+        let dir = std::env::temp_dir();
+        let tag = "rr-dormant-identity";
+        let state = dir.join(format!("{tag}.json"));
+        let state_s = state.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&state);
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-dormant"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+dwell_ms = 4000
+
+[[identities]]
+id = "mc_advertise-2"
+kind = "mc_advertise"
+enabled = true
+name = "dormant bench"
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let stop = Stop::default();
+        let view = std::sync::Arc::new(server::Shared::with_stop(
+            "sim-dormant",
+            Vec::new(),
+            stop.clone(),
+        ));
+        let _air = rustmesh_sim::medium(tag);
+        let run = {
+            let stop = stop.clone();
+            let view = view.clone();
+            let cfg = cfg.clone();
+            thread::spawn(move || relay_run_view(&cfg, false, None, stop, Some(view)))
+        };
+
+        // The push happens at startup, before the loop turns; polling for it
+        // also proves the run got that far.
+        assert!(
+            until(|| view.identity_dormant().1.is_some()),
+            "the run never reported the dormant identity"
+        );
+        let (dorm_mt, dorm_mc) = view.identity_dormant();
+        assert_eq!(dorm_mt, None, "the Meshtastic side has nothing to explain");
+        assert_eq!(dorm_mc.as_deref(), Some("mc_advertise-2"));
+
+        // …and the refusal it feeds names the row, not a restart.
+        let v = server::dispatch(
+            &view,
+            serde_json::json!({"cmd": "advert", "protocol": "meshcore"}),
+        );
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["code"], "not_armed");
+        let err = v["error"].as_str().unwrap();
+        assert!(
+            err.contains("mc_advertise-2") && err.contains("/slots"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("Enable [mc_advertise]"),
+            "an already-enabled row must not be advised to enable itself: {err}"
+        );
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop ran cleanly to the stop request");
+        let _ = std::fs::remove_file(&state);
     }
 
     /// **The operator's report, graded**: an adapter pulled while the daemon

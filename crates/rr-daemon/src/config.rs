@@ -3551,6 +3551,23 @@ impl Config {
             .map(|i| self.scan_plan()[i].name.clone())
     }
 
+    /// The id of the first **enabled** identity of `kind` that no slot carries
+    /// (dormant), or `None` when every enabled entity of that kind is carried
+    /// — or none is enabled at all.
+    ///
+    /// The `not_armed` refusal for an un-armed protocol (`POST /api/advert`,
+    /// `rmesh ctl advert`) names this row: "enabled but dormant" and "nothing
+    /// enabled" need different remedies. Assigning a slot arms the entity on
+    /// the next restart, while "enable [table] and restart" is wrong advice
+    /// for something the file already enables — advice the operator was given
+    /// on 2026-12-20 for a row that was enabled and unassigned.
+    pub fn dormant_identity(&self, kind: &str) -> Option<String> {
+        self.identity_entities()
+            .into_iter()
+            .find(|e| e.kind == kind && e.enabled && self.identity_egress_id(&e.id).is_none())
+            .map(|e| e.id)
+    }
+
     /// The slot name an identity resolves to, for the API and the banner.
     pub fn identity_slot_name(&self, kind: &str) -> Option<String> {
         self.identity_egress(kind)
@@ -7295,6 +7312,89 @@ key = "/tmp/rr-id-gone-nodeinfo.key"
         assert!(err.contains("not a known identity entity"), "{err}");
         assert!(err.contains("removed or renamed"), "{err}");
         assert!(err.contains("/identities"), "{err}");
+    }
+
+    /// The `not_armed` refusal names the dormant row (operator report,
+    /// 2026-12-20): the legacy table off, a declared row enabled, and the slot
+    /// still naming the legacy kind — so the row is enabled but no slot
+    /// carries it, and "enable [mc_advertise] and restart" would be advice to
+    /// do the one thing the file has already done.
+    #[test]
+    fn a_dormant_identity_is_named_by_its_id() {
+        let doc = r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "identity-dormant"
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+identities = ["mc_advertise"]
+
+[[identities]]
+id = "mc_advertise-2"
+kind = "mc_advertise"
+enabled = true
+name = "second bench"
+
+[[identities]]
+id = "mc_advertise-3"
+kind = "mc_advertise"
+enabled = false
+name = "off bench"
+"#;
+        let cfg: Config = toml::from_str(doc).expect("parses");
+        cfg.validate()
+            .expect("a bare kind is a valid reference even with the table off");
+        assert_eq!(
+            cfg.dormant_identity("mc_advertise").as_deref(),
+            Some("mc_advertise-2"),
+            "the enabled row no slot carries is the dormant one; the off row is not"
+        );
+
+        // Assigning the row arms it: the slot's list now names a real entity.
+        let assigned_doc = doc.replace(
+            "identities = [\"mc_advertise\"]",
+            "identities = [\"mc_advertise-2\"]",
+        );
+        let assigned: Config = toml::from_str(&assigned_doc).expect("parses");
+        assigned.validate().expect("validates");
+        assert_eq!(assigned.dormant_identity("mc_advertise"), None);
+
+        // Every row off: "off" and "dormant" are different states, and the
+        // off one needs "enable", never "assign".
+        let all_off = doc.replace("enabled = true", "enabled = false");
+        let cfg: Config = toml::from_str(&all_off).expect("parses");
+        assert_eq!(cfg.dormant_identity("mc_advertise"), None);
+
+        // A legacy file (no slot-owning list anywhere) with the table on: the
+        // protocol fallback carries it, so it is armed, not dormant.
+        let legacy = r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "identity-dormant-legacy"
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[mc_advertise]
+enabled = true
+name = "bench"
+"#;
+        let cfg: Config = toml::from_str(legacy).expect("parses");
+        cfg.validate().expect("validates");
+        assert_eq!(cfg.dormant_identity("mc_advertise"), None);
     }
 
     /// A declared row is **additive**: while the legacy table is on, it stays the

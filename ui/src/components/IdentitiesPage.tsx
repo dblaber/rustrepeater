@@ -134,9 +134,11 @@ function useCardWrite(reload: () => void) {
  * the answer is `queued` and the message says *queued for transmission* — a
  * browser thread cannot send, and claiming a transmit it never watched would
  * describe something the daemon did not do. Shown on both airframes' cards
- * (MeshCore advert, Meshtastic nodeinfo) only while the file enables the
- * table; disabled when the run cannot put it on air (a monitor run) or has not
- * armed it. */
+ * (MeshCore advert, Meshtastic nodeinfo), and disabled — with the reason in
+ * the tooltip — when the run could not send it anyway: the table is off, or
+ * **no slot carries the identity** (dormant). A dormant identity has no
+ * scheduler, so the route would refuse it; offering the click and then a
+ * refusal is the dead-button failure this gate exists to prevent. */
 function SendNow({
   protocol,
   disabled,
@@ -553,8 +555,12 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
         {!isPos ? (
           <SendNow
             protocol={isMc ? "meshcore" : "meshtastic"}
-            disabled={!entity.enabled}
-            why="enable this broadcast first"
+            disabled={!entity.enabled || !carriedSlot(entity)}
+            why={
+              !entity.enabled
+                ? "enable this broadcast first"
+                : "assign it to a slot first — a dormant identity cannot transmit"
+            }
             reload={reload}
           />
         ) : null}
