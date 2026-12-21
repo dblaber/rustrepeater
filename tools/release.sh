@@ -290,10 +290,17 @@ elif [ "$DRY" -eq 1 ]; then
     say "library: would cut $TAG, immutable, at $(printf '%.7s' "$A_HEAD")"
 else
     say "library: cutting $TAG at $(printf '%.7s' "$A_HEAD")"
-    # A sha-to-ref push: the tag is created on the remote at the head this run
-    # verified, lightweight like every tag the mirror has to carry (annotated
-    # objects created at different times never match between primary and mirror).
-    git push -q "$LIBS_PUSH" "$A_HEAD:refs/tags/$TAG" \
+    # The tag is cut inside a clone of the published repository, never from
+    # this one: the published trees have unrelated histories, so a
+    # sha-to-refspec push from the dev repo names an object this checkout
+    # has never seen (`bad object` / `unpacker error` — caught 2026-12-21
+    # cutting the dev tag by hand). A shallow clone of the head carries
+    # exactly the object the tag must name; the tag is lightweight, like
+    # every tag the mirror has to carry (annotated objects created at
+    # different times never match between primary and mirror).
+    git clone -q --depth 1 "$LIBS_URL" "$WORK/a-tag"
+    git -C "$WORK/a-tag" tag "$TAG"
+    git -C "$WORK/a-tag" push -q "$LIBS_PUSH" "$TAG" \
         || die "could not push $TAG to the library repository"
     got=$(git ls-remote "$LIBS_URL" "refs/tags/$TAG" | awk '{print $1}')
     [ "$got" = "$A_HEAD" ] || die "$TAG pushed but reads back as '${got:-absent}' on the library repository"
@@ -404,8 +411,13 @@ else
         [ "$B_TAG_SHA" = "$B_SHA" ] || die "$TAG appeared on the application repository at a different commit during this run — inspect before re-running"
         say "application: $TAG already tags the release commit"
     else
-        git push -q "$APP_PUSH" "$B_SHA:refs/tags/$TAG" \
-            || die "could not push $TAG to the application repository — the release commit is on main; push the tag by hand: git push $APP_PUSH $B_SHA:refs/tags/$TAG"
+        # Pushed from inside the release clone, for the reason the library
+        # tag above is: $B_SHA is an object only that clone holds (the
+        # published trees have unrelated histories), so a sha-to-refspec
+        # push from the dev repo would name an object it has never seen.
+        # The clone's HEAD is the release commit it just pushed to main.
+        git -C "$WORK/b-pub" push -q "$APP_PUSH" "HEAD:refs/tags/$TAG" \
+            || die "could not push $TAG to the application repository — the release commit is on main; tag it from a clone: git clone $APP_URL t && git -C t tag $TAG && git -C t push $APP_PUSH $TAG"
         got=$(git ls-remote "$APP_URL" "refs/tags/$TAG" | awk '{print $1}')
         [ "$got" = "$B_SHA" ] || die "$TAG pushed but reads back as '${got:-absent}' on the application repository"
         say "application: $TAG cut at $(printf '%.7s' "$B_SHA")"

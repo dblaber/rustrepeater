@@ -4312,6 +4312,15 @@ are the `radio-settings.json` in an `openhop_repeater` checkout.
   `experimental.todo: true` (or `OPENCODE_FLAGS=todo`) in the OpenCode config.
 - Commit small, push to `origin` after every verified milestone — the user
   asked for regular pushes.
+- **Releases are cut only by `tools/release.sh X.Y.Z`, and only under the
+  operator's certification** — it prints its plan and asks before touching a
+  ref; never tag a release by hand or from a script. `:latest` on ghcr is a
+  release tag and nothing else populates it; `:master` is the rolling dev
+  build (every push to main). A feature branch goes public only through
+  `tools/sync-branch.sh BRANCH` (generated trees, `dev-<branch>` images,
+  `--prune` when the merge lands). The tag vocabulary (`dev` / `vX.Y.Z`)
+  lives in `tools/puburl.py`; the full recipe is `docs/publishing.md`
+  (*Releasing*, *Feature branches in public*).
 - **After every push to `origin`, run `sh tools/sync-public.sh`** — the
   operator asked for the published gitlab.com pair to follow every push. The
   script regenerates both trees from `main`, gates each clone (`scan-clean` +
