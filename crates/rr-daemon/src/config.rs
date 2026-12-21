@@ -3585,6 +3585,23 @@ impl Config {
             .any(|s| s.mc_relays(self))
     }
 
+    /// The honest "forward target(s)" count: egress options summed over the
+    /// MeshCore slots that are actually relaying. A Meshtastic slot's egress
+    /// list is dead code at runtime — a MeshCore frame is only ever heard on
+    /// MeshCore air — so summing over the whole plan counted targets that can
+    /// never be used, and a `same_slot = false` one-MeshCore-slot plan read as
+    /// "1 forward target" while forwarding nothing (the pi-directional round,
+    /// 2026-12-20). The startup banner and the dashboard's zero-egress note
+    /// read this one number, so they cannot disagree about it.
+    pub fn mc_forward_targets(&self) -> usize {
+        self.scan_plan()
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.protocol == "meshcore" && s.mc_relays(self))
+            .map(|(i, _)| self.mc_egress_slots(i).len())
+            .sum()
+    }
+
     /// Whether the file **explicitly** asks for relaying somewhere: the table
     /// says `enabled = true`, or a MeshCore slot's own `relay` key says `true`.
     /// The on-by-default state (both keys absent) is not an explicit ask — that
@@ -5959,6 +5976,76 @@ path_hash = "0xa7c3f1"
             no_same.mc_egress_slots(0),
             vec![1, 2],
             "same_slot only ever re-adds a MeshCore ingress"
+        );
+    }
+
+    #[test]
+    fn forward_targets_count_only_the_meshcore_slots_that_relay() {
+        // The number the banner and the dashboard print must be the number a
+        // heard MeshCore frame actually has: egress summed over the *relaying
+        // MeshCore* slots. The pi-directional shape (2026-12-20) is the case
+        // the old all-slots sum lied about — one MeshCore slot, `same_slot =
+        // false`, a slot opt-in — where the Meshtastic slot's dead-code egress
+        // (a MeshCore frame is never heard on Meshtastic air) made the plan
+        // read "1 forward target" while nothing could ever leave.
+        const MC_SLOT: &str = "\
+[[slots]]
+name = \"meshcore-2\"
+protocol = \"meshcore\"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+relay = true
+[mc_relay]
+enabled = false
+same_slot = false
+path_hash = \"0xa7c3f1\"
+";
+        let broken = parse(MC_SLOT);
+        assert!(broken.any_mc_slot_relaying(), "the slot opted in");
+        assert_eq!(
+            broken.mc_forward_targets(),
+            0,
+            "the shape that forwards nothing reads zero, not the Meshtastic \
+             slot's phantom egress"
+        );
+        let fixed = parse(&MC_SLOT.replace("same_slot = false", "same_slot = true"));
+        assert_eq!(
+            fixed.mc_forward_targets(),
+            1,
+            "same_slot hands the air back"
+        );
+
+        // A slot that says `relay = false` is not counted, and two relaying
+        // MeshCore airs each carry the other.
+        let off = parse(&MC_SLOT.replace("relay = true", "relay = false"));
+        assert!(!off.any_mc_slot_relaying());
+        assert_eq!(off.mc_forward_targets(), 0);
+        const TWO_MC: &str = "\
+[[slots]]
+name = \"mc-a\"
+protocol = \"meshcore\"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[[slots]]
+name = \"mc-b\"
+protocol = \"meshcore\"
+freq_hz = 911000000
+bw_khz = 62
+sf = 7
+cr = 5
+[mc_relay]
+enabled = true
+same_slot = false
+path_hash = \"0xa7c3f1\"
+";
+        assert_eq!(
+            parse(TWO_MC).mc_forward_targets(),
+            2,
+            "each air forwards the other; the Meshtastic slot still counts nothing"
         );
     }
 

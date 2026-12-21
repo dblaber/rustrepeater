@@ -458,6 +458,13 @@ export interface Effective {
      * (dormant until a MeshCore identity resolves the stamp), `true` arms it,
      * `false` turns it off. */
     enabled: boolean | null;
+    /** Resolved: any MeshCore slot relays (its own `relay` when it names one,
+     * else the plan-wide default). Optional because a daemon older than the
+     * field omits it — read this, not `enabled`, or a slot opt-in reads "off". */
+    active?: boolean;
+    /** Resolved: egress options summed over the relaying MeshCore slots. `0`
+     * with `active: true` is a relay with nowhere to leave. */
+    egress?: number;
     same_slot: boolean;
     contention: boolean;
     max_hops: number;

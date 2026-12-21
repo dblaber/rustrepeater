@@ -971,6 +971,19 @@ looks healthy (a decoded frame, a snoop row) and TX stays at zero with no refusa
 line to explain it — the dashboard's `/slots` is the switch, and /config's row is
 a read-only resolved view pointing at it.
 
+The view served beside these rules (`effective.mc_relay` on `/api/config`,
+`mc_relay_file` in this route's answer) carries the **resolved** answers beside
+the table's own keys: `active` is `Config::any_mc_slot_relaying()` — what the run
+does, so a slot opt-in can never be rendered "off" by the table it overrides —
+and `egress` is `Config::mc_forward_targets()`, the honest forward-target count
+summed over the *relaying MeshCore* slots (a Meshtastic slot's egress list is
+dead code at runtime: a MeshCore frame is never heard on Meshtastic air).
+`enabled` remains the key **as written**. A page reading only `enabled` says
+"off" over a slot that opted in — that exact reading is what the operator saw on
+2026-12-20 while the run's own banner said ENABLED, and `egress: 0` beside
+`active: true` is the zero-egress shape the banner and the Overview's note both
+name.
+
 The body moves **only** `enabled`; `same_slot`, `contention`, `max_hops` and
 `transport_codes` stay as the file states them, and an unknown key is a 400, not
 ignored. The route is not gated by `[web] key_edits`: it carries no credential,
@@ -993,9 +1006,11 @@ Two things are answered rather than assumed:
   file untouched.
 * **A one-radio plan.** `enabled = true` with `same_slot = false` has no egress
   slot for a MeshCore forward. The route does not change that direction for the
-  operator; the answer carries a `warnings` line naming `same_slot`.
-  (`same_slot` itself defaults to `true` — the single-radio shape every MeshCore
-  repeater has.)
+  operator; the answer carries a `warnings` line naming `same_slot` — and so does
+  `POST /api/config/slots` when a candidate arms relaying on a slot whose egress
+  is empty, naming that slot (the switch the operator toggled is the write that
+  must say so). (`same_slot` itself defaults to `true` — the single-radio shape
+  every MeshCore repeater has.)
 
 Base, refusals and flags are the other config writers' rules: the file on disk is
 the base, a file that no longer parses is refused before any value rule, the

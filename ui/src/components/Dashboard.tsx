@@ -355,6 +355,11 @@ function Policy({
 }) {
   if (!effective) return null;
   const relay = effective.mc_relay;
+  // The resolved answer first: the daemon serves `active` (any MeshCore slot
+  // relaying — the engine's own resolver). `enabled !== false` is the fallback
+  // for a daemon older than that field, and it reads the table key — which says
+  // "off" over a slot that opted in (the operator's 2026-12-20 report).
+  const relayOn = relay ? (relay.active ?? relay.enabled !== false) : false;
   const advert = effective.mc_advertise;
   const roles = roleSummary(effective);
   // The adverts fact, in the order the truths arrive: the run's own armed
@@ -430,19 +435,21 @@ function Policy({
             <Fact
               k="MeshCore relay"
               v={
-                relay && relay.enabled !== false
-                  ? `on · up to ${relay.max_hops} hops · ${
-                      relay.same_slot ? "same slot" : "other slots"
-                    } · ${relay.contention ? "contention" : "fixed delay"}`
+                relayOn
+                  ? `on · up to ${relay?.max_hops} hops · ${
+                      relay?.same_slot ? "same slot" : "other slots"
+                    } · ${relay?.contention ? "contention" : "fixed delay"}`
                   : "off"
               }
               note={
-                relay && relay.enabled !== false
-                  ? relay.path_hash && relay.path_hash !== "auto"
-                    ? `flood-path hash ${relay.path_hash}`
-                    : mcSide?.armed
-                      ? "flood-path hash resolves from the MeshCore identity"
-                      : "dormant — no MeshCore identity to resolve the flood-path hash"
+                relayOn
+                  ? relay && relay.egress === 0
+                    ? "armed, but same_slot = false leaves it no egress — set [mc_relay] same_slot = true"
+                    : relay?.path_hash && relay.path_hash !== "auto"
+                      ? `flood-path hash ${relay.path_hash}`
+                      : mcSide?.armed
+                        ? "flood-path hash resolves from the MeshCore identity"
+                        : "dormant — no MeshCore identity to resolve the flood-path hash"
                   : "packets are counted, never relayed"
               }
             />
