@@ -5,6 +5,7 @@ repository instead.
 
 Usage:
   tools/make-app-tree.py <source-dir> <dest-dir> [--git URL] [--tag REF]
+                        [--branch REF] [--release-tag REF]
 
    --git URL    where the `rustmesh-*` crates are consumed from. Defaults to the
                 published library URL in `tools/puburl.py` — GitLab, because that
@@ -15,6 +16,10 @@ Usage:
                 development pin the published `main` tracks). `tools/release.sh`
                 passes a released tag here for the release commit; nothing else
                 should.
+   --branch REF pin the libraries to a *branch* instead of a tag — the
+                feature-branch trees `tools/sync-branch.sh` generates. The
+                branch must already exist on the published side of the library
+                repository, because the generated Cargo.lock resolves it.
    --release-tag REF
                 the newest *released* tag the README's install lines name
                 (default: puburl.LIBS_RELEASE_TAG). Separate from `--tag`
@@ -104,7 +109,8 @@ PKG_HEADER_NEW = """# Everything in this tree is GPL-3.0-or-later: the repeater 
 REPO_COMMENT = "# `repository` is deliberately unset: set it when this lands somewhere public.\n"
 
 
-def rewrite_manifest(text: str, git: str, tag: str, self_url: str) -> str:
+def rewrite_manifest(text: str, git: str, tag: str, self_url: str,
+                     branch: str = "") -> str:
     text, n = re.subn(
         r'members = \[\n(?:\s*"crates/[a-z0-9-]+",\n)+\]',
         'members = [\n    "crates/rr-daemon",\n]',
@@ -114,7 +120,16 @@ def rewrite_manifest(text: str, git: str, tag: str, self_url: str) -> str:
     assert PKG_HEADER_OLD in text, "the Cargo.toml licence comment changed; update this script"
     text = text.replace(PKG_HEADER_OLD, PKG_HEADER_NEW, 1)
 
-    block = ["# The library repository: one URL, eight crates, pinned to one tag. This block\n"
+    # The pin is a tag on a `main` or release tree and a branch on a
+    # feature-branch tree (tools/sync-branch.sh); the comment says which,
+    # because the install line it names differs with it.
+    if branch:
+        pin_kind, pin_name = "branch", branch
+        dep, get = f'branch = "{branch}"', "--branch <this branch>"
+    else:
+        pin_kind, pin_name = "tag", tag
+        dep, get = f'tag = "{tag}"', "--tag <this tag>"
+    block = [f"# The library repository: one URL, eight crates, pinned to one {pin_kind}. This block\n"
              "# is the only place the published source of the permissive layers is named.\n"
              "# It is the eight *libraries* — the ones anything here links. The two\n"
              "# packages that export nothing, `rustmesh-cli` (the `rmesh` binary) and\n"
@@ -122,11 +137,11 @@ def rewrite_manifest(text: str, git: str, tag: str, self_url: str) -> str:
              "# not libraries, and nothing here links them, so listing them would put two\n"
              "# unused crates in the graph and invite a `cargo build -p` that cannot work.\n"
              "# Get them with\n"
-             "#   cargo install --git <this URL> --tag <this tag> rustmesh-cli\n"
+             f"#   cargo install --git <this URL> {get} rustmesh-cli\n"
              "# which is what `tools/build-bins.sh` does for the container image, because\n"
              "# the compose healthcheck runs `rmesh ctl`.\n"]
     for name in DEPS:
-        block.append(f'{name} = {{ git = "{git}", tag = "{tag}" }}\n')
+        block.append(f'{name} = {{ git = "{git}", {dep} }}\n')
     text, n = re.subn(
         r'(?:rustmesh-[a-z0-9-]+ = \{ path = "crates/rustmesh-[a-z0-9-]+" \}\n)+',
         "".join(block), text, count=1,
@@ -166,7 +181,10 @@ def tokens(args) -> dict:
     """
     return {
         "{{LIBS_URL}}": args.git,
-        "{{LIBS_TAG}}": args.tag,
+        # What a reader-facing "pinned to `…`" names: the branch on a
+        # feature-branch tree, the tag otherwise. A blob link built from it
+        # (README-license's NOTICE.md) resolves against a branch name too.
+        "{{LIBS_TAG}}": args.branch or args.tag,
         "{{LIBS_RELEASE_TAG}}": args.release_tag,
         "{{APP_URL}}": APP_URL,
         "{{APP_REGISTRY}}": APP_REGISTRY,
@@ -198,6 +216,11 @@ def main() -> int:
                     help=f"the library repository to consume (default {LIBS_URL})")
     ap.add_argument("--tag", default=LIBS_DEV_TAG,
                     help=f"the tag to pin (default {LIBS_DEV_TAG})")
+    ap.add_argument("--branch", default="",
+                    help="pin the libraries to a *branch* instead of a tag — the "
+                         "feature-branch trees tools/sync-branch.sh generates; the "
+                         "branch must exist on the library repository's published "
+                         "side, because the generated Cargo.lock has to resolve it")
     ap.add_argument("--release-tag", default=LIBS_RELEASE_TAG,
                     help=f"the newest released tag the README's install lines name "
                          f"(default {LIBS_RELEASE_TAG})")
@@ -236,7 +259,7 @@ def main() -> int:
 
     man = dest / "Cargo.toml"
     man.write_text(rewrite_manifest(man.read_text(), args.git, args.tag,
-                                    args.self_url))
+                                    args.self_url, args.branch))
 
     # Files that exist only in the published application tree: the CI workflow and
     # anything else an application-only repository needs. They may carry the same
@@ -257,17 +280,23 @@ def main() -> int:
         region = subst(region, args)
         readme.write_text(replace_region(readme.read_text(), name, region))
 
-    # Both Dockerfiles have to know the same URL the manifest does, and the way
-    # to guarantee that is to write it there from the same flag, not to ask a
-    # human to pass a matching --build-arg on every build. `Dockerfile` builds
-    # natively for the build host; `Dockerfile.riscv64` cross-compiles for
-    # riscv64 with the same `tools/build-bins.sh`, whose `cargo install --git`
-    # branch needs these two values in the published tree exactly as the native
-    # one does. Each holds empty `ARG LIBS_URL=` / `ARG LIBS_TAG=` lines the dev
-    # tree builds without (its `cargo build -p` branch needs neither).
+    # Both Dockerfiles have to know the same URL and pin the manifest does, and
+    # the way to guarantee that is to write it there from the same flags, not to
+    # ask a human to pass matching --build-args on every build. `Dockerfile`
+    # builds natively for the build host; `Dockerfile.riscv64` cross-compiles
+    # for riscv64 with the same `tools/build-bins.sh`, whose `cargo install
+    # --git` branch needs these values in the published tree exactly as the
+    # native one does. Each holds empty `ARG LIBS_URL=` / `ARG LIBS_TAG=` /
+    # `ARG LIBS_BRANCH=` lines the dev tree builds without (its `cargo build
+    # -p` branch needs neither); a tag-pinned tree fills the tag and leaves the
+    # branch empty, and a branch-pinned tree does the reverse, so
+    # build-bins.sh can ask which one is set instead of guessing.
     for name in ("Dockerfile", "Dockerfile.riscv64"):
         dk = dest / name
-        for key, val in (("LIBS_URL", args.git), ("LIBS_TAG", args.tag)):
+        pins = (("LIBS_URL", args.git),
+                ("LIBS_TAG", "" if args.branch else args.tag),
+                ("LIBS_BRANCH", args.branch))
+        for key, val in pins:
             old, new = f"ARG {key}=\n", f"ARG {key}={val}\n"
             assert old in dk.read_text(), f"{name} lost its `ARG {key}=` line"
             dk.write_text(dk.read_text().replace(old, new, 1))
@@ -313,7 +342,7 @@ def main() -> int:
                                text=True)
         if probe.returncode:
             sys.exit(
-                f"cargo could not resolve {args.git} @ {args.tag}:\n"
+                f"cargo could not resolve {args.git} @ {args.branch or args.tag}:\n"
                 + "\n".join(probe.stderr.strip().splitlines()[:6])
                 + f"""
 
@@ -365,7 +394,8 @@ and no claim that the URL resolves, pass `--git {UNPUBLISHED}`.""")
                      "  could resolve it. Rerun this with --git <real URL> once the\n"
                      "  library repository is pushed and tagged, then commit the lock.")
     print(f"{dest}\n  {len(keep)} files, rr-daemon only\n"
-          f"  consumes the rustmesh-* crates from {args.git} @ {args.tag}\n"
+          f"  consumes the rustmesh-* crates from {args.git} @ "
+          + (f"branch {args.branch}" if args.branch else f"{args.tag}") + "\n"
           f"{lock_line}")
     return 0
 

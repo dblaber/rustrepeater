@@ -10,7 +10,11 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    # `main` publishes the rolling `master` image. Every other branch is a tree
+    # `tools/sync-branch.sh` made public on purpose, and the plan job below
+    # gives it a `dev-<branch>` tag; the filter cannot tell a deliberate push
+    # from an accidental one, so the plan job is what decides.
+    branches: ['**']
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -51,12 +55,15 @@ jobs:
   # the three image jobs and the manifest job all read, so the rule cannot be
   # true in one job and stale in another. A push to main publishes `master` —
   # the mutable tag that tracks the default branch, the development build. A
-  # push of a strict-semver `v*` tag publishes that tag **and moves `latest`
-  # onto it**: `latest` is the release tag and nothing else populates it. A
-  # pre-release tag (`v1.2.3-rc1`) publishes its own tag and leaves `latest`
-  # where the last release put it. A pull request or a dispatch run publishes
-  # nothing, at all, so a build never ships a tag nobody released. The empty
-  # output is what gates every push step and the whole manifest job.
+  # push of a synced feature branch publishes `dev-<branch>` — the branch name
+  # lowercased with every character an image tag disallows folded to '-', so a
+  # branch can never name a release. A push of a strict-semver `v*` tag
+  # publishes that tag **and moves `latest` onto it**: `latest` is the release
+  # tag and nothing else populates it. A pre-release tag (`v1.2.3-rc1`)
+  # publishes its own tag and leaves `latest` where the last release put it. A
+  # pull request or a dispatch run publishes nothing, at all, so a build never
+  # ships a tag nobody released. The empty output is what gates every push step
+  # and the whole manifest job.
   plan:
     name: decide what this ref publishes
     runs-on: ubuntu-latest
@@ -65,8 +72,9 @@ jobs:
     steps:
       - id: target
         # The ref is read from the runner's own environment, not interpolated
-        # into the script: a tag name may carry shell metacharacters, and this
-        # step is the one that decides what every push step below ships.
+        # into the script: a branch or tag name may carry shell
+        # metacharacters, and this step decides what every push step below
+        # ships.
         run: |
           if [ "$GITHUB_EVENT_NAME" != "push" ]; then
             echo "tags=" >> "$GITHUB_OUTPUT"
@@ -75,6 +83,18 @@ jobs:
           case "$GITHUB_REF" in
             refs/heads/main)
               echo "tags=master" >> "$GITHUB_OUTPUT" ;;
+            refs/heads/*)
+              # A synced feature branch: `dev-` + the branch name, lowercased,
+              # with everything an OCI tag disallows folded to '-', truncated
+              # well under the 128-character ceiling.
+              NAME=$(printf '%s' "$GITHUB_REF_NAME" \
+                | tr '[:upper:]' '[:lower:]' \
+                | sed 's#[^a-z0-9_.-]#-#g' | cut -c1-100)
+              if [ -n "$NAME" ]; then
+                echo "tags=dev-$NAME" >> "$GITHUB_OUTPUT"
+              else
+                echo "tags=" >> "$GITHUB_OUTPUT"
+              fi ;;
             refs/tags/v*)
               if printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
                 echo "tags=$GITHUB_REF_NAME latest" >> "$GITHUB_OUTPUT"

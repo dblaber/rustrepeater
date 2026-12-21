@@ -345,8 +345,9 @@ definition of "green".
 
 **The mirror's container job also publishes the image — on a push, and only a push.**
 It builds the image and smoke-checks it (`rustrepeater --help` and `rmesh --help`)
-on every run, and then — only on a push to `main`, to a `v*` tag — pushes that
-image to GitHub Container Registry, `ghcr.io/dblaber/rustrepeater`. The container
+on every run, and then — only on a push to `main`, to a synced feature branch,
+or to a `v*` tag — pushes that image to GitHub Container Registry,
+`ghcr.io/dblaber/rustrepeater`. The container
 work is now **three architectures and a manifest**, in four jobs: a `plan` job, an
 `image` matrix, and an `image-manifest` job.
 
@@ -357,6 +358,7 @@ stale in another. The tag table is the release contract:
 | pushed ref | image tag(s) | what it means |
 | --- | --- | --- |
 | `main` | `master` | the rolling development build — moves with every push, never a release |
+| a synced feature branch | `dev-<branch>` | a tree `tools/sync-branch.sh` made public — see *Feature branches in public* |
 | strict-semver `vX.Y.Z` | `vX.Y.Z` **and `latest`** | the release: the immutable tag, and `latest` — the tag deployed boxes pull — moves onto it |
 | pre-release `vX.Y.Z-rc1` | `vX.Y.Z-rc1` only | publishes its own tag; `latest` stays where the last release put it |
 | a pull request / a dispatch run | nothing | a build never ships a tag nobody pushed |
@@ -690,6 +692,61 @@ still shows a green pipeline, because the pipeline runs with the owner's token.
 `--locked` is what makes the second command grade the commit the lock names rather
 than whatever the tag points at today — which is also what makes the release
 page's source statement checkable.
+
+## Feature branches in public
+
+A feature branch can be published on purpose, so CI builds it and an image
+lands on a `dev-<branch>` tag — one command, and it publishes a *generated*
+tree like everything else:
+
+```sh
+tools/sync-branch.sh gap-retry          # publish the branch
+tools/sync-branch.sh --prune gap-retry  # delete it again when the merge is done
+```
+
+The published repositories never hold raw development branches — that
+discipline is why the generators exist — so `tools/sync-branch.sh BRANCH`
+generates both trees from `origin/BRANCH` (a git worktree of it: the working
+tree never changes branches), gates each clone exactly as `sync-public.sh`
+gates main, and pushes them as branches of the same name. The library side
+goes first, because the application tree pins the library **branch**:
+`make-app-tree.py --branch BRANCH` writes `branch = "…"` into
+`[workspace.dependencies]`, both Dockerfiles' `ARG LIBS_BRANCH` (which
+`tools/build-bins.sh` turns into `cargo install --git … --branch …` for
+`rmesh`), and a `Cargo.lock` that resolves the branch — so a branch that
+changes library code builds against *its own* library state, not against the
+floating `dev` pin.
+
+What a branch build is **not**: `latest` and `master` are untouched by it, no
+tag is created, and nothing about a release moves. The image tag is the branch
+name lowercased with every character an image tag disallows folded to `-`
+(`integration/reliability` → `dev-integration-reliability`), chosen by the
+workflow's `plan` job — the one place that decides what a ref publishes.
+
+**The mirror rows must mirror branches for the GitHub side to run.** The
+shipped setting is *only mirror protected branches*, which filters branches:
+a branch push then stops at gitlab.com, its GitLab pipeline runs, and no image
+exists — that is a setting, not a failure, and `sync-branch.sh` says so at the
+end of every run. To turn the image side on: on **both** mirror rows
+(Settings → Repository → *Mirroring repositories*), untick *only mirror
+protected branches* and save. Web UI only — the mirrors API is Premium — and
+the change applies to the row, not to any one branch.
+
+**Cleanup is real work, not a footnote.** `--prune BRANCH` deletes the public
+branches from both primaries and best-effort repeats the deletion on GitHub
+through `gh` (a push mirror does not reliably carry branch deletions), but an
+already-published `dev-<branch>` image tag stays in the registry until it is
+pruned from the ghcr packages page. A stale branch is a stale image tag plus a
+public branch that answers to nothing; prune both when the merge lands.
+
+**What is proven and what is not** (the honesty rule): the generator's branch
+mode is exercised offline — a tree generated against a placeholder URL with
+its manifest, both Dockerfiles and the install lines inspected, and the
+workflow's `plan` job checked by hand against five ref shapes. The first real
+branch push has not happened yet: the GitLab side of it runs the same
+`tools/ci.sh` main does, but the GitHub side — the mirrored branch, the
+`dev-<branch>` image — waits on the mirror-row click above. Until a branch
+has been synced for real, no image claim for it is made anywhere.
 
 ## What the first publication measured (2026-12-14)
 
