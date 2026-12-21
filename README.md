@@ -404,9 +404,11 @@ publishes its own goodbye before it disconnects, so a stopped run reads as
 
 The commands above build the image locally, for your architecture. CI also
 publishes `ghcr.io/dblaber/rustrepeater` as a multi-arch manifest list — amd64,
-arm64 and riscv64 — under three tags: `master` (the rolling build of `main`,
+arm64 and riscv64 — under four tags: `master` (the rolling build of `main`,
 published within minutes of every push), `latest` (the newest **release**, moved
-only when a release is certified) and `v<version>` (an immutable release).
+only when a release is certified), `v<version>` (an immutable release) and
+`dev-<branch>` (a feature branch published on purpose by
+`tools/sync-branch.sh`).
 **On an SBC, pulling is the recommended path**: a native build on a
 2 GB-class Pi is slow enough to be painful, and CI publishes within minutes, so
 `docker pull ghcr.io/dblaber/rustrepeater:master` (resolving to the image for

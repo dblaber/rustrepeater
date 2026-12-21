@@ -118,7 +118,8 @@ WORKDIR /src
 # They stay empty in the development workspace.
 ARG LIBS_URL=https://gitlab.com/dblaber/rustmesh
 ARG LIBS_TAG=dev
-ENV LIBS_URL=${LIBS_URL} LIBS_TAG=${LIBS_TAG}
+ARG LIBS_BRANCH=
+ENV LIBS_URL=${LIBS_URL} LIBS_TAG=${LIBS_TAG} LIBS_BRANCH=${LIBS_BRANCH}
 
 # The build identity, exactly as the sibling Dockerfile declares it: the commit
 # this tree is at, and the release tag when that commit is tagged. `.dockerignore`

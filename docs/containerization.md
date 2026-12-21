@@ -500,7 +500,9 @@ The image is built for three architectures and published as one multi-arch
 manifest list, so any pull resolves to the image for the reader's architecture.
 The tag decides *what* resolves: `master` is the rolling build of `main`,
 `latest` is the newest **release** (moved only by a release tag — see
-`publishing.md`'s *Releasing*), and `v<version>` is an immutable release. Each
+`publishing.md`'s *Releasing*), `v<version>` is an immutable release, and
+`dev-<branch>` is a feature branch published on purpose (`publishing.md`'s
+*Feature branches in public*). Each
 architecture is built its own way, and the shape of
 each build is the interesting part:
 
