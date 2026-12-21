@@ -3313,6 +3313,34 @@ each amending or extending one above.
   index and both WS `hello` frames. `format.ts::buildLine` shows both trees'
   seven-character commit hashes beside their versions/tags, including a library
   tag and hash together; the API keeps the full values for diagnostics.
+- **The About dialog and the full build stamps (2026-12-21, operator: "rust
+  crate version got removed … an about model that opens when clicking that gives
+  … version, full git commit hash, build date").** The compact line gives the
+  library clause its tag when it has one, its version otherwise (`rustmesh
+  v0.1.0` for a tagged release, `rustmesh 0.1.0` for a workspace build), and a
+  `source = "workspace"` library drops its hash — it would only repeat the
+  daemon's, since a dev workspace's path dependencies *are* this tree. The full facts live in one
+  **About this build** dialog (`ui/src/components/BuildAboutDialog.tsx`), opened
+  by all three copies of the version line (sidebar foot, phone More sheet, the
+  Overview's Build row via a `btn sm ghost` action), following the packet
+  viewer's modal contract exactly (scrim, `role="dialog" aria-modal`, Escape and
+  scrim close, focus trap, close button first focus, frozen body scroll) — not a
+  native `<dialog>`, for the PWA-over-http reason `MoreSheet.tsx` documents.
+  Backend: `build.rs` stamps `RR_BUILD_COMMIT_FULL` (env or `git rev-parse
+  HEAD`), `RR_BUILD_EPOCH` (the build script's own run time; `RR_BUILD_EPOCH` is
+  the reproducibility override) and the library's `RR_LIBS_VERSION`/`SOURCE`/
+  `COMMIT_FULL` — `source` is `git` for the published dependency, `workspace`
+  for path dependencies (whose commit is the daemon's own, the honest answer),
+  `registry` for a crates.io row. All served **additively** (`commit_full`,
+  `built_epoch`, extended `libs`) on `/api/status`, the JSON index and both WS
+  handshakes, and described in the openapi schema; `null` stays unknown, and a
+  browser never invents a date or lengthens a hash it was not given. The
+  Dockerfile and `docs/containerization.md` carry the new build args (a container
+  built without `RR_BUILD_COMMIT_FULL` answers `commit_full: null` — the dialog
+  falls back to the short stamp). Graded: full `tools/ci.sh` green, six formatter
+  tests, and CDP on a `backend = "sim"` run at 1440×900 and 390×844 — both line
+  copies open the dialog, focus lands on Close, Escape closes, the Overview
+  action opens the same modal, the card fits 390 px with the full hash wrapping.
 - **The packet viewer's Interpretation block stacks.** A field whose value is a 
   nested list sat in the two-column grid's 66% value column, so a short key 
   (`address`, `structure`) left a wide gap and double-indented the contents — 

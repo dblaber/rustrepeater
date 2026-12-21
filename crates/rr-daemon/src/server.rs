@@ -3543,7 +3543,9 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     // "none" — a container build with no stamp recorded says
                     // so here instead of guessing (see `buildinfo`).
                     "commit": crate::buildinfo::commit(),
+                    "commit_full": crate::buildinfo::commit_full(),
                     "tag": crate::buildinfo::tag(),
+                    "built_epoch": crate::buildinfo::built_epoch(),
                     "libs": crate::buildinfo::libs_view(),
                     // The clock every countdown on a page is measured against. The
                     // daemon's `next_epoch` values are Unix seconds and a browser's
@@ -4739,9 +4741,19 @@ mod tests {
             v["data"]["commit"]
         );
         assert!(
+            v["data"]["commit_full"].is_string() || v["data"]["commit_full"].is_null(),
+            "commit_full: {}",
+            v["data"]["commit_full"]
+        );
+        assert!(
             v["data"]["tag"].is_string() || v["data"]["tag"].is_null(),
             "tag: {}",
             v["data"]["tag"]
+        );
+        assert!(
+            v["data"]["built_epoch"].is_number() || v["data"]["built_epoch"].is_null(),
+            "built_epoch: {}",
+            v["data"]["built_epoch"]
         );
     }
 

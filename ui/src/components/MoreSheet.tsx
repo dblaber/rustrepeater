@@ -8,7 +8,7 @@ import { ThemePicker } from "./ThemePicker";
 import { useAuth } from "../context/AuthContext";
 import { useEvents } from "../hooks/useEvents";
 import { useMedia } from "../hooks/useMedia";
-import { buildLine } from "../format";
+import { BuildVersionButton } from "./BuildAboutDialog";
 
 /**
  * The phone's More sheet: every section, the run controls and the two app-only
@@ -33,17 +33,20 @@ export function MoreSheet({
   route,
   navigate,
   onClose,
+  onShowBuild,
 }: {
   open: boolean;
   route: Route;
   navigate: (to: Route) => void;
   onClose: () => void;
+  /** Opens the shared build dialog; the sheet's version line is the phone's
+   * route to it (the desk sidebar's foot is the other). */
+  onShowBuild: () => void;
 }) {
   const auth = useAuth();
   // The daemon's version and build, read from the stream's hello — the same
   // source the desk sidebar's foot uses, so the two never disagree.
   const { hello } = useEvents();
-  const buildLabel = hello ? buildLine(hello) : "";
   // The sheet is rendered at desk width but never visible there; its run card
   // would be a second poller of `/api/status` for a card the sidebar already
   // shows. Mount it for the width it is for; the CSS keeps it out of sight.
@@ -112,11 +115,7 @@ export function MoreSheet({
           <InstallApp variant="sheet" />
           <div className="sheet-foot">
             <Logout auth={auth} />
-            {buildLabel ? (
-              <div className="version" title="This daemon's version and build">
-                {buildLabel}
-              </div>
-            ) : null}
+            <BuildVersionButton build={hello} onOpen={onShowBuild} />
           </div>
         </div>
       </div>

@@ -16,33 +16,50 @@ export function shortHash(hash: string | null | undefined): string | null {
 /**
  * One line naming a daemon's build: the release tag when the built commit is
  * tagged, the package version otherwise, and a seven-character commit hash
- * whenever the build recorded one. The library stamp (`libs`, the published
- * rustmesh tree the lock pinned) rides at the end with its own hash, even when
- * it also has a release tag. Nulls are dropped, never printed — an empty clause
- * would read as a fact ("undefined · a181fee") this codebase does not have. A
- * dev workspace's null library drops only that clause; the full values stay on
- * the API for diagnostics.
+ * whenever the build recorded one. The library stamp (`libs`, the rustmesh
+ * family the binary links) rides at the end with its **tag when it has one,
+ * its version otherwise**, so the line always says `rustmesh 0.1.0` (or
+ * `rustmesh v0.1.0` for a tagged release) even when a full hash is
+ * unavailable. A workspace library keeps the compact line free of a hash that
+ * would only repeat the daemon's; the About dialog carries the full values.
+ * Nulls are dropped, never printed — an empty clause would read as a fact
+ * ("undefined · a181fee") this codebase does not have.
  */
 export function buildLine(b: {
   version?: string | null;
   tag?: string | null;
   commit?: string | null;
-  libs?: { name?: string | null; tag?: string | null; commit?: string | null } | null;
+  libs?: {
+    name?: string | null;
+    version?: string | null;
+    source?: string | null;
+    tag?: string | null;
+    commit?: string | null;
+  } | null;
 }): string {
   const head = b.tag || b.version || "";
   const commit = shortHash(b.commit);
   const daemon = [head, commit ? `(${commit})` : null].filter(Boolean).join(" ");
   if (!b.libs) return daemon;
 
-  const libCommit = shortHash(b.libs.commit);
+  const libCommit = b.libs.source === "workspace" ? null : shortHash(b.libs.commit);
   const lib = [
     b.libs.name || "rustmesh",
-    b.libs.tag,
+    b.libs.tag || b.libs.version,
     libCommit ? `(${libCommit})` : null,
   ]
     .filter(Boolean)
     .join(" ");
   return [daemon, lib].filter(Boolean).join(" · ");
+}
+
+/** A build stamp as a UTC date/time. The epoch is the daemon's, never the
+ * browser's clock; null is unknown and stays unknown. */
+export function utcDateTime(epoch?: number | null): string | null {
+  if (!epoch || epoch <= 0) return null;
+  const d = new Date(epoch * 1000);
+  if (Number.isNaN(d.getTime())) return null;
+  return `${d.toISOString().slice(0, 19).replace("T", " ")} UTC`;
 }
 
 export function freqMHz(hz: number): string {
