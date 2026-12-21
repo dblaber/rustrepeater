@@ -2423,6 +2423,12 @@ pub struct Shared {
     /// `survey` image re-reads that file, so the grid's absence is knowable
     /// now, and refusing now beats stopping the repeater and then failing.
     can_start: AtomicBool,
+    /// Whether this run has a `[state]` path — i.e. whether a mode switch has
+    /// somewhere to **remember** the confirmed mode. Pushed by the engine at
+    /// startup; the `mode` switch's note claims remembering only when this is
+    /// true, because a run without a state file has nowhere to write the
+    /// choice and a note that promised "remembered" there would be a lie.
+    mode_memory: AtomicBool,
     /// The survey run's table (see [`SurveyState`]).
     survey_state: Mutex<SurveyState>,
     /// When set, `engine::emit` skips its `println!` because the
@@ -2828,6 +2834,19 @@ impl Shared {
     /// web route has to test it before it offers a scan at all.
     pub fn can_start_now(&self) -> bool {
         self.can_start.load(Ordering::Relaxed)
+    }
+
+    /// Pushed by the engine at startup: whether `[state] path` is set, and so
+    /// whether a mode switch remembers the confirmed mode (`main::remember_mode`
+    /// writes it beside a restart's exec, and a wordless boot recalls it).
+    pub fn note_mode_memory(&self, present: bool) {
+        self.mode_memory.store(present, Ordering::Relaxed);
+    }
+
+    /// The read of that flag: the `mode` switch's note claims remembering only
+    /// while it is true.
+    pub fn mode_memory_on(&self) -> bool {
+        self.mode_memory.load(Ordering::Relaxed)
     }
 
     /// The survey run started, or re-reported its shape: `targets` is the
@@ -3928,16 +3947,27 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 }});
             }
             shared.park_restart(crate::restart::Target::Mode(to.to_string()));
+            // The clause is conditional because the memory is: a run with no
+            // `[state]` path has nowhere to remember, and a note that promised
+            // "remembered" there would be the one dishonest word in the answer.
+            let remembered = if shared.mode_memory_on() {
+                "; the choice is remembered across restarts"
+            } else {
+                ""
+            };
             json!({"ok": true, "data": {
                 "queued": true,
                 "radio": shared.radio,
                 "from": from,
                 "to": to,
-                "note": if to == "monitor" {
-                    "switching to monitor — RX only, every transmit refused"
-                } else {
-                    "switching to relaying — a heard frame can leave by another slot"
-                },
+                "note": format!(
+                    "{}{remembered}",
+                    if to == "monitor" {
+                        "switching to monitor — RX only, every transmit refused"
+                    } else {
+                        "switching to relaying — a heard frame can leave by another slot"
+                    }
+                ),
             }})
         }
         "scan" => match req.get("action").and_then(Value::as_str).unwrap_or("start") {
@@ -5343,6 +5373,27 @@ mod tests {
         // It parks the request; it does not stop the loop itself — the engine
         // hook owns the exit, the flush and the re-exec.
         assert!(!s.stop_requested());
+    }
+
+    #[test]
+    fn the_mode_switch_note_claims_remembering_only_when_there_is_somewhere_to_remember() {
+        // The memory is a `[state]` path: a run without one has nowhere to
+        // write the confirmed mode, so its switch note must not promise it.
+        let s = Shared::new("a", Vec::new());
+        s.set_monitor(true); // from != to, or the switch parks nothing
+        let v = dispatch(&s, json!({"cmd": "mode", "target": "run"}));
+        assert_eq!(
+            v["data"]["note"], "switching to relaying — a heard frame can leave by another slot",
+            "no state file, no remembering claim: {v}"
+        );
+        s.note_mode_memory(true);
+        let v = dispatch(&s, json!({"cmd": "mode", "target": "run"}));
+        assert!(
+            v["data"]["note"]
+                .as_str()
+                .is_some_and(|n| n.ends_with("the choice is remembered across restarts")),
+            "the note says what the daemon will do: {v}"
+        );
     }
 
     #[test]

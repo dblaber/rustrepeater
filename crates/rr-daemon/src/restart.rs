@@ -262,8 +262,9 @@ mod tests {
 
     #[test]
     fn a_mode_word_that_was_implicit_is_inserted_not_swallowed() {
-        // "rustrepeater cfg.toml" runs as `run`; the survey exec must not
-        // mistake the config path for the mode and replace it.
+        // "rustrepeater cfg.toml" runs as the remembered mode (monitor on a
+        // fresh box); the survey exec must not mistake the config path for the
+        // mode and replace it.
         let got = rewrite(&argv(&["rustrepeater", "cfg.toml"]), "survey", &[]);
         assert_eq!(strings(&got), ["rustrepeater", "survey", "cfg.toml"]);
     }

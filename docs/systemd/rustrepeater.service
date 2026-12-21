@@ -4,10 +4,11 @@ After=local-fs.target
 
 [Service]
 Type=simple
-# RX-only by default: this drives a transmitter, and a fresh deploy should not
-# key it on a frequency the operator has not confirmed is legal where they are.
-# Change `monitor` to `run` to relay.
-ExecStart=/usr/local/bin/rustrepeater monitor /etc/rustrepeater/config.toml
+# No mode word: the daemon starts in monitor (RX-only) until the operator
+# confirms relaying from the dashboard, and remembers that choice in its
+# [state] file — restarts resume it. To pin this box to one mode regardless,
+# name it here: `run /etc/rustrepeater/config.toml`.
+ExecStart=/usr/local/bin/rustrepeater /etc/rustrepeater/config.toml
 Restart=on-failure
 RestartSec=5
 User=rustrepeater

@@ -68,7 +68,7 @@ const MODES: [&str; 8] = [
 const USAGE: &str = "\
 usage: rustrepeater [mode] [args]
   run [config.toml]                        relay traffic (transmits)
-  monitor [config.toml]                    RX dump only, no TX (default mode)
+  monitor [config.toml]                    RX dump only, no TX (default until a relay is confirmed)
   survey [config.toml]                     walk the [survey] grid; RX only, never TX
   tx-test [config.toml]                    transmit one frame, listen for echo
   replay <config.toml> <script.hexl>       offline inject→expect harness
@@ -165,20 +165,25 @@ fn main() -> Result<()> {
             _ => positional.push(a),
         }
     }
-    // A leading mode word is optional ("rustrepeater monitor cfg.toml"). The
-    // default is **monitor**, not run: this drives a transmitter, and a fresh
-    // deploy that never names a mode should not key it on a frequency the
-    // operator has not confirmed is legal where they are. Relaying is one word
-    // (or one dashboard click) away.
-    let mode = positional
+    // A leading mode word is optional ("rustrepeater monitor cfg.toml"). With
+    // no word the run's mode is the one the operator last confirmed — the
+    // dashboard's mode switch remembers it in `[state]` (see `remember_mode`)
+    // — and with nothing confirmed yet, **monitor**: this drives a transmitter,
+    // and a fresh deploy should not key it on a frequency the operator has not
+    // confirmed is legal where they are. Confirm relay once from the dashboard
+    // and every restart after that resumes it, until flipped back. An explicit
+    // word always wins and is never rewritten by the memory: a one-off
+    // `monitor` capture cannot downgrade a relay box's confirmed choice.
+    let explicit_mode = positional
         .first()
         .filter(|a| MODES.contains(&a.as_str()))
-        .cloned()
+        .cloned();
+    let mut mode = explicit_mode
+        .clone()
         .unwrap_or_else(|| "monitor".to_string());
-    let rest: Vec<String> = if positional.first().is_some_and(|a| a == &mode) {
-        positional[1..].to_vec()
-    } else {
-        positional
+    let rest: Vec<String> = match &explicit_mode {
+        Some(w) if positional.first().is_some_and(|a| a == w) => positional[1..].to_vec(),
+        _ => positional,
     };
 
     if run_for.is_some() && !matches!(mode.as_str(), "run" | "monitor" | "survey") {
@@ -257,6 +262,30 @@ fn main() -> Result<()> {
                 .cloned()
                 .unwrap_or_else(|| "rustrepeater.toml".into());
             let cfg = apply_overrides(config::load(std::path::Path::new(&path))?, &usb, &spi)?;
+            if explicit_mode.is_none() {
+                // No mode word: the operator's last confirmed mode is the
+                // default. Only the two standing modes are ever recalled
+                // ([`standing_mode`]), so a corrupt or hand-edited file cannot
+                // boot a box into `survey` or `tx-test`.
+                let recalled = cfg
+                    .state
+                    .path
+                    .as_deref()
+                    .map(state::load)
+                    .and_then(|st| st.mode);
+                mode = standing_mode(recalled);
+                if mode == "run" {
+                    // Say it out loud when the memory decided: an operator
+                    // reading a restart log should see why this box came up
+                    // relaying without guessing. A recalled `monitor` is
+                    // indistinguishable from the fresh-box default, which the
+                    // banner already says.
+                    println!(
+                        "mode: resuming `run` — the operator's last confirmed choice, \
+                         remembered in [state] (the dashboard's mode switch changes it)"
+                    );
+                }
+            }
             survey_guard(&mode, cfg.is_fabric())?;
             let stop = engine::Stop::default();
             // A supervisor's stop is a signal, and this is the run's only chance to
@@ -297,6 +326,17 @@ fn main() -> Result<()> {
             // restart's); the exec replaces the image only after that, in this
             // same PID, so a supervisor sees one continuous process.
             if let Some(target) = restart::take_pending() {
+                // A restart that changes mode remembers it, so the container's
+                // next restart — whose command names no mode — resumes the
+                // operator's confirmed choice instead of the fresh-box default.
+                // `Same` keeps the current argv, whose word (or lack of one)
+                // already resolves to the mode the state holds, so it writes
+                // nothing.
+                match &target {
+                    restart::Target::Survey { resume, .. } => remember_mode(&cfg, resume),
+                    restart::Target::Mode(m) => remember_mode(&cfg, m),
+                    restart::Target::Same => {}
+                }
                 restart::apply(target);
             }
             if let Some(m) = resume.as_deref() {
@@ -309,15 +349,20 @@ fn main() -> Result<()> {
                         "  not resuming `{m}`: this run was stopped by a signal, which asks \
                          for the process to end, not for the scan to pause"
                     );
-                } else if let Err(e) = out {
-                    // A scan that failed still hands the radio back: the
-                    // repeater must not stay stopped because a grid did not
-                    // parse.
-                    eprintln!("scan ended with an error: {e:#}");
-                    println!("resuming `{m}` in the same process");
-                    restart::exec_mode(m);
                 } else {
-                    println!("scan window closed — resuming `{m}` in the same process");
+                    if let Err(e) = out {
+                        // A scan that failed still hands the radio back: the
+                        // repeater must not stay stopped because a grid did not
+                        // parse.
+                        eprintln!("scan ended with an error: {e:#}");
+                        println!("resuming `{m}` in the same process");
+                    } else {
+                        println!("scan window closed — resuming `{m}` in the same process");
+                    }
+                    // The resumed mode is the standing one the scan interrupts:
+                    // remember it so a restart after the scan resumes it rather
+                    // than falling back to the fresh-box default.
+                    remember_mode(&cfg, m);
                     restart::exec_mode(m);
                 }
             }
@@ -331,6 +376,42 @@ fn main() -> Result<()> {
 /// here until 2026-11-24, because only the fabric arm honoured it).
 fn is_monitor(mode: &str) -> bool {
     mode == "monitor"
+}
+
+/// The modes a boot may resume from memory: the two standing operational
+/// modes. `survey`, `tx-test` and the rest are one-shot or lab modes — a
+/// restart must never resurrect them from a state file (a box that rebooted
+/// into `survey` would walk the grid on every boot; `tx-test` transmits).
+fn standing_mode(persisted: Option<String>) -> String {
+    match persisted.as_deref() {
+        Some(m @ ("run" | "monitor")) => m.to_string(),
+        _ => "monitor".to_string(),
+    }
+}
+
+/// Remember the mode a restart's fresh process will run, so the container's
+/// next restart — whose command names no mode — resumes the operator's
+/// confirmed choice instead of the fresh-box default. This is what makes the
+/// dashboard's mode flip **stick**: confirmed once, it survives restarts
+/// until flipped back. Best effort: a state write that fails costs the
+/// memory, never the restart, and an explicit mode word outranks it anyway.
+fn remember_mode(cfg: &config::Config, mode: &str) {
+    let Some(path) = cfg.state.path.as_deref() else {
+        return; // no `[state]` path: nowhere to remember
+    };
+    if mode != "run" && mode != "monitor" {
+        return; // one-shot/lab modes are never the remembered default
+    }
+    let mut st = state::load(path);
+    if st.mode.as_deref() == Some(mode) {
+        return; // already remembered; no write
+    }
+    st.mode = Some(mode.to_string());
+    if let Err(e) = state::save(path, &st) {
+        eprintln!(
+            "mode memory: cannot write {path} ({e:#}) — the next restart falls back to the default mode"
+        );
+    }
 }
 
 /// `survey` is a one-radio mode: it owns the antenna and walks a grid of
@@ -666,7 +747,22 @@ fn parse_hex(s: &str, what: &str) -> Result<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_monitor, survey_guard, MODES};
+    use super::{is_monitor, standing_mode, survey_guard, MODES};
+
+    #[test]
+    fn only_the_two_standing_modes_are_ever_recalled() {
+        // The mode memory's whole job: a wordless boot resumes the operator's
+        // confirmed choice — and nothing else a state file could claim.
+        assert_eq!(standing_mode(None), "monitor");
+        assert_eq!(standing_mode(Some("run".into())), "run");
+        assert_eq!(standing_mode(Some("monitor".into())), "monitor");
+        // A corrupt or hand-edited file cannot boot a box into a one-shot or
+        // lab mode: the fresh-box default wins.
+        assert_eq!(standing_mode(Some("survey".into())), "monitor");
+        assert_eq!(standing_mode(Some("tx-test".into())), "monitor");
+        assert_eq!(standing_mode(Some("replay".into())), "monitor");
+        assert_eq!(standing_mode(Some("nonsense".into())), "monitor");
+    }
 
     #[test]
     fn only_monitor_is_the_relay_shaped_passive_mode() {

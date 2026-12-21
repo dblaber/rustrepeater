@@ -2107,3 +2107,70 @@ each frame to be heard before the next lands — real silicon loses back-to-back
 arrivals the same way), and `mac_then_decrypt` returns firmware's
 **zero-padded** tail, so a test asserting an exact decrypted length asserts
 the padding too.
+
+## A fresh deploy starts in monitor until relaying is confirmed — and the confirmation sticks — 2026-12-21 (operator round: regulatorily safe defaults; "i want the ui to be able to put it in relay mode and for it stick. fix this")
+
+Four things, one deploy. **(1) The default mode is `monitor`** (`bdbbabe`): the
+CLI, the image `CMD`, the compose comment and the systemd unit all start RX-only —
+this drives a transmitter, and a fresh deploy should not key it on a frequency the
+operator has not confirmed is legal where they are. **(2) The README's legal
+blurb** (`e000231`): "know and abide by your country's/region's radio laws" at the
+top of Getting started, pointing at `docs/legal.md`. **(3) The MQTT client id is
+unique per box** (`5858a4c`): the default derivation appends a short per-run token
+(`rustrepeater-a-mt-<6hex>`, drawn once per process through a `OnceLock` so the
+status view and the live session never disagree), because two boxes that never set
+a `client_id` derived the same name and MQTT-3.1.4-2 makes the broker drop them in
+a loop — observed live between fadeface and a neighbour box. An explicit
+`client_id` is used exactly as written. **(4) The mode memory** (this commit): the
+dashboard's flip is remembered. `main::remember_mode` writes the restart target's
+mode (`run`/`monitor` only — never `survey`/`tx-test`) into the `[state]` file
+beside a mode-changing exec; a wordless boot recalls it (`standing_mode` filters
+to the two standing modes, so a corrupt or hand-edited file cannot boot a box into
+a one-shot mode) and prints `mode: resuming \`run\`` when the memory decided. The
+flip is needed **once**: restarts, recreates and crash restarts resume the
+confirmed mode until it is flipped back. Three invariants make it safe. An
+**explicit mode word never rewrites the memory** — a one-off `monitor` capture
+cannot downgrade a confirmed relay box, and a deployment pin (fadeface's
+`command: ["run", …]` override) always wins, by design. **`flush_state`
+round-trips the mode through `Run.restored_mode`** — a flush writes what `Run`
+holds (the same rule the identity books live by: `survey_restore`'s comment), and
+a run that dropped it would erase the confirmation on its first 30 s flush. And
+**`remember_mode` runs after the final flush and before the exec**, so the two
+never fight over the file. The flip's note claims "remembered across restarts"
+only when a `[state]` path exists (`Shared::mode_memory_on`, pushed by the engine
+beside `note_survey_grid`) — a run without a state file has nowhere to remember,
+and a note that promised it there would be a lie. The image `CMD` names **no mode
+word** so a wordless boot is the daemon's decision, not the image's;
+`restart::rewrite` already inserted a missing word, so the mode switch is
+unaffected. Smoke-tested end to end on `backend = "sim"`: fresh box → monitor →
+`POST /api/mode {"target":"run"}` flips, persists (`mode: run` in the file,
+`run` in the re-exec argv) → SIGTERM flush keeps it → a wordless restart resumes
+`run` with zero monitor banners. Tests: the `standing_mode` recall filter, the
+state round trip (`mode` rides the file; a corrupt file reads as none), and the
+conditional note clause; `cargo test --workspace` green, clippy `-D warnings`
+clean. **Deploy note:** fadeface keeps relaying through its own
+`docker-compose.override.yml` pin (`command: ["run", …]`, written by the operator
+citing these commits) — an explicit word beats the memory by design; fresh boxes
+(deadcode) get the confirm-once flow.
+
+## The /slots identity select healed stale drafts — and the ping/traceroute report was stale client ids — 2026-12-21 (operator rounds: "no 'none' value, no dead entry"; "traceroutes are still not working")
+
+**(1) The `/slots` identity select** (`737e3fb`): a prompt until a choice — no
+"none" value, no "no longer available" dead entry. The root cause of what the
+operator saw was a **stale `localStorage` draft**: a stored draft carrying an id
+the daemon no longer offers for that slot's airframe is **healed on load** (to the
+file's own assignment for the slot when that is offered, to unassigned otherwise),
+and a carried id an open page stopped offering shows the prompt while the draft
+keeps it — so the write's refusal ("…it was removed or renamed; pick another for
+this slot, or add it again on /identities") still names the fix. Graded over CDP:
+fresh load, stale-draft heal, dead-id prompt, clear-all. **(2) Ping and
+traceroute: no code defect.** The forensics found **zero requests addressed to
+the deployment's current ids** — the MeshCore unicast responders are implemented
+and deployed, but the operator's apps were targeting the identities from **before
+the 2026-12-20 19:33Z switch** (fadeface is now Meshtastic `!698b5bcb`, MeshCore
+`788344`). A visible trace (phone → attic) *was* relayed by fadeface on both legs
+with fadeface in the returned route — the repeater side works. Re-test: re-add
+the contacts from the current ids, force an advert ("Send Broadcast Now" — the
+armed cadence is ~47 h), then ping (the first may flood: firmware answers an
+ANON only when direct-routed, `simple_repeater/MyMesh.cpp:584-590`) and trace
+`!698b5bcb`.

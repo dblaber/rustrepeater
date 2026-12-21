@@ -788,6 +788,16 @@ pub(crate) struct Run {
     /// must move and the interval must survive a restart. First row = the
     /// primary the `position` identity field describes.
     pub(crate) pos_state: Vec<crate::state::IdentityState>,
+    /// The mode memory this run loaded at startup (`Option<String>` in
+    /// `[state]`), carried so [`flush_state`] round-trips it instead of
+    /// wiping it: a flush writes what `Run` holds, and a run that dropped the
+    /// mode would erase the operator's confirmed choice on its next restart.
+    /// The only writer of a *different* value is `main::remember_mode`, beside
+    /// a mode-changing restart's exec — after this run's final flush, so the
+    /// two never fight over the file. Run-local meaning: it describes what the
+    /// operator last confirmed, not what this process happens to be running as
+    /// (an explicit mode word outranks both and never rewrites it).
+    pub(crate) restored_mode: Option<String>,
     /// The MeshCore identity's public key, when this run advertises (gap 29):
     /// what a `DISCOVER_RESP` hands back to a requester, and the same bytes an
     /// advert signs with. `None` = no identity, so no reply can be framed.
@@ -936,6 +946,7 @@ impl Run {
             adv: Vec::new(),
             ni: Vec::new(),
             pos_state: Vec::new(),
+            restored_mode: None,
             adv_pubkey: None,
             mc_name: None,
             ni_ident: None,
@@ -1314,6 +1325,10 @@ pub fn relay_run_view(
         legacy_advert = st.advert;
         legacy_nodeinfo = st.nodeinfo;
         legacy_position = st.position;
+        // The mode memory rides the same round trip: `flush_state` writes what
+        // `Run` holds, so a run that did not carry it would wipe the
+        // operator's confirmed choice on its next flush.
+        run.restored_mode = st.mode;
     }
 
     // Every identity entity this run knows, in declaration order (then the
@@ -1546,6 +1561,10 @@ pub fn relay_run_view(
     // grid" is a fact about the file this run was given, and the API answers it
     // instead of letting the exec fail after the repeater has already stopped.
     shared.note_survey_grid(!survey_targets(&cfg.survey).is_empty());
+    // Whether a mode switch has somewhere to remember: `[state] path` is the
+    // file `main::remember_mode` writes the confirmed mode into, and the mode
+    // switch's note claims remembering only while it is set.
+    shared.note_mode_memory(cfg.state.path.is_some());
     // The TX form's channel list comes from here, not from the API re-reading
     // the file: these are the rows this run can sign with, and `send`'s channel
     // check compares a requested name against them.
@@ -4449,6 +4468,11 @@ fn flush_state(cfg: &Config, run: &mut Run, shared: Option<&server::Shared>) {
         }),
         survey: shared.map(|s| s.survey_view().rows),
         identities,
+        // The mode memory round-trips from `Run` (loaded at startup), never
+        // freshly derived here: `main::remember_mode` is the only writer of a
+        // value this run did not load, and it writes beside a restart's exec —
+        // after this flush, so the file ends with the newest confirmed mode.
+        mode: run.restored_mode.clone(),
     };
     if let Err(e) = crate::state::save(path, &st) {
         eprintln!("state save failed: {e}");
@@ -8265,6 +8289,9 @@ fn survey_restore(cfg: &Config, run: &mut Run, shared: &server::Shared) {
     if !survey_rows.is_empty() {
         shared.restore_survey(survey_rows);
     }
+    // Same round trip as the relay loop's restore: the mode memory must come
+    // back into `Run` so this survey's exit flush writes it instead of `null`.
+    run.restored_mode = st.mode;
     println!(
         "state restored from {path}: {} seen entries, {} neighbours, {} events (a survey \
          adds no traffic of its own — the books come back unchanged)",

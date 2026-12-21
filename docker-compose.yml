@@ -209,9 +209,10 @@ services:
       retries: 3
       start_period: 20s
     logging: *logging
-    # The image defaults to `monitor` (RX-only): this drives a transmitter, and
-    # a fresh deploy should not key it on a frequency the operator has not
-    # confirmed is legal where they are. To relay, use `run` instead:
+    # No `command:` here means the image's wordless default: monitor (RX-only)
+    # until the operator confirms relaying from the dashboard, remembered in
+    # `[state]` and resumed by every restart after that. To pin a box to one
+    # mode regardless of the memory (a configured relay), add:
     # command: ["run", "/etc/rustrepeater/config.toml"]
 
   # -------------------------------------------------------------------------
