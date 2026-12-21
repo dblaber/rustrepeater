@@ -7480,12 +7480,18 @@ fn emit_frame(
         }
     }
     Ok((
+        // `f=` is not decoration here: the two MeshCore advert forms differ only
+        // in the first byte (0x11 flood vs 0x12 direct, fact 27's header), so
+        // without the frame head the log cannot say which one actually left —
+        // which is the first question an operator asks when a client still shows
+        // the contact as Flood. Same receipt style as the `on air` line above.
         stamp(format!(
-            "{line} len={} airtime={:?} mode=0x{:02X} irq=0x{:04X}",
+            "{line} len={} airtime={:?} mode=0x{:02X} irq=0x{:04X} f={}",
             frame.len(),
             airtime,
             rep.status_before & 0x70,
             rep.irq_after,
+            hex_head(frame, 8),
         )),
         slot_idx,
     ))

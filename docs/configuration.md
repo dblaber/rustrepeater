@@ -156,7 +156,11 @@ max_hops = 64             # optional tightening; 64 = firmware's own path-capaci
                           # ceiling, so a deep mesh is relayed like every other
                           # repeater. Lower it to stop repeating earlier — but a
                           # value below your deepest path makes this node deaf.
-adverts = false           # adverts flood harder than chat; keep off first
+adverts = true            # forward other nodes' ADVERT floods — the default,
+                          # because that is what every other repeater on the air
+                          # does and an advert is the only thing that teaches a
+                          # distant client a node's name and path. `false` saves
+                          # ~0.76 s of air per advert and leaves a hole.
 same_slot = true          # forward back out the air it was heard on — the
                           # default, and the shape every MeshCore repeater has
 path_hash = "auto"        # the stamp; "auto" (or the key absent) takes it
