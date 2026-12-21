@@ -6387,13 +6387,112 @@ fn advert_copied_by(f: &rustmesh_meshcore::Frame, own: Option<[u8; 3]>) -> Vec<S
         .collect()
 }
 
+/// MeshCore's **source-routed unicast forwarding** (`mc:src/Mesh.cpp:82-108`).
+///
+/// A direct packet that carries path entries is *routed*, not flooded. Each
+/// repeater whose hash is the packet's **next** entry — `isHashMatch(path,
+/// hash_size)`, `:83` — pops itself out of the path with `removeSelfFromPath`
+/// (`:334-340`) and retransmits it, which upstream calls "routed traffic is
+/// HIGHEST priority" (`:104`). A repeater that is not the next entry releases
+/// the frame (`:108`). Only `TRACE` is handled before this and appends a level
+/// instead of popping a hop (`:42-68`).
+///
+/// This is the one path a direct frame has. It is not the flood relay below
+/// (a routed packet must not be flooded) and it is not answering (the frame's
+/// `to` byte names someone else). Until this existed, every unicast whose route
+/// crossed this radio — a DM, a ping, a trace — was dropped at the gate.
+fn mc_direct_forward(
+    cfg: &Config,
+    run: &mut Run,
+    slot: usize,
+    snr4: Option<i8>,
+    f: &rustmesh_meshcore::Frame<'_>,
+    sink: Option<&server::Shared>,
+) {
+    let count = f.path_hops();
+    if count == 0 {
+        // Nothing routed: a zero-path direct packet is the addressee's
+        // business, and the request hook above already had its chance at it.
+        return;
+    }
+    if f.payload_type() == rustmesh_meshcore::PT_TRACE {
+        // Handled by `mc_trace_relay` with firmware's `:42-68` arm: a trace's
+        // header path is a level list, and popping an entry there would be
+        // wrong.
+        return;
+    }
+    let hs = f.path_hash_size as usize;
+    if hs == 0 || f.path.len() < count * hs {
+        return;
+    }
+    let Some(own) = run.own_path_hash else { return };
+    if f.path[..hs] != own[..hs] {
+        // Firmware releases here. A repeater hearing routed traffic it is not
+        // part of is the normal case, so nothing is counted.
+        return;
+    }
+    // `removeSelfFromPath`: pop the leading entry, keep the size bits, and carry
+    // the payload verbatim — a repeater does not touch a unicast's ciphertext.
+    let mut out = Vec::with_capacity(f.path.len() + f.payload.len() + 6);
+    out.push(f.header);
+    if let Some(codes) = f.transport {
+        out.extend_from_slice(&codes[0].to_le_bytes());
+        out.extend_from_slice(&codes[1].to_le_bytes());
+    }
+    out.push((((hs as u8) - 1) << 6) | ((count - 1) as u8));
+    out.extend_from_slice(&f.path[hs..]);
+    out.extend_from_slice(f.payload);
+
+    let spec = cfg.slot_radio_spec(cfg.scan_plan()[slot]);
+    let airtime = airtime_of(&spec, out.len());
+    let now = Instant::now();
+    if !run.budgets.try_consume(slot, airtime, now) {
+        run.stats.budget_drops += 1;
+        return;
+    }
+    // Upstream's `getDirectRetransmitDelay` is the same grid the trace relay
+    // draws from (`direct_tx_delay_factor` rolled over `nextInt(0, 5t+1)`), so
+    // one contention shape covers both direct paths.
+    let delay = cfg
+        .mc_relay
+        .forward_delay(airtime, cfg.relay.backoff_ms.unwrap_or(200));
+    let len = out.len();
+    if !run.queue.push(TxItem {
+        priority: Priority::Direct,
+        frame: out,
+        airtime,
+        not_before: now + delay,
+        slot,
+        mt_from: None,
+        mt_id: None,
+        snr4,
+        hops: None,
+        redraw: false,
+        tag: 0,
+    }) {
+        return;
+    }
+    run.stats.mc_fwd += 1;
+    run.stats.relayed += 1;
+    emit(
+        sink,
+        "tx-mc",
+        format!(
+            "    mc route {} -> next hop, {} left len={len}",
+            f.type_name(),
+            count - 1
+        ),
+    );
+}
+
 /// Relay a **direct-routed TRACE** through this radio (audit gap 28).
 ///
-/// The one direct frame MeshCore forwards: `Mesh::onRecvPacket` handles it
-/// before the general direct path (`mc:src/Mesh.cpp:42-68`), and only when our
-/// hash is in the trace's collected path — the test `relay_trace` makes. `own`
-/// is our identity's path prefix, the value `[mc_relay] path_hash` derives,
-/// because a trace names its hops by public-key prefix (fact 29).
+/// `Mesh::onRecvPacket` handles a TRACE before the general routed path
+/// (`mc:src/Mesh.cpp:42-68`), appending the level it heard instead of popping a
+/// hop, and only when our hash is in the trace's collected path — the test
+/// `relay_trace` makes. `own` is our identity's path prefix, the value
+/// `[mc_relay] path_hash` derives, because a trace names its hops by
+/// public-key prefix (fact 29).
 ///
 /// The delay is upstream's own: `getDirectRetransmitDelay` in every shipped
 /// build is `airtime × direct_tx_delay_factor` rolled over `nextInt(0, 5t+1)`
@@ -6862,11 +6961,16 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             return;
         }
     }
-    // A **direct**-routed TRACE is the one direct frame MeshCore forwards
-    // (`mc:src/Mesh.cpp:42-68`): our hash in its collected path means the trace
-    // runs through us, and a repeater appends the level it heard. Every other
-    // direct frame still stops here — the flood gate below is the only forward
-    // path they have (gap 28).
+    // A direct frame reaches here only after the request hook declined it. What
+    // is left is either a routed packet for somebody else, a TRACE, a DISCOVER,
+    // or a zero-path frame nobody asked us about.
+    //
+    // **Routed traffic is forwarded** (`mc:src/Mesh.cpp:82-108`): a direct
+    // packet carrying path entries is source-routed hop by hop, and a repeater
+    // whose hash is the packet's next entry pops itself out and retransmits
+    // ("routed traffic is HIGHEST priority", `:104`); one whose hash is not the
+    // next entry releases it (`:108`). A TRACE is the exception handled above
+    // (`:42-68`): its header path carries levels, not hops.
     if !f.is_flood() {
         // (Unicast REQ/ANON_REQ addressed to us were answered — or refused —
         // by the single `mc_requests` hook above the gate: opened means ours,
@@ -6885,6 +6989,11 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         if let Some(own) = run.own_path_hash {
             mc_trace_relay(cfg, run, slot, snr4, &f, frame, &own, sink);
         }
+        // The frame was not ours to answer. It may still be ours to *route*,
+        // and until this call existed it was silently dropped here — which is
+        // why a DM, a ping or a trace whose route crossed this radio never
+        // arrived at the next hop.
+        mc_direct_forward(cfg, run, slot, snr4, &f, sink);
         return;
     }
     // Opt-in flood forwarding: never deeper than `max_hops` (an optional
@@ -13942,6 +14051,90 @@ path = "{state_s}"
         // The scan loop polls every ~20 ms; a few cycles of slack keep a slow
         // machine from injecting into a buffer the loop has not drained yet.
         thread::sleep(Duration::from_millis(60));
+    }
+
+    /// MeshCore routes a **direct** packet hop by hop, and a repeater is a hop:
+    /// `isHashMatch(path)` names us, `removeSelfFromPath` pops that entry, and
+    /// the packet is retransmitted (`mc:src/Mesh.cpp:82-108`; `:104` calls
+    /// routed traffic the highest priority there is). The contrast is the same
+    /// frame with somebody else's hash in front — firmware RELEASEs it (`:108`),
+    /// so it is neither aired nor answered.
+    #[test]
+    fn a_routed_direct_packet_is_forwarded_hop_by_hop() {
+        let (key_s, state_s) = mc_unicast_identity("rr-mc-route");
+        let cfg = mc_unicast_config("rr-mc-route", &key_s, &state_s, true);
+        let air = rustmesh_sim::medium("rr-mc-route");
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        assert!(
+            until(|| air.aired(0).iter().any(|f| {
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_ADVERT)
+            })),
+            "the run put no advert on the air"
+        );
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        let our_keys = rustmesh_meshcore::identity::Keys::from_seed([0x2a; 32]);
+        let our = our_keys.pubkey();
+        let next_hop = 0xC7u8; // a third node's hash byte, not ours
+
+        // A TXT_MSG routed through us: path `[ours, C7]`, so we are the next
+        // hop and the copy leaves with `[C7]` in front. The `to` byte names
+        // somebody else, so this is not a request we may answer.
+        let payload = [0x5A, 0x11, 0xAA, 0xBB, 0xCC, 0xDD, 0x01, 0x02, 0x03];
+        let mut routed = vec![
+            (rustmesh_meshcore::PT_TXT_MSG << 2) | rustmesh_meshcore::ROUTE_DIRECT,
+            0x02, // count 2, hash size 1
+        ];
+        routed.push(our[0]);
+        routed.push(next_hop);
+        routed.extend_from_slice(&payload);
+        mc_inject_heard(&air, &routed);
+
+        assert!(
+            until_ms(
+                || mc_aired_type(&air, rustmesh_meshcore::PT_TXT_MSG)
+                    .iter()
+                    .any(|f| {
+                        rustmesh_meshcore::Frame::parse(f).is_some_and(|p| {
+                            p.is_direct() && p.path == [next_hop] && p.payload == payload
+                        })
+                    }),
+                8_000
+            ),
+            "the routed direct packet was not forwarded with our hop popped"
+        );
+
+        // Contrast: the same shape with a stranger's hash in front is not ours
+        // to route, so firmware releases it — nothing is aired.
+        let stranger = [0x3Bu8];
+        let payload2 = [0x5A, 0x22, 0x99, 0x88, 0x77, 0x66, 0x04, 0x05, 0x06];
+        let mut foreign = vec![
+            (rustmesh_meshcore::PT_TXT_MSG << 2) | rustmesh_meshcore::ROUTE_DIRECT,
+            0x02,
+        ];
+        foreign.push(stranger[0]);
+        foreign.push(0x44);
+        foreign.extend_from_slice(&payload2);
+        mc_inject_heard(&air, &foreign);
+        assert!(
+            !until_ms(
+                || mc_aired_type(&air, rustmesh_meshcore::PT_TXT_MSG)
+                    .iter()
+                    .any(|f| {
+                        rustmesh_meshcore::Frame::parse(f).is_some_and(|p| p.payload == payload2)
+                    }),
+                1_500
+            ),
+            "a packet whose next hop is not us must be released, not aired"
+        );
+
+        stop.request();
+        let _ = run.join();
     }
 
     /// An ANON clock+status request is answered — direct along a supplied
