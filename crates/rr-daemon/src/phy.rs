@@ -118,7 +118,7 @@ impl PhyFailure {
                 out.packet = Some(frame.type_name().to_string());
                 out.path = Some(crate::hex::encode(frame.path));
                 out.hops = Some(frame.path_hops() as u8);
-                if let Some((dest, src)) = frame.unicast_hashes() {
+                if let Some((dest, src)) = frame.unicast_hashes().or_else(|| frame.anon_hashes()) {
                     out.mc_dest_hash = Some(dest);
                     out.mc_src_hash = Some(src);
                 }

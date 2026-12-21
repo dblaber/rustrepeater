@@ -264,12 +264,29 @@ impl<'a> Frame<'a> {
     /// peer is only nameable by matching it against the contacts the listener
     /// happens to hold. `ANON_REQ` is deliberately absent — its second field is
     /// the sender's full 32-byte public key (`mc:src/Mesh.cpp:199-201`), an
-    /// identity rather than a hash, and belongs to a different accessor.
+    /// identity rather than a hash — and answers [`Self::anon_hashes`].
     pub fn unicast_hashes(&self) -> Option<(u8, u8)> {
         if !matches!(
             self.payload_type(),
             PT_REQ | PT_RESPONSE | PT_TXT_MSG | PT_PATH
         ) {
+            return None;
+        }
+        let mut p = self.payload.iter().copied();
+        Some((p.next()?, p.next()?))
+    }
+
+    /// The two cleartext addressing bytes of a **`PT_ANON_REQ`**: the
+    /// destination hash byte, then the sender's public-key prefix. `Mesh.cpp`
+    /// lays an anonymous datagram out as `dest_hash(1) || sender_pubkey(32) ||
+    /// ciphertext` — the one MeshCore payload that names its sender in full
+    /// (`mc:src/Mesh.cpp:199-201`, `createAnonDatagram` at `:513-527`) — so
+    /// `payload[1]` begins the key, but on a 1-byte-hash mesh `copyHashTo`
+    /// writes exactly `pub_key[0]`, which is the sender's node-id byte as well
+    /// (fact 29). A ping is logged and viewed through this pair; `None` for
+    /// every other type, and for a payload too short to carry both.
+    pub fn anon_hashes(&self) -> Option<(u8, u8)> {
+        if self.payload_type() != PT_ANON_REQ {
             return None;
         }
         let mut p = self.payload.iter().copied();
@@ -1135,6 +1152,31 @@ mod tests {
         let bare = build_flood_frame(PT_TXT_MSG, &[0x4d]);
         let short = Frame::parse(&bare).unwrap();
         assert_eq!(short.unicast_hashes(), None);
+    }
+
+    /// ANON_REQ is the odd payload: `dest_hash(1) || sender_pubkey(32) || ct`
+    /// (`mc:src/Mesh.cpp:199-201,513-527`). The pair a log can name is the
+    /// destination hash and the sender's **key prefix** — `pub_key[0]`, which
+    /// on a 1-byte-hash mesh is the sender's node id too (fact 29), the same
+    /// byte `copyHashTo` would write as a src hash. It is a different accessor
+    /// from `unicast_hashes`, because that one claims two `copyHashTo` hashes
+    /// and ANON's second byte starts a 32-byte identity.
+    #[test]
+    fn an_anon_request_names_its_destination_and_key_prefix() {
+        let body = [0x78u8, 0x4b, 0xde, 0xad, 0xbe, 0xef];
+        let raw = build_flood_frame(PT_ANON_REQ, &body);
+        let f = Frame::parse(&raw).expect("an anon request");
+        assert_eq!(f.anon_hashes(), Some((0x78, 0x4b)));
+        // The other four unicast types are not ANON and answer `None` here,
+        // because their pair is `unicast_hashes`' and the accessors stay apart.
+        for pt in [PT_REQ, PT_RESPONSE, PT_TXT_MSG, PT_PATH] {
+            let raw = build_flood_frame(pt, &body);
+            let f = Frame::parse(&raw).expect("a datagram");
+            assert_eq!(f.anon_hashes(), None, "{} is not ANON", type_name(pt));
+        }
+        let short = build_flood_frame(PT_ANON_REQ, &[0x78]);
+        let short = Frame::parse(&short).expect("parses");
+        assert_eq!(short.anon_hashes(), None, "one byte is not a pair");
     }
 
     /// A direct TRACE exactly as `Packet::writeTo` lays one out
