@@ -481,6 +481,22 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
     warnings.append(&mut check_warnings);
 
     let plan = cfg.scan_plan();
+    // A plan that arms MeshCore relaying on a slot with no egress is armed but
+    // mute: the forward has nowhere to leave. `same_slot = false` over a
+    // one-MeshCore-slot plan is the shape that produces it, and the slot's own
+    // write never touches the table's key — so the fact belongs in this answer
+    // (the mc_relay route states the same for its own writes). The route says
+    // it; changing `same_slot` is the operator's direction decision, not this
+    // route's to make.
+    for (i, s) in plan.iter().enumerate() {
+        if s.protocol == "meshcore" && s.mc_relays(&cfg) && cfg.mc_egress_slots(i).is_empty() {
+            warnings.push(format!(
+                "MeshCore slot {} relays, but same_slot = false leaves no egress: \
+                 set [mc_relay] same_slot = true, or add a second MeshCore slot on another frequency",
+                s.name
+            ));
+        }
+    }
     let slots = slot_view(&plan, Some(&cfg));
     if req.dry_run {
         // The review pass. The candidate was validated above, so this answers
