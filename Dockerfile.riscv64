@@ -120,6 +120,22 @@ ARG LIBS_URL=https://gitlab.com/dblaber/rustmesh
 ARG LIBS_TAG=v0.1.0
 ENV LIBS_URL=${LIBS_URL} LIBS_TAG=${LIBS_TAG}
 
+# The build identity, exactly as the sibling Dockerfile declares it: the commit
+# this tree is at, and the release tag when that commit is tagged. `.dockerignore`
+# keeps `.git` out of the context, so without these the daemon answers
+# `commit: null` on `/api/status` and the dashboard's Build row has nothing to
+# show — which is a real loss on a box that pulls this image and cannot see the
+# repository it came from. CI passes them from `github.sha`; a local build passes
+# what `git rev-parse` says.
+ARG RR_BUILD_COMMIT=
+ARG RR_BUILD_COMMIT_FULL=
+ARG RR_BUILD_TAG=
+ARG RR_BUILD_EPOCH=
+ENV RR_BUILD_COMMIT=${RR_BUILD_COMMIT} \
+    RR_BUILD_COMMIT_FULL=${RR_BUILD_COMMIT_FULL} \
+    RR_BUILD_TAG=${RR_BUILD_TAG} \
+    RR_BUILD_EPOCH=${RR_BUILD_EPOCH}
+
 COPY . .
 
 # Same embedding rule as the sibling Dockerfile: build.rs copies ui/dist into

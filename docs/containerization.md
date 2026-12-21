@@ -651,6 +651,20 @@ correct. amd64 and arm64 build on their own architecture, where host == image, a
 were never affected; only the cross-built riscv64 was. The workflow's own verify
 step is the re-check, and it fails again if any of the three is still missing.
 
+**The published image now names its own commit (2026-12-21).** A container built
+here answers `commit: null` on `/api/status` unless the build identity is passed,
+because `.dockerignore` keeps `.git` out of the context — and the reader of a
+pulled image is exactly the person who cannot see the repository it came from.
+That was measured on a deployed box running `ghcr.io/...:latest`: healthy,
+relaying, and unable to say which build it was. Two changes fix it, and the third
+proves it. The build step passes `RR_BUILD_COMMIT` (the first seven of
+`github.sha`), `RR_BUILD_COMMIT_FULL` and `RR_BUILD_TAG` — the tag only on a `v*`
+push, because `latest` is a branch and not a version. `Dockerfile.riscv64` had no
+such `ARG`/`ENV` block at all, so even a passing arg would have been dropped on
+the cross-built architecture; it now declares the same four as the sibling. And
+the smoke step greps the short commit out of the installed binary, so an image
+that silently loses its stamp fails the pipeline instead of shipping.
+
 **No dependency-cache layer, on purpose.** A `cargo fetch` layer would need one
 `COPY` line per crate manifest (a glob like `COPY crates/*/Cargo.toml crates/`
 flattens the directory structure and breaks path deps), and a workspace that

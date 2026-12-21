@@ -142,7 +142,22 @@ jobs:
         # plain single-manifest push is all `imagetools create` needs to attribute
         # each platform correctly. amd64/arm64 build on their own architecture and
         # are unaffected either way; this is what makes riscv64 land.
-        run: docker build --provenance=false -f ${{ matrix.dockerfile }} -t rustrepeater:ci-${{ matrix.arch }} .
+        #
+        # The build identity is passed because `.dockerignore` keeps `.git` out of
+        # the context: without these args the daemon answers `commit: null` on
+        # `/api/status`, and the reader of a pulled image is exactly the person who
+        # cannot see the repository it came from (measured on the pi box, whose
+        # container had no way to say which build it was). The release tag rides a
+        # tag push only — `latest` is a branch, not a version.
+        run: |
+          SHORT=$(printf '%.7s' "$GITHUB_SHA")
+          TAG=""
+          case "$GITHUB_REF" in refs/tags/v*) TAG="$GITHUB_REF_NAME";; esac
+          docker build --provenance=false \
+            --build-arg RR_BUILD_COMMIT="$SHORT" \
+            --build-arg RR_BUILD_COMMIT_FULL="$GITHUB_SHA" \
+            --build-arg RR_BUILD_TAG="$TAG" \
+            -f ${{ matrix.dockerfile }} -t rustrepeater:ci-${{ matrix.arch }} .
       # Only riscv64 needs it: amd64 and arm64 build on their own architecture,
       # and riscv64's *build* is a native cross-compile. This registers the binfmt
       # handler so the smoke run can execute a riscv64 binary on an amd64 runner.
@@ -155,6 +170,13 @@ jobs:
         run: |
           docker run --rm --entrypoint /usr/local/bin/rustrepeater rustrepeater:ci-${{ matrix.arch }} --help > /dev/null
           docker run --rm --entrypoint /usr/local/bin/rmesh rustrepeater:ci-${{ matrix.arch }} --help > /dev/null
+          # The build identity is what makes a pulled image attributable, so prove
+          # the commit reached the binary rather than trusting the build args were
+          # forwarded — an image that answers `commit: null` is the failure this
+          # guards (measured on a deployed box that could not say which build it
+          # was running).
+          SHORT=$(printf '%.7s' "$GITHUB_SHA")
+          docker run --rm --entrypoint sh rustrepeater:ci-${{ matrix.arch }} -c "grep -aq -- '$SHORT' /usr/local/bin/rustrepeater"
       - name: Log in to the registry
         if: needs.plan.outputs.tags != ''
         uses: docker/login-action@v3
