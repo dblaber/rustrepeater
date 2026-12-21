@@ -3525,18 +3525,26 @@ there still a pinging problem?").** The evidence, from fadeface's own log:
   direct)"). And a status `REQ` is answered by stock repeater firmware **only
   for a known admin client** (`onPeerDataRecv`'s ACL gate), so a non-admin app
   gets silence there too.
-- **Path learning is the missing half, and an advert does not provide it**:
-  `populateContactFromAdvert` sets `out_path_len = OUT_PATH_UNKNOWN`, and only
-  a PATH return / reciprocal path (`onContactPathRecv`) stores one
-  (`BaseChatMesh.cpp`). A contact is pinged **before** any such exchange,
-  every ping floods, and every node refuses it — on any version. Adverts
-  alone never make pings direct.
-- Our node is additionally unable to authenticate the operator's status
-  requests: fadeface has heard 15 MeshCore nodes' adverts, **none of them
-  0x48**, so a `REQ` from that node resolves no candidate key
-  (`Store::mc_pubkey_candidates`) and is `NotOurs` — no PATH return can teach
-  that app a path. (ANON pings carry the sender's full pubkey in the clear, so
-  those *can* be opened; the flood gate is what refuses them.)
+- **Where a ping's path actually comes from — and why other routers answer
+  without auth.** Firmware's `populateContactFromAdvert` leaves
+  `out_path_len = OUT_PATH_UNKNOWN`, but the **app** receives each advert's
+  path (`CMD_GET_ADVERT_PATH`) and pushes it to its node as the contact's
+  `out_path` (`CMD_ADD_UPDATE_CONTACT` → `updateContactFromFrame`). A contact
+  whose advert path the app holds therefore pings **direct**, and a MeshCore
+  node answers it with no login. This is why "other routers ping fine": their
+  advert paths reached the app; fadeface's had not (the only advert in the
+  window was still the old `788344` identity). A pubkey-known contact with no
+  path falls back to `out_path_len = 0` — zero-hop direct, answered only in
+  earshot. Common rule: **only a direct ping is answered; a flooded one is
+  refused by every node.**
+- Fadeface has heard 15 MeshCore neighbours, **none `0x48`**, so a status
+  `REQ` from the operator's node resolves no candidate key
+  (`Store::mc_pubkey_candidates`) and is `NotOurs` — closing the PATH return
+  a REQ could teach, but not the ANON ping, which carries the sender key in
+  the clear and is answered whenever the app's route is direct. If the app
+  cannot obtain a direct path, the options are the deferred login/ANON-password
+  flow or deliberately answering **flooded** `ANON_REQ/BASIC` (opt-in,
+  documented deviation; stock firmware refuses it).
 - **The instrument fix this round**: `PT_ANON_REQ`'s cleartext pair is
   `dest_hash(1) || sender_pubkey(32)`, and the log/snoop had no accessor for
   it (`unicast_hashes` deliberately excludes it). New
@@ -3548,12 +3556,21 @@ there still a pinging problem?").** The evidence, from fadeface's own log:
   `an_anon_request_names_its_destination_and_key_prefix`; no air behaviour
   changed (`unicast_hashes` still refuses ANON, its doc now points at the new
   accessor). 769 `rr-daemon` + 84 `rustmesh-meshcore` tests green.
-- Two ways to make a *repeater* ping answerable, neither landed yet: implement
-  the login/ANON-password path flow deferred as "no admin for now" (the app
-  then learns a path and its direct pings are answered), or deliberately
-  answer **flooded** `ANON_REQ/BASIC` (a documented deviation, opt-in),
-  replying along the request's supplied reply path or flooded on `0xFF`. The
-  second is the only one available without admin; stock firmware refuses it.
+- **The trace relay read the wrong bytes** (same evening, operator: "check
+  tracepath functionality as well, as thats also not working"). `relay_trace`
+  scanned the **header path** for our prefix, but on a TRACE that array holds
+  **SNR bytes** — one per relay already crossed (`mc:src/Mesh.cpp:61`) — and the
+  hop list is at the **end of the payload** (`sendDirect`'s TRACE append,
+  `:698-702`). Firmware's match is positional: with `n` SNRs collected, test
+  `payload[9 + (n << path_sz)]` at entry `1 << (flags & 3)` (`:48-58`). So
+  nearly every trace whose next hop was us was refused and died at our door.
+  Fixed `8c0cc14`: positional match, the destination arm (`offset >= len`)
+  left alone (a repeater's `onTraceRecv` is a no-op), 2-bit entry size
+  honoured, payload verbatim. Tests rebuilt to firmware's layout (hop list in
+  the payload, SNRs in the header path, a 2-byte entry, the 62/63-SNR
+  boundary), and the sim test injects that shape and asserts one SNR gained
+  with the payload byte-identical. 769 `rr-daemon` + 85 `rustmesh-meshcore`
+  tests green.
 
 ## The operator round of 2026-11-29 (five features)
 
