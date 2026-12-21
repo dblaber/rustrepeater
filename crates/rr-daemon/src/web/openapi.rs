@@ -90,11 +90,16 @@ pub fn doc(claims: &[Credential]) -> Value {
                 "properties": {
                     "version": {"type": "string"},
                     "commit": {"type": ["string", "null"], "description": "Short hash of the commit this binary was built from. Null when the build recorded none — unknown, never \"no commit\"."},
+                    "commit_full": {"type": ["string", "null"], "description": "The full recorded commit hash, for technical details. Null when the build recorded only a short stamp or no commit."},
                     "tag": {"type": ["string", "null"], "description": "The release tag, present only when the built commit is tagged; null means this build is not a tagged release."},
-                    "libs": {"type": ["object", "null"], "description": "The published rustmesh tree this binary links, as pinned by Cargo.lock: `{name, tag, commit}`. Null in a dev workspace, whose path dependencies were built from this tree.", "properties": {
+                    "built_epoch": {"type": ["integer", "null"], "description": "Unix time the build script ran. Null is unknown; a page must not substitute the browser's clock."},
+                    "libs": {"type": ["object", "null"], "description": "The rustmesh family this binary links: `{name, version, source, tag, commit, commit_full}`. `source` is `git` for the published Cargo.lock dependency, `workspace` for this repository's path dependencies, or `registry` for a crates.io row. Null only when the build recorded no rustmesh package.", "properties": {
                         "name": {"type": "string"},
+                        "version": {"type": ["string", "null"]},
+                        "source": {"type": ["string", "null"], "enum": ["git", "workspace", "registry", "other", null]},
                         "tag": {"type": ["string", "null"]},
-                        "commit": {"type": ["string", "null"]}}},
+                        "commit": {"type": ["string", "null"]},
+                        "commit_full": {"type": ["string", "null"]}}},
                     "radio": {"type": "string"},
                     "monitor": {"type": "boolean", "description": "True when this run is RX-only."},
                     "survey": {"type": "boolean", "description": "True when this run is the passive survey (`[survey]`): it transmits nothing and `GET /api/scan` answers its grid."},

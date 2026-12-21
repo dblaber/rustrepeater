@@ -67,13 +67,14 @@ ARG LIBS_TAG=
 ENV LIBS_URL=${LIBS_URL} LIBS_TAG=${LIBS_TAG}
 
 # Build identity stamped into the binary (crates/rr-daemon/build.rs): the
-# commit this tree is at, and the release tag when that commit is tagged.
-# `.dockerignore` keeps `.git` out of the context — the repository's history
-# is 76 MB of this build's 10 MB of source — so a build that wants the hash
-# on `/api/status` and the dashboard passes it here:
+# short and full commit this tree is at, and the release tag when that commit
+# is tagged. `.dockerignore` keeps `.git` out of the context — the repository's
+# history is 76 MB of this build's 10 MB of source — so a build that wants the
+# hashes on `/api/status` and the dashboard passes them here:
 #
 #   docker build \
 #     --build-arg RR_BUILD_COMMIT=$(git rev-parse --short=7 HEAD) \
+#     --build-arg RR_BUILD_COMMIT_FULL=$(git rev-parse HEAD) \
 #     --build-arg RR_BUILD_TAG=$(git describe --tags --exact-match HEAD 2>/dev/null) \
 #     -t rustrepeater:local .
 #
@@ -81,9 +82,16 @@ ENV LIBS_URL=${LIBS_URL} LIBS_TAG=${LIBS_TAG}
 # `.git` (it does not, here) and otherwise records nothing — with a
 # `cargo:warning` in this log while someone is still reading it. The tag arg
 # failing on an untagged HEAD is the normal case, hence the `2>/dev/null`.
+# `RR_BUILD_EPOCH` is optional: build.rs stamps its own run time when it is
+# absent, and a reproducible build system can pin that second instead.
 ARG RR_BUILD_COMMIT=
+ARG RR_BUILD_COMMIT_FULL=
 ARG RR_BUILD_TAG=
-ENV RR_BUILD_COMMIT=${RR_BUILD_COMMIT} RR_BUILD_TAG=${RR_BUILD_TAG}
+ARG RR_BUILD_EPOCH=
+ENV RR_BUILD_COMMIT=${RR_BUILD_COMMIT} \
+    RR_BUILD_COMMIT_FULL=${RR_BUILD_COMMIT_FULL} \
+    RR_BUILD_TAG=${RR_BUILD_TAG} \
+    RR_BUILD_EPOCH=${RR_BUILD_EPOCH}
 
 # `git` is in the rust image already, which is what cargo needs to fetch a git
 # dependency. A *private* library repository would additionally need a deploy

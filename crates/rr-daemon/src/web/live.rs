@@ -86,7 +86,9 @@ async fn pipe(
             // binary) reads the new build from the new hello, and two dev
             // builds of one package version are told apart by the commit.
             "commit": crate::buildinfo::commit(),
+            "commit_full": crate::buildinfo::commit_full(),
             "tag": crate::buildinfo::tag(),
+            "built_epoch": crate::buildinfo::built_epoch(),
             "libs": crate::buildinfo::libs_view(),
             "radio": api.shared.radio,
             "mode": if api.shared.is_survey() {

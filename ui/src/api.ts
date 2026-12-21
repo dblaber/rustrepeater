@@ -729,32 +729,48 @@ export type BusAirName = (typeof BUS_AIRS)[number];
  * disagree with themselves while a scan is closing its window. */
 export type RunMode = "run" | "monitor" | "survey";
 
-/** The published rustmesh tree this binary links (operator ask, 2026-12-20:
- * the library's version/hash beside the daemon's). Null facts inside are
- * unknown, the same contract as `Status.commit`/`tag`. */
+/** The rustmesh family this binary links (operator ask, 2026-12-20: the
+ * library's version/hash beside the daemon's; the 2026-12-21 follow-up keeps
+ * the version visible and puts full hashes in an About dialog). Null facts
+ * inside are unknown, the same contract as `BuildInfo.commit`/`tag`. */
 export interface LibsView {
   name: string;
+  /** The resolved rustmesh package version, e.g. `0.1.0`. */
+  version?: string | null;
+  /** `git` for the published dependency, `workspace` for this repository's
+   * path dependencies, `registry` for a crates.io row. */
+  source?: "git" | "workspace" | "registry" | "other" | null;
   tag?: string | null;
   commit?: string | null;
+  commit_full?: string | null;
 }
 
-export interface Status {
-  version: string;
+/** The build facts `/api/status`, `GET /` and both websocket handshakes carry.
+ * Nulls are unknown, never "no value"; absent fields mean a daemon older than
+ * the field. */
+export interface BuildInfo {
+  version?: string;
   /** Short hash of the commit this binary was built from, stamped at build
    * time. `null` — and absent on a daemon older than the field — is
    * **unknown, never "no commit"**: the build could not record one (a
    * container context with no git and no build arg), it is not a statement
    * that the binary has no commit. */
   commit?: string | null;
+  /** The full recorded commit hash, when the build knew one. */
+  commit_full?: string | null;
   /** The release tag, present only when the built commit is *tagged*; `null`
    * means this build is not a tagged release, whatever `version` says.
    * Absent on a daemon older than the field. */
   tag?: string | null;
-  /** The published rustmesh tree this binary links, as the workspace lock
-   * pinned it. `null` — and absent on a daemon older than the field — means a
-   * dev workspace built the family from path dependencies, not that there is
-   * no library. */
+  /** Unix time the build script ran. A page must not substitute its own clock. */
+  built_epoch?: number | null;
+  /** The rustmesh tree this binary links. `null` — and absent on a daemon
+   * older than the field — means the build recorded no rustmesh package. */
   libs?: LibsView | null;
+}
+
+export interface Status extends BuildInfo {
+  version: string;
   radio: string;
   /** Absent from a daemon older than it — a page must not read a missing mode
    * as `run`. */

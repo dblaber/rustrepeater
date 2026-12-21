@@ -150,7 +150,7 @@ function UnassignedIdentities({ identities }: { identities: SlotIdentity[] }) {
   );
 }
 
-export function Dashboard() {
+export function Dashboard({ onShowBuild }: { onShowBuild: () => void }) {
   const credential = useAuth().version();
   // Neither poll needs a manual refresh any more: the identity cards that
   // asked for one after a write are gone, and the run's truth arrives on the
@@ -316,7 +316,7 @@ export function Dashboard() {
         />
       </div>
 
-      <Policy effective={effective} bus={data.mqtt} link={data.radio_link} now={clock} build={data} identity={data.identity} />
+      <Policy effective={effective} bus={data.mqtt} link={data.radio_link} now={clock} build={data} onShowBuild={onShowBuild} identity={data.identity} />
       <PhyFailureDialog open={phyOpen} onClose={closePhy} />
     </>
   );
@@ -338,6 +338,7 @@ function Policy({
   link,
   now,
   build,
+  onShowBuild,
   identity,
 }: {
   effective: Effective | null;
@@ -345,9 +346,12 @@ function Policy({
   link?: RadioLink;
   now: number;
   /** What the binary itself is — version, build commit, release tag, and the
-   * published rustmesh tree it links — read from the same `/api/status` poll
+   * rustmesh family it links — read from the same `/api/status` poll
    * the rest of this page uses. */
   build: Pick<Status, "version" | "commit" | "tag" | "libs">;
+  /** Opens the shared build dialog; the Build row is the Overview's copy of
+   * the sidebar foot's version line. */
+  onShowBuild: () => void;
   /** The run's armed identity view, for the adverts row: a row-based advert
    * lives in no legacy table, so `effective.mc_advertise` alone reported "off"
    * over a run that was advertising (operator report, 2026-12-20). */
@@ -536,6 +540,7 @@ function Policy({
                     ? "the commit this binary was built from"
                     : "no commit recorded in this build"
               }
+              action={{ label: "About this build", onClick: onShowBuild }}
             />
           </tbody>
         </table>
@@ -618,13 +623,30 @@ function roleSummary(eff: Effective): { v: string; note: string } {
   };
 }
 
-function Fact({ k, v, note }: { k: string; v: string; note?: string }) {
+function Fact({
+  k,
+  v,
+  note,
+  action,
+}: {
+  k: string;
+  v: string;
+  note?: string;
+  action?: { label: string; onClick: () => void };
+}) {
   return (
     <tr>
       <th scope="row">{k}</th>
       <td>
         {v}
         {note ? <div className="hist-label">{note}</div> : null}
+        {action ? (
+          <div>
+            <button type="button" className="btn sm ghost" onClick={action.onClick}>
+              {action.label}
+            </button>
+          </div>
+        ) : null}
       </td>
     </tr>
   );

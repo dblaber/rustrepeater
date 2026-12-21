@@ -5,8 +5,8 @@ import { useRoute } from "./router";
 import { useAuth } from "./context/AuthContext";
 import { gateOpen, observeNeeded } from "./authStore";
 import { get } from "./api";
-import { buildLine } from "./format";
 import { NAV, TAB_ROUTES, tabOf } from "./nav";
+import { BuildAboutDialog, BuildVersionButton } from "./components/BuildAboutDialog";
 import { Dashboard } from "./components/Dashboard";
 import { LivePage } from "./components/LivePage";
 import { ScanPage } from "./components/ScanPage";
@@ -126,9 +126,16 @@ function Shell() {
     };
   }, [credential, auth]);
 
+  // The build dialog belongs to the shell too: all three copies of the
+  // version line (sidebar foot, phone sheet, Overview's Build row) open this
+  // one modal, so declared before the page memo that references it.
+  const [buildAbout, setBuildAbout] = useState(false);
+  const openBuild = useCallback(() => setBuildAbout(true), []);
+  const closeBuild = useCallback(() => setBuildAbout(false), []);
+
   const page = useMemo(() => {
     switch (route) {
-      case "/": return <Dashboard />;
+      case "/": return <Dashboard onShowBuild={openBuild} />;
       case "/events": return <LivePage view="packets" />;
       case "/snoop": return <LivePage view="packets" />;
       case "/log": return <LivePage view="raw" />;
@@ -142,7 +149,7 @@ function Shell() {
       case "/channels": return <ChannelsPage />;
       case "/config": return <ConfigPage />;
     }
-  }, [route]);
+  }, [route, openBuild]);
 
   // The More sheet belongs to the shell, not to a page: it holds every section,
   // so opening it after a navigation would be a drawer the reader has to close
@@ -179,12 +186,6 @@ function Shell() {
   }, []);
   const dotClass = status === "live" ? "live" : status === "offline" ? "offline" : "";
   const dotLabel = status === "live" ? "live" : status === "offline" ? "reconnecting" : "connecting";
-  // The daemon's own version and build, from the stream's hello: no poll of
-  // its own, and it refreshes on every reconnect — which is exactly when a
-  // config write's exec has put a new build on the other end. Empty until the
-  // first hello arrives (or from a daemon that answers no build facts), and
-  // the foot prints nothing then rather than an empty line.
-  const buildLabel = hello ? buildLine(hello) : "";
   const blocking = gateOpen(auth);
 
   return (
@@ -253,11 +254,7 @@ function Shell() {
               two never read as one stack. */}
           <InstallApp variant="foot" />
           <Logout auth={auth} />
-          {buildLabel ? (
-            <div className="version" title="This daemon's version and build">
-              {buildLabel}
-            </div>
-          ) : null}
+          <BuildVersionButton build={hello} onOpen={openBuild} />
         </div>
       </aside>
 
@@ -300,7 +297,14 @@ function Shell() {
         </button>
       </nav>
 
-      <MoreSheet open={more} route={route} navigate={navigate} onClose={closeMore} />
+      <MoreSheet
+        open={more}
+        route={route}
+        navigate={navigate}
+        onClose={closeMore}
+        onShowBuild={openBuild}
+      />
+      <BuildAboutDialog open={buildAbout} build={hello} onClose={closeBuild} />
 
       {blocking ? <AuthGate /> : null}
     </div>

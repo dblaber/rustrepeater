@@ -1,0 +1,59 @@
+/* The clickable build line and its About dialog. The dialog borrows the
+   packet viewer's `pv-` modal shell; every class here is `ba-` or a reset of
+   the shared `.version` text, because single-word classes are global.
+   Specificity is scoped to the two feet (`.sidebar-foot`, `.sheet-foot`) so
+   this button's box wins over styles.css's `.sidebar-foot .version` text
+   rule regardless of import order. */
+
+.sidebar-foot .version.build-version,
+.sheet-foot .version.build-version {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.35;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: filter 160ms ease-out;
+}
+
+.sidebar-foot .version.build-version:hover,
+.sheet-foot .version.build-version:hover {
+  color: var(--muted);
+  border-color: var(--border-strong);
+  filter: brightness(1.15);
+}
+
+.version.build-version:active {
+  transform: scale(0.96);
+}
+
+.version.build-version:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+}
+
+.ba-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ba-section .section-title {
+  margin: 0;
+}
+
+.ba-source {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  max-width: 65ch;
+}
