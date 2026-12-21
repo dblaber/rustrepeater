@@ -137,6 +137,15 @@ pub struct TxRequest {
     pub channel: Option<String>,
 }
 
+/// One parked on-demand identity advert. `which` is `meshcore`, `meshtastic`
+/// or `both` (the pre-existing spelling), and `local` asks for the
+/// **zero-hop** form — firmware's `advert.zerohop`, not the flood advert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvertRequest {
+    pub which: String,
+    pub local: bool,
+}
+
 /// One TX-capable channel row, as the scan loop reports it for the TX form's
 /// channel picker. Deliberately **no key and no PSK material**: a name, the
 /// on-air hash the name and the armed key produce together (public — it is in
@@ -2346,7 +2355,7 @@ pub struct Shared {
     /// The operator's `POST /api/advert`: send the identity frame now rather than
     /// on its timer. A parked request for the same reason as `tx_req` — the scan
     /// loop owns the radio, and only `emit_frame` reaches the air (fact 32).
-    advert_req: Mutex<Option<String>>,
+    advert_req: Mutex<Option<AdvertRequest>>,
     /// Why each identity protocol has nothing armed, pushed by the scan loop at
     /// startup: `None` = nothing to explain (armed, or nothing enabled).
     /// `Some(id)` = an enabled identity of that kind exists but no slot carries
@@ -3347,12 +3356,24 @@ impl Shared {
     /// `"both"`; the loop resolves which schedulers it has and refuses the ones
     /// it does not.
     pub fn park_advert(&self, which: &str) {
-        *self.advert_req.lock().unwrap_or_else(|p| p.into_inner()) = Some(which.to_string());
+        self.park_advert_mode(which, false);
+    }
+
+    /// Park the zero-hop (local) variant: firmware's `advert.zerohop`.
+    pub fn park_local_advert(&self, which: &str) {
+        self.park_advert_mode(which, true);
+    }
+
+    fn park_advert_mode(&self, which: &str, local: bool) {
+        *self.advert_req.lock().unwrap_or_else(|p| p.into_inner()) = Some(AdvertRequest {
+            which: which.to_string(),
+            local,
+        });
     }
 
     /// Consume the parked advert request, if any. One shot: an advert that is
     /// asked for twice is two frames only if it is asked twice.
-    pub fn take_advert(&self) -> Option<String> {
+    pub fn take_advert(&self) -> Option<AdvertRequest> {
         self.advert_req
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -3849,10 +3870,31 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     "advert: protocol must be meshcore, meshtastic or both — not {which:?}"
                 )});
             }
+            let local = req.get("local").and_then(Value::as_bool).unwrap_or(false);
             let (mt, mc) = shared.advert_sides();
             let (dorm_mt, dorm_mc) = shared.identity_dormant();
             let want_mt = matches!(which.as_str(), "meshtastic" | "both" | "any");
             let want_mc = matches!(which.as_str(), "meshcore" | "both" | "any");
+            // Firmware's `advert.zerohop` is a MeshCore-only frame, so a
+            // zero-hop request for Meshtastic is refused by name instead of
+            // silently sending a flood nodeinfo.
+            if local {
+                if which != "meshcore" {
+                    return json!({"ok": false, "code": "bad_protocol", "error":
+                        "advert: local/zero-hop is MeshCore-only — send protocol \"meshcore\" with \"local\": true"});
+                }
+                if !mc {
+                    return json!({"ok": false, "code": "not_armed", "error": advert_unarmed_reason(
+                        "MeshCore advert", "[mc_advertise]", dorm_mc, None)});
+                }
+                shared.park_local_advert("meshcore");
+                return json!({"ok": true, "data": {
+                    "queued": true,
+                    "protocol": "meshcore",
+                    "local": true,
+                    "note": "queued — the daemon sends it between receive windows",
+                }});
+            }
             // One sentence per airframe asked for and not armed, each naming
             // its own state and its own remedy: an identity that is enabled
             // but **dormant** (no slot carries it) is a different fact from
@@ -4646,7 +4688,34 @@ mod tests {
         let v = dispatch(&s, json!({"cmd": "advert", "protocol": "meshcore"}));
         assert_eq!(v["ok"], true);
         assert_eq!(v["data"]["queued"], true);
-        assert_eq!(s.take_advert().as_deref(), Some("meshcore"));
+        assert_eq!(
+            s.take_advert().map(|r| (r.which, r.local)),
+            Some(("meshcore".to_string(), false))
+        );
+    }
+
+    /// The zero-hop form is a different frame, not a different protocol name:
+    /// the parked request says so, and the loop takes it as `advert.zerohop`.
+    #[test]
+    fn a_zero_hop_advert_is_parked_as_local() {
+        let s = shared();
+        s.set_identity(IdentityView {
+            meshcore: IdentitySide {
+                enabled: true,
+                armed: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let v = dispatch(
+            &s,
+            json!({"cmd": "advert", "protocol": "meshcore", "local": true}),
+        );
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["data"]["local"], true);
+        let req = s.take_advert().expect("parked");
+        assert_eq!(req.which, "meshcore");
+        assert!(req.local, "the request names the zero-hop form");
     }
 
     #[test]

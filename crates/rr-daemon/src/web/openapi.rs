@@ -854,20 +854,22 @@ pub fn doc(claims: &[Credential]) -> Value {
             "/api/advert",
             json!({"post": {
             "summary": "Send an identity advert now instead of on its timer",
-            "description": "The operator's `POST /api/advert` asks the scan loop to put the `[nodeinfo]` and/or `[mc_advertise]` frame on air **now**. It is a parked request, not a live retune: the scan loop owns the radio, and an advert issued from the RX dwell never reaches this chip (fact 32) — only `engine::emit_frame` does standby → frequency → parameters. The body may name `protocol` (`meshcore`, `meshtastic`, `both`; default `both`); an airframe this run never armed is refused with the reason, never silently dropped. A monitor or survey run refuses outright. `sent` and `next_epoch` on `/api/status`'s `identity` block move when the frame leaves.",
+            "description": "The operator's `POST /api/advert` asks the scan loop to put the `[nodeinfo]` and/or `[mc_advertise]` frame on air **now**. It is a parked request, not a live retune: the scan loop owns the radio, and an advert issued from the RX dwell never reaches this chip (fact 32) — only `engine::emit_frame` does standby → frequency → parameters. The body may name `protocol` (`meshcore`, `meshtastic`, `both`; default `both`); an airframe this run never armed is refused with the reason, never silently dropped. `local: true` asks for firmware's `advert.zerohop`: a MeshCore **zero-hop** advert (`ROUTE_DIRECT`, `path_len = 0`) that teaches a nearby app a Direct contact; it is refused for `meshtastic` and for `both`, and it never moves the flood schedule. A monitor or survey run refuses outright. `sent` and `next_epoch` on `/api/status`'s `identity` block move when the flood frame leaves; a zero-hop frame moves `sent`/`last_epoch` only.",
             "requestBody": {"required": false, "content": {"application/json": {"schema": {
                 "type": "object",
                 "properties": {
-                    "protocol": {"type": "string", "enum": ["meshcore", "meshtastic", "both"], "default": "both", "description": "Which identity to re-broadcast. An omitted body means `both`."}
+                    "protocol": {"type": "string", "enum": ["meshcore", "meshtastic", "both"], "default": "both", "description": "Which identity to re-broadcast. An omitted body means `both`."},
+                    "local": {"type": "boolean", "default": false, "description": "MeshCore only: send the zero-hop advert (`advert.zerohop`) instead of the flood advert. Refused with `meshtastic`/`both`."}
                 }
             }}}},
             "responses": {
                 "200": ok(json!({"type": "object", "properties": {
                     "queued": {"type": "boolean"},
                     "protocol": {"type": "string"},
+                    "local": {"type": "boolean", "description": "Present and true on a zero-hop request."},
                     "note": {"type": "string"}
                 }})),
-                "400": {"description": "A malformed body, or a `protocol` that is none of the three", "content": {"application/json": {"schema": error}}},
+                "400": {"description": "A malformed body, a `protocol` that is none of the three, or `local` with a non-MeshCore protocol", "content": {"application/json": {"schema": error}}},
                 "409": {"description": "A monitor or survey run (`code` is the mode) refuses: neither transmits", "content": {"application/json": {"schema": error}}}
             }}}),
         ),
