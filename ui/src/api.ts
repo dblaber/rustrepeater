@@ -454,7 +454,10 @@ export interface Effective {
   /** Seconds. A number, not the daemon's `Duration` debug shape. */
   duty: { budget_pct: number; window_s: number };
   mc_relay: {
-    enabled: boolean;
+    /** Three-state: `null` is the key absent — relaying is **on by default**
+     * (dormant until a MeshCore identity resolves the stamp), `true` arms it,
+     * `false` turns it off. */
+    enabled: boolean | null;
     same_slot: boolean;
     contention: boolean;
     max_hops: number;

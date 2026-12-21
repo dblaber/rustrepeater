@@ -1523,18 +1523,25 @@ fn a_slots_relay_key_round_trips_and_the_view_resolves_it() {
     );
 }
 
-/// A slot that arms MeshCore relaying on a file with no `path_hash` gets the one
-/// derivable stamp in the same write — the slots half of the repair
-/// `POST /api/config/mc_relay` has always performed. It exists because the
-/// dashboard has no `path_hash` editor: without it, the one click that turns
-/// relaying on answered a wall of validation prose with no way to act on it.
-/// The deployed shape is the fixture: the armed MeshCore identity is an
-/// `[[identities]]` row, and the file has no `[mc_relay]` table at all.
+/// A slot that arms MeshCore relaying over an explicit `enabled = false` on a
+/// file with no `path_hash` gets the one derivable stamp in the same write —
+/// the slots half of the repair `POST /api/config/mc_relay` has always
+/// performed. It exists because the dashboard has no `path_hash` editor:
+/// without it, the one click that turns relaying on answered a wall of
+/// validation prose with no way to act on it.
+///
+/// The shape this pins is an **explicit** one: with the relay on by default
+/// (the keys absent) a missing `path_hash` already reads as `"auto"` and
+/// resolves from the armed identity with no write at all — the repair is for
+/// the states the default treatment does not reach, where an explicit table
+/// and a missing stamp would otherwise be a refusal. The deployed shape's
+/// identity is an `[[identities]]` row, which counts exactly like the legacy
+/// table.
 #[tokio::test]
 async fn arming_meshcore_relaying_writes_the_auto_path_hash_repair() {
     let base = format!(
-        "{BASE}\n[[identities]]\nid = \"mc-main\"\nkind = \"mc_advertise\"\nenabled = \
-         true\nname = \"repair bench\"\n"
+        "{BASE}\n[mc_relay]\nenabled = false\n[[identities]]\nid = \"mc-main\"\nkind = \
+         \"mc_advertise\"\nenabled = true\nname = \"repair bench\"\n"
     );
     let run = Run::new(&base);
     let api = run.api();

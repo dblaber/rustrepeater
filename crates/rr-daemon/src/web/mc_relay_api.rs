@@ -1,7 +1,10 @@
 //! `POST /api/config/mc_relay` — the MeshCore relay switch, edited from the page.
 //!
-//! `[mc_relay] enabled` is the one key that decides whether a heard MeshCore frame
-//! may leave this radio at all. It is also the key an operator cannot see from the
+//! `[mc_relay] enabled` is the key that decides whether a heard MeshCore frame
+//! may leave this radio at all — and it is three-state: the key **absent** means
+//! relaying is on by default (dormant until a flood-path stamp resolves, which
+//! the startup banner says), `true` arms it and demands a resolvable stamp, and
+//! `false` turns it off. It is also the key an operator cannot see from the
 //! dashboard when it is wrong: `enabled = false` returns before the scan loop logs
 //! anything, so RX looks perfect (a frame decoded, a snoop row, a signal level) and
 //! TX stays at zero with no refusal line to explain it. That silence is why this
@@ -11,13 +14,17 @@
 //! ## What it writes, and what it does not
 //!
 //! One key: `enabled`. It does **not** touch `same_slot`, `contention`, `max_hops`
-//! or `transport_codes`; an operator who wants those changes the file. Two
+//! or `transport_codes`; an operator who wants those changes the file. Because an
+//! absent table is the on-by-default state and not the off one, toggling **off**
+//! on a table-less file writes the explicit `false` — the no-op shortcut this
+//! route used to have would have left the run relaying by default. Three
 //! consequences are stated instead of hidden:
 //!
 //! * On a plan with one MeshCore slot, `enabled = true` with `same_slot = false`
 //!   arms relay but gives it no egress slot. The answer carries a `warnings` line
 //!   saying exactly that, because `same_slot` is a direction decision the route
-//!   must not make for the operator.
+//!   must not make for the operator. (`same_slot` itself defaults to `true` —
+//!   the single-radio shape every MeshCore repeater has.)
 //! * A relay copy must carry this node's path hash. When the file has no
 //!   `path_hash` yet and arms `[mc_advertise]`, turning relay on would be refused
 //!   by `Config::validate` for a stamp the operator did not type — so this route
@@ -107,24 +114,11 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
         );
     }
 
-    // `Some` is the parsed table; `None` means the file has no `[mc_relay]` block
-    // at all, which is already the off answer.
-    let has_table = base
-        .parse::<DocumentMut>()
-        .is_ok_and(|d| d.as_table().contains_key("mc_relay"));
-    if !req.enabled && !has_table {
-        return finish(
-            &api,
-            &req,
-            None,
-            false,
-            false,
-            "",
-            base.as_str(),
-            Vec::new(),
-            "the file has no [mc_relay] table, so relay was already off: nothing moved".to_string(),
-        );
-    }
+    // An absent `[mc_relay]` table is **not** the off answer any more: the key
+    // absent means relaying is on by default (dormant until a stamp resolves),
+    // so toggling off on a table-less file writes the explicit `false` — the
+    // no-op shortcut would leave the run relaying by default and tell the
+    // operator nothing moved. The diff below is the witness either way.
 
     let (new, mut warnings) = match rewrite(&base, req.enabled) {
         Ok(v) => v,
@@ -158,7 +152,7 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
         .iter()
         .filter(|s| s.protocol == "meshcore")
         .count();
-    if cfg.mc_relay.enabled && !cfg.mc_relay.same_slot && mc_slots <= 1 {
+    if cfg.mc_relay.relay_enabled() && !cfg.mc_relay.same_slot && mc_slots <= 1 {
         warnings.push(
             "MeshCore relay is enabled, but a one-slot plan with same_slot = false has no other slot to forward to"
                 .to_string(),
@@ -191,7 +185,7 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
     // The `path_hash = "auto"` repair above is part of this same write, so it
     // needs no parking of its own: `changed` already counted both keys.
     let restarting = config_api::park_reload(&api, true, changed, req.restart);
-    let note = if cfg.mc_relay.enabled {
+    let note = if req.enabled {
         "restart to enable the MeshCore relay"
     } else {
         "restart to stop the MeshCore relay"
@@ -456,6 +450,31 @@ contention = true
         assert_eq!(v["data"]["mc_relay_file"]["enabled"], false);
         assert_eq!(v["data"]["mc_relay_file"]["path_hash"], "auto");
         assert!(run.text().contains("[mc_relay]\nenabled = false"));
+    }
+
+    /// An absent `[mc_relay]` table is the **on-by-default** state, not the off
+    /// one: toggling off on a table-less file must write the explicit `false`.
+    /// The shortcut this route used to take ("the file has no [mc_relay] table,
+    /// so relay was already off: nothing moved") would have left the run
+    /// relaying by default while telling the operator nothing moved.
+    #[tokio::test]
+    async fn disabling_on_a_table_less_file_writes_the_explicit_false() {
+        let text = BASE.replace(
+            "[mc_relay]\nenabled = false\nsame_slot = true\ncontention = true\n",
+            "",
+        );
+        assert!(!text.contains("[mc_relay]"), "the fixture lost its table");
+        let run = Run::new(&text);
+        let api = run.api();
+        let (status, v) = post(&api, r#"{"enabled":false,"restart":false}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], true, "{v}");
+        assert_eq!(v["data"]["mc_relay_file"]["enabled"], false);
+        assert!(
+            run.text().contains("[mc_relay]\nenabled = false"),
+            "{}",
+            run.text()
+        );
     }
 
     /// The same repair for the **row** shape: the armed MeshCore identity is an

@@ -39,7 +39,9 @@ interface EffectivePlan {
    * does not decode, and a page that re-declared the shape would print "null". */
   channels: ChannelRow[];
   mc_relay: {
-    enabled: boolean;
+    /** Three-state: `null` is the key absent — relaying is **on by default**
+     * (dormant until a MeshCore identity resolves the stamp). */
+    enabled: boolean | null;
     same_slot: boolean;
     contention: boolean;
     max_hops: number;
@@ -233,7 +235,11 @@ export function ConfigPage() {
       ? mcSlots
           .map((s) => `${s.name} ${s.relay === true ? "on" : "off"}${s.relay_source === "slot" ? " (slot)" : ""}`)
           .join(" · ")
-      : `off — ${eff.mc_relay.enabled ? "every slot sets relay = false" : "[mc_relay] enabled = false, no slot opts in"}`;
+      : `off — ${
+          eff.mc_relay.enabled === false
+            ? "[mc_relay] enabled = false, no slot opts in"
+            : "every slot sets relay = false"
+        }`;
 
   // Identity-aware broadcast facts: a `[[identities]]` row is the advert or
   // nodeinfo this file actually declares, and the legacy singletons above are
@@ -284,8 +290,19 @@ export function ConfigPage() {
       k: "MeshCore relay",
       v: "off — packets are counted, never relayed; the per-slot switches are on Slots",
     });
-  } else if (relaying && !eff.mc_relay.path_hash) {
-    problems.push({ k: "MeshCore relay", v: "armed, but no flood-path hash — forwards are dropped" });
+  } else if (
+    relaying &&
+    (!eff.mc_relay.path_hash || eff.mc_relay.path_hash === "auto") &&
+    !mcE
+  ) {
+    // Relaying is on by default, and a missing or "auto" stamp resolves from a
+    // MeshCore identity — with none armed, the run hears and decodes but
+    // repeats nothing (the startup banner says so), and generating the
+    // identity is what arms it.
+    problems.push({
+      k: "MeshCore relay",
+      v: "dormant — no MeshCore identity exists to resolve the flood-path hash; generate one on Identities",
+    });
   }
   if (!status?.monitor && status?.identity) {
     // Armed is the run's truth; an enabled entity no slot carries is dormant,

@@ -58,8 +58,8 @@ impl Session {
         let mut cfg = cfg;
         let mut notes = Vec::new();
         let bridged = cfg.is_fabric() && cfg.bridge.enabled;
-        if bridged && (cfg.mc_relay.enabled || cfg.any_mc_slot_relaying()) {
-            cfg.mc_relay.enabled = false;
+        if bridged && (cfg.mc_relay.relay_enabled() || cfg.any_mc_slot_relaying()) {
+            cfg.mc_relay.enabled = Some(false);
             // A slot that opted in with `relay = true` overrides the table, so
             // silencing the table alone would leave the single-radio forwarder
             // deciding the bridge's air; the opt-in leaves too.
@@ -1379,6 +1379,7 @@ secret_b64 = "VVVVVVVVVVVVVVVVVVVVVQ=="
 enabled = true
 max_hops = 3
 path_hash = "0x001122"
+same_slot = false
 "#,
         )
         .unwrap();
@@ -1457,6 +1458,7 @@ enabled = true
 max_hops = 3
 adverts = true
 path_hash = "{hash}"
+same_slot = false
 "#
             ))
             .unwrap()
@@ -1519,12 +1521,17 @@ enabled = true
         let mut s = Session::new(cfg).unwrap();
         s.monitor = false;
         let lines = s.inject(0, "mc", &build_flood_frame(PT_GRP_TXT, b"unstampable"));
+        // The refusal is silent: a run that reaches this arm with no stamp is a
+        // dormant on-by-default run (or a file that bypassed `validate`, as this
+        // raw `from_str` does), and the startup banner is the witness — a busy
+        // air must not turn every heard flood into a skip line. What the test
+        // pins is the invariant: nothing is transmitted.
         assert!(
-            lines.iter().any(|l| l.contains("path_hash unset")),
-            "{lines:?}"
+            !lines.iter().any(|l| l.contains("mc fwd")),
+            "an unstampable copy must not forward: {lines:?}"
         );
         assert_eq!(s.queued(), 0, "a verbatim copy would storm the net");
-        assert_eq!(s.stats().mc_fwd_drop, 1);
+        assert_eq!(s.stats().mc_fwd, 0);
     }
 
     #[test]

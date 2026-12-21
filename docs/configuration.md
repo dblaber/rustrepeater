@@ -57,7 +57,7 @@ may start with `~`, which is expanded when the file is read.
 | `[retry]` | opt-in flood retries and MeshCore overhear stand-ins (`off` by default) |
 | `[channel]` | the Meshtastic channel used by TX (name + PSK) |
 | `[[mc_channels]]` | MeshCore group channels to decrypt and send on |
-| `[mc_relay]` | MeshCore flood forwarding — off unless enabled |
+| `[mc_relay]` | MeshCore flood forwarding — **on by default** (dormant until a MeshCore identity resolves the stamp) |
 | `[mc_advertise]` `[nodeinfo]` `[position]` `[[identities]]` | the scheduled identity broadcasts |
 | `[server]` | the companion socket on `127.0.0.1` |
 | `[state]` | seen-cache + event-log tail, flushed atomically |
@@ -149,24 +149,40 @@ a running deployment's behaviour never moves silently.
 
 ```toml
 [mc_relay]
-enabled = false
+# enabled is three-state and the key is usually absent: relaying is ON by
+# default. `true` arms it, `false` turns it off, and a slot's own `relay`
+# key overrides the table in either direction.
 max_hops = 64             # optional tightening; 64 = firmware's own path-capacity
                           # ceiling, so a deep mesh is relayed like every other
                           # repeater. Lower it to stop repeating earlier — but a
                           # value below your deepest path makes this node deaf.
 adverts = false           # adverts flood harder than chat; keep off first
-same_slot = false         # forward back out the air it was heard on
-path_hash = "auto"        # required once enabled
+same_slot = true          # forward back out the air it was heard on — the
+                          # default, and the shape every MeshCore repeater has
+path_hash = "auto"        # the stamp; "auto" (or the key absent) takes it
+                          # from the MeshCore identity
 ```
 
-Off by default because a flood relay that gets it wrong storms a live net. By
-default a heard flood is forwarded to the *other* MeshCore slots, never back out
-of the one it arrived on; `same_slot = true` lifts that, which is the shape every
-real MeshCore repeater has — they are single-radio devices. It stays bounded for
-the same reason the stamp exists: the copy carries our `path_hash`, a frame that
-already carries it is refused, and the ingress frame's packet hash is recorded the
-instant we hear it, so our own copy comes back as a duplicate instead of a second
-transmit.
+**On by default**, because a MeshCore repeater is a single-radio device that
+repeats what it hears, and a fresh deployment should be a repeater out of the
+box. What keeps the default from being a storm is unchanged: the copy carries
+our `path_hash`, a frame that already carries it is refused, and the ingress
+frame's packet hash is recorded the instant we hear it, so our own copy comes
+back as a duplicate instead of a second transmit. `same_slot` defaults to
+`true` — the single-radio shape; a plan with more than one MeshCore slot pays
+one extra transmit per relayed frame (the ingress slot joins the egress list),
+so set it to `false` to forward only to the *other* slots.
+
+**The stamp is what the default waits for.** Relaying arms when a stamp
+resolves: explicit `path_hash` bytes, or `"auto"` — or the key absent — with a
+MeshCore identity armed. A box with no identity yet starts **dormant**: the run
+starts, hears and decodes, repeats nothing, and the startup banner says so.
+That is deliberate — refusing a fresh box would be chicken-and-egg with the
+/identities wizard that creates the key after the first start, and that write's
+own restart is what arms the relay. An explicit `enabled = true` still demands
+a resolvable stamp and answers a refusal that names the fix, because explicit
+means explicit; `enabled = false` is off, full stop, and a slot can still opt
+in with its own `relay = true`.
 
 **Write `path_hash = "auto"` unless you have a reason not to.** The stamp is not
 a free label: `Mesh::routeRecvPacket` appends `Identity::copyHashTo`, which copies
