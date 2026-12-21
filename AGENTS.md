@@ -2557,9 +2557,16 @@ All in PLAN.md §1.3; highlights that bite hardest:
     broadcast/flood gate (`engine::ingress_frame`): a unicast is now repeated on
     the radio that heard it and goes no further, because shifting private traffic
     between two of our own radios is a policy the operator has not asked for.
-    **Neither fix is yet witnessed on air** — the bench's next trace needs the
-    operator to originate one from a peer (a node never repeats its own, fact
-    29).
+    **Both are witnessed on air now** (2026-12-21, the operator's own traceroute, a
+    node never repeating its own — fact 29). The first fix, by the addressing that
+    proves it: `rx from=A20A12D0 **to=F67F8F28** id=DFBB80D2 hop=4/7` — a *unicast*
+    carrying a traceroute — was queued for relay with its hop decremented and its
+    route rewritten (`relay queued slot=meshtastic-1 hop=4->3 … trace route=3->4
+    snr=6.00 dB` on fadeface, the same packet at `hop=3->2 … route=4->5` on
+    pi-directional). The old `is_broadcast()` gate skipped exactly this frame. The
+    second, the reply's shape: a trace addressed to fadeface was answered
+    (`trace reply -> 05EF4E9D request_id=09EB77A1`) in the fresh `Data`, with the
+    ACK beside it.
 
 50. **Four reliability gaps from `yaymesh-firmware` are ported as opt-in
     behaviour, never as a silent change to this bench's air** (2026-12-11,
@@ -3736,10 +3743,17 @@ and a still-running trace that must say nothing), and
 `a_trace_shows_its_levels_and_not_a_relay_list` in the viewer. The record hook and
 the ACK gate were each **verified to fail with the feature disabled** (`if false`
 over the hook makes the both-renderings test fail; the ACK tests fail with
-`unicast_ack = true produced 0 answers`). **The on-air witness for the ACK, for
-the corrected TRACE relay and for a terminating trace still belongs to the
-operator** — a node never repeats or answers its own frames (facts 21, 29), so
-the app has to originate the ping and the tracepath.
+`unicast_ack = true produced 0 answers`). **Two of the three witnesses landed on
+air the same evening** (facts 21, 29: a node never repeats or answers its own
+frames, so the app has to originate them). The ACK: a traceroute addressed to
+fadeface drew `trace reply ->` *and* `ack ->`, both on air as `prio=Direct`
+frames with `mode=0x20 irq=0x0001`, and the peer answered with `portnum=5`
+rows. The corrected TRACE relay, positionally: `mc TRACE direct hops=0 … len=12`
+heard, `mc trace TRACE -> slot meshcore-2 len=13 hops=1` queued — one byte longer,
+our stamp appended, fact 20's shape — and `on air … TRACE len=13 … irq=0x0001`.
+**Still owed: a trace that terminates here.** No `mc trace ends here` line has
+been heard yet, which is the one record this round adds and the one that needs a
+peer to send a trace whose hop list ends at us.
 
 ## The operator round of 2026-11-29 (five features)
 
