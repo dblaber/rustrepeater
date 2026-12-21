@@ -47,18 +47,21 @@ Every real gap is in one of three places:
    gap 12 (both hash bytes in the row, the log line and the viewer). What is left
    is AEAD (10) and the responder gaps.
 
-**State as of 2026-12-09, after every gap in this document: 28 of the 31
-landed** (1–20, 22, 25–31), one kept deliberate (21), and **two open**: `24`,
-the ACK half — which shares 26's machinery but is not built — and `23`, the
-multipart-ACK dedup key (trivial, no operational effect, ~10 min if ever
-wanted). Every row below carries its own status; *landed* means the code and the
-grade named in that row exist and pass (`cargo test --workspace`, 19 suites),
+**State as of 2026-12-21, after every gap in this document: 30 of the 32
+landed** (1–20, 22, 24–32), **one kept deliberate** (21), and **one open**: `23`,
+the multipart-ACK dedup key (trivial, no operational effect, ~10 min if ever
+wanted). Gap `24`, the ACK half, landed with this round behind
+**`[relay] unicast_ack`** (default off, so a deployment that does not ask for it
+answers nothing new). Every row below carries its own status; *landed* means the
+code and the grade named in that row exist and pass (`cargo test --workspace`),
 with the commit named. Three grades have a half still un-run, and say so in the
-row: gap 4's and gap 15's *sim* shapes and gap 3's *live* witness. P0 and P1 are
-closed; what is left of the original estimate is the ACK responder (24) and the
-two decode-coverage items (10, 23). Every relay-policy gap is closed, and 30 —
-the missing broadcast clause — turned out to be the reason the two trace gaps
-could never be *observed* on air even after 27 and 28 landed their rewrites.
+row: gap 4's and gap 15's *sim* shapes and gap 3's *live* witness — and gap 24's
+**on-air witness** is owed the same way as 26's and 32's, because a node never
+answers a request it never hears (AGENTS fact 21). P0 and P1 are closed; the
+decode-coverage block is closed too (10 landed `246e6a2`). Every relay-policy gap
+is closed, and 30 — the missing broadcast clause — turned out to be the reason the
+two trace gaps could never be *observed* on air even after 27 and 28 landed their
+rewrites.
 
 Nothing found contradicts a verified-hardware fact in AGENTS.md. **Three** of our
 own statements about upstream were wrong and are listed in
@@ -217,7 +220,7 @@ was lost is therefore never re-flooded by us, and the originator exhausts its
 retries and shows `MAX_RETRANSMIT`. This is the most operator-visible of the
 policy gaps.
 
-### P2 — nineteen landed, one kept deliberate, two open (the coverage block)
+### P2 — twenty-one landed, one kept deliberate, one open (the coverage block)
 
 | # | Gap | Severity | Effort | Grade | Status |
 |---|---|---|---|---|---|
@@ -235,7 +238,7 @@ policy gaps.
 | 21 | own-copy suppression is permanently `LOOP_DETECT_STRICT` | minor (deliberate) | **~1 h** if relaxed | doc + unit; upstream default is `MINIMAL` = 3 self-appearances for a 1-byte hash (`mc:examples/simple_repeater/MyMesh.cpp:396,911`) | **unchanged, deliberate** — `flood_would_loop` is one sighting (`rustmesh-meshcore/src/lib.rs:840-846`), graded by `flood_loop_detects_own_hash` and the test that runs fact 20's captured foreign copy both ways. Kept: a repeater that re-floods its own copy is a storm, and `same_slot` is already opt-in on top of this |
 | 22 | advert-name comparison `>=` vs strictly newer | minor | **~5 min** | unit: an equal timestamp does not overwrite the row | **landed** `bf37fc1` (`neighbours.rs:960`, `is_none_or` with a strict `>` on the held stamp); grade added 2026-12-07 — `an_equal_advert_timestamp_is_a_copy_not_a_rename` re-stamps a held advert with an *equal* timestamp and a different name and type, and asserts nothing moved. Verified to grade: changing `>` to `>=` renames the node to "Impostor" and fails it |
 | 23 | multipart-ACK dedup key differs | trivial, **no operational effect** | **~10 min** if ever | unit: the countdown steps of one multipart ACK batch hash alike | **open, and the original row was wrong about upstream** — corrected 2026-12-07. The real asymmetry is narrow: `Mesh::routeRecvPacket` builds a tmp packet with `tmp.header = pkt->header` (type stays `MULTIPART`, `mc:src/Mesh.cpp:307`) and `tmp.payload = &pkt->payload[1]`, `payload_len − 1` (`:310-311`), so the `remaining` countdown in `payload[0]` is **excluded** from the hash and the 3→2→1 steps of one batch are one `wasSeen` entry — not "a multipart ACK and its plain ACK share one hash" (the plain ACK is `PAYLOAD_TYPE_ACK` in the header, `createAck` at `:561-567`, a different type byte, so it never shares a hash with a MULTIPART either). We hash `type ‖ payload` whole, so the countdown is in our key. **Nothing depends on it**: gap 6's gate (`flood_is_forwardable`, `engine.rs:3736`) never forwards MULTIPART, so the only place the key is used on a MULTIPART frame is our own RX ring (`engine.rs:3568`), where three countdown steps arriving as three "new" rows is three honest hearings of three distinct air frames. Implementing the strip changes dedup on frames we refuse to relay — no test would grade a behaviour an operator can see |
-| 24 | Meshtastic unicast to us is never ACKed | minor, **scope** | **~1 d** | see [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29-32) | **open** — the responder machinery (queue on the ingress slot, monotonic reply ids, per-sender window) now exists for 26 and the trace half, so this is closer than the day priced in the audit, but the ACK itself is **not** built: no `Routing{error_reason: NONE}` reply path exists in the tree. What *is* settled is the bitfield/`request_id` decode (`crypto::data_request`) it depends on |
+| 24 | Meshtastic unicast to us is never ACKed | minor, **scope** | **~1 d** | unit + sim: `want_ack` draws `Routing{NONE}`; an answer heard directly draws a 0-hop ACK; an unhandled `want_response` draws `Routing{NO_RESPONSE}`; nothing is ACKed with the key off | **landed** (this round) behind **`[relay] unicast_ack`**, default **off** — `responder::AckKind` + `offer_ack` implement firmware's three `ReliableRouter::sniffReceived` arms (`fw:src/mesh/ReliableRouter.cpp:95-160`): a request (`want_ack && !is_answer`) → ACK; an answer heard **directly** (`hop_start >= hop_limit`) or with `next_hop == us` → 0-hop ACK; `want_response && !handled` → NAK `Routing{error_reason: NO_RESPONSE}` (`RoutingModule.cpp:64-80`). The answer is built fresh by `crypto::data_reply` (fact 49's rule: no `want_response`, no `dest`, `request_id` set). Two of `Refusal`'s six arms **claim** the request and so suppress the NAK, mirroring firmware's `ignoreRequest` (`NodeInfoModule.cpp:153/:159`). **Deliberately not ported**: ACK suppression — firmware allows several ACKs of one packet "in case the our first ack gets lost" (`ReliableRouter.cpp:110-112`). Off by default so an existing config's air is unchanged |
 | 25 | `RegionInfo` cannot express `override_slot == -1`; `bw_khz = 62` truncation reaches `slot_time_ms`/airtime | minor | **~1 h** | unit: a `-1` region and a 62.5 kHz row derive the firmware values | **landed** `995ca6f` — `override_slot: i16` with the `OVERRIDE_SLOT_PRESET_HASH` arm (`presets.rs:969,1033`, `the_preset_hash_arm_agrees_with_the_channel_hash_arm`), and `airtime::bw_hz` as the one table that knows 62 means 62 500 Hz (`the_half_khz_bandwidths_are_the_firmware_ones`), which `role::slot_time_ms` divides by |
 | 26 | Meshtastic: a `want_response` NODEINFO_APP addressed to us is never answered | missing feature | **~0.5 d** | see [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29-32) | **landed** `55138c2` — a unicast signed `User` back to the requester (`nodeinfo::reply_frame`, framed by frame `MeshModule.cpp:264-283`), addressed `to` the requester with its `request_id`, hop limit from `getHopLimitForResponse` (`RoutingModule.cpp:64-80`), per-sender suppression of firmware's 12 h (`NodeInfoModule.cpp:16,38-45`), gated on our node number (`responder::offer`). Graded on a simulated board end to end; **also fixed** the two upstream-format bugs it exposed — `SignedData::meta` hardcoded `request_id`/`reply_id` to 0 and `parse_data` skipped every fixed32, so an id-bearing reply could not verify. **Corrected** `9b63690`: the trace half this row claimed was gated on `[nodeinfo]` (a trace needs no identity), and the reply was built into `route_back` with our id on it instead of into `route` with only our level (`TraceRouteModule.cpp:143-146`, `isToUs` → `SNRonly`) — the operator's on-air symptom. Both fixed; the trace path is now independent of the signer, and the reply carries the request's hops plus one level with an empty `route_back`. |
 | 27 | Meshtastic: a relayed TRACEROUTE_APP frame is copied verbatim, never rewritten with our hop | **fidelity bug** | **~0.5 d** | unit: a relayed trace comes out with our node id and measured SNR on the array the request's direction names, index-aligned with a padded-hop placeholder | **landed** `573c688` — `ports::RouteDiscovery::with_self_appended` ports `insertUnknownHops`+`appendMyIDandSNR` (`TraceRouteModule.cpp:151-155,371-405`) over the raw quarter-dB `Vec<i32>` wire shape, and `engine::rewrite_trace` re-encrypts with the key that opened the frame — legal because the relay header preserves `from`+`id`, which are the whole CTR nonce. `crypto::data_with_payload` swaps only field 2, so `bitfield`/`request_id`/`dest` survive byte-for-byte and nothing a peer re-decodes changes. A rewrite that would pass the 255-byte ceiling is **refused** and the copy relayed unrewritten (`stats.trace_rewrites_refused`), because a short trace beats a missing one. Substrate also landed: `snr_towards`/`snr_back` were being read as `fixed32` (wire type 5) when firmware writes `repeated int32` packed varints — every real frame decoded to an **empty** SNR list, so the viewer printed `[]`. Now `route_snr` yields `None` for the `INT8_MIN` sentinel and an out-of-range value alike |
@@ -419,6 +422,51 @@ did not schedule — landed with 29 and is shared by all of them: a reply is
 parked on the duty-budgeted `TxQueue` at `Priority::Direct` and leaves between
 dwells, on the air it arrived on, so the scan loop still owns the radio.
 
+### 24 — Meshtastic ACK / NAK — **landed** (opt-in)
+
+[confirmed] Firmware ACKs on behalf of the destination in `ReliableRouter::
+sniffReceived` (`fw:src/mesh/ReliableRouter.cpp:95-160`), and it does it for
+three distinct shapes:
+
+- a **request** to us that asked to be confirmed — `want_ack` and not itself an
+  answer — draws `Routing{error_reason: NONE}`;
+- an **answer** to us (so the original requester hears its own packet back)
+  draws the same ACK when it arrived **directly** (`hop_start >= hop_limit`) or
+  with our byte as `next_hop`, which is how firmware knows it is the intended
+  recipient of the reply and not a listener three hops on;
+- a frame that asked for an answer (`want_response`) that **no module here
+  handles** draws `Routing{error_reason: NO_RESPONSE}` — one code for every
+  failure, so a remote cannot probe which PSKs are good (`MeshModule.cpp:
+  224-236`, `RoutingModule.cpp:64-80`).
+
+`responder::offer_ack` ports those three arms and `responder::AckKind` names
+which one fired. The answer is built by `crypto::data_reply`, the fresh `Data`
+firmware builds — no `want_response`, no `dest`, `request_id` = the request's id
+(the fact-49 bug: reusing the request's envelope made the node we answered reply
+to our answer). Hop limit comes from `hop_limit_for_response`, the same helper
+the nodeinfo and trace answers use.
+
+**Two of `Refusal`'s six arms claim the request** and so suppress the NAK:
+`Suppressed` (the 12 h per-sender nodeinfo window) and `NotArmed` (no
+`[device] node_id`). Those are firmware's `ignoreRequest` — a module that *has*
+the request and chose not to answer (`NodeInfoModule.cpp:153/:159`) — and the
+framework does not NAK after it. The other four (`NotForUs`, `WrongPort`,
+`NoIdentity`, `AlreadyAnswered`) say no module took it, which is exactly when
+the NAK is owed.
+
+**Not ported, deliberately**: ACK suppression. Firmware allows several nodes to
+ACK one packet "in case the our first ack gets lost"
+(`ReliableRouter.cpp:110-112`), so a frame this radio hears three times earns
+three answers. A suppression window here would look like an improvement and would
+make the net's own redundancy worse.
+
+`[relay] unicast_ack` gates the whole thing and defaults to **off**, because this
+is new air on a deployment that today answers a nodeinfo request and a traceroute
+and nothing else. A monitor run may queue the answer, and the TX path's existing
+`tx refused: … is a monitor run (RX only)` arm keeps it off the air — the same
+shape every other destination-side reply uses, so "RX only" is enforced in one
+place rather than once per feature.
+
 ### 26 — Meshtastic NodeInfo reply — **landed**
 
 [confirmed] A `want_response` NODEINFO_APP addressed to us is answered with our
@@ -500,6 +548,42 @@ frame naming us to `mc_trace_relay` before the flood gate. Its boundary is the
 — the test at the boundary caught exactly that. No reply path was needed (the
 destination's `onTraceRecv` is an empty virtual on repeaters), which is why it
 landed in hours.
+
+**The destination arm — recorded, never answered** (2026-12-21). A trace whose
+hop list runs out at our door (`offset >= len`, `Mesh.cpp:56`) is the one TRACE a
+repeater does not forward, and the operator's question was whether we should
+answer it. We should not, and the reason is a client fact rather than a policy
+choice: the vendored tree's only `onTraceRecv` override is the **companion
+build**'s, and what it does with the finished trace is push
+`PUSH_CODE_TRACE_DATA` (0x89) down its own serial/USB link to the app attached to
+*that* node (`mc:examples/companion_radio/MyMesh.cpp:855`). The repeater build's
+`onTraceRecv` is an empty virtual (`mc:src/Mesh.h:107`), and the originator
+expects nothing back — it is sitting on a `TRACE` it sent and reading its own
+replies. There is **no reply frame to invent**, so inventing one would be
+inventing protocol. What a headless repeater owes the operator instead is the
+evidence: `mc_trace_end` logs `mc trace ends here (slot …)` with the tag, the
+levels and the hop list, and the snoop row's `preview` says the same, so `/api/
+snoop` shows the arrival and an offline capture keeps it. The record sits
+**above** the `monitor || !mc_relays(cfg)` gate in `handle_mc`, because the ring
+row is pushed before that gate — a log line below it would make the two
+renderings of one hearing disagree about whether the hearing happened. Flood-
+routed traces still never match: `Frame::trace_terminates()` requires
+`is_direct()`, as firmware's arm does.
+
+Two things the same round corrected, both the **same bug as `8c0cc14` wearing a
+different hat** — reading a TRACE's header path as relay entries:
+
+- `McFraming::Trace` claimed a `snr_levels` field it never filled. It now answers
+  `path_sz`, `entry_bytes`, `targets` (hop entries the originator listed), `levels`
+  (bytes in the header path) and `terminates`, computed by `Frame::trace_hops()` /
+  `trace_entry_size()` / `trace_terminates()` — one predicate the engine,
+  `relay_trace` and the framing view all share, so none of them can drift back
+  into scanning the wrong array. `relay_trace` answers a distinct
+  `TraceRelay::Terminates` rather than filing the destination under `NotOurs`.
+- The packet viewer rendered those SNR bytes as a relay list — `0xb4`, `0x2c`
+  as "two relays", naming nodes that were never on the path. A TRACE row now
+  renders `+11.00 dB` per byte, its `structure[]` names the array `snr_levels`,
+  and `path_note` says what the bytes are.
 
 ### 29 — MeshCore DISCOVER reply — **landed**
 

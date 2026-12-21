@@ -5072,18 +5072,18 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
     // while a nodeinfo reply *is* our identity and has nothing to send when
     // `[nodeinfo]` is off. Coupling them (the first version did) made a
     // traceroute to a node with no `[nodeinfo]` silently unanswered.
-    if std::env::var("RR_TR").is_ok() {
-        eprintln!(
-            "TR decoded={:?} data={:?} bytes={:?} opened_key={} my_id={:?}",
-            decoded.as_ref().map(|(p, _)| *p),
-            decoded_data.as_ref().map(|d| d.len()),
-            decoded_bytes.as_ref().map(|b| b.len()),
-            opened_key.is_some(),
-            run.my_id
-        );
-    }
     if let (Some((portnum, _)), Some(data)) = (&decoded, decoded_data.as_deref()) {
         let bits = rustmesh_meshtastic::crypto::data_request(data);
+        // Whether this frame is one **we own the answer to**, which is firmware's
+        // gate on every ACK arm: `ReliableRouter::sniffReceived` skips the ACK
+        // when a module already replied (`currentReply`), and
+        // `MeshModule::iterateAllModules` skips the NAK when the owning module
+        // claimed the request (`ignoreRequest`, set by `NodeInfoModule.cpp:153`
+        // for a suppressed reply and `:159`/`:178` for one it could not build).
+        // So a request we declined to repeat is still *claimed*: answering it
+        // with `NO_RESPONSE` would tell the sender nothing here serves that port,
+        // which is false.
+        let mut answered = false;
         if *portnum == crate::engine::PORT_TRACEROUTE {
             // The trace half: a `TRACEROUTE_APP` request addressed to us is
             // answered, not relayed — a relay appends its hop and passes the
@@ -5111,6 +5111,7 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
                 )
                 .is_some()
                 {
+                    answered = true;
                     // The id this answer answers is the request's **packet
                     // id**: `request_id` is absent on a request (that absence is
                     // what makes it one), so printing `bits.request_id` would
@@ -5149,6 +5150,45 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
                         format!(
                             "    nodeinfo reply skipped from {:08X}: {why:?} (request_id={:02X?})",
                             h.from, bits.request_id
+                        ),
+                    );
+                }
+                // Two of the six refusals still **claim** the request, which is
+                // what firmware's `ignoreRequest` means: a suppressed reply
+                // (`NodeInfoModule.cpp:153`) and an identity that is off (`:159`)
+                // both leave the module as the owner, so no `NO_RESPONSE`
+                // follows. The other four are not ours to claim — wrong port,
+                // not a request, no id to answer, not addressed to us — and
+                // firmware's generic NAK stays live for them.
+                answered = matches!(
+                    why,
+                    crate::responder::Refusal::Suppressed | crate::responder::Refusal::NotArmed
+                );
+            }
+        }
+        // Gap 24: the ACK, after the two responders above have had their turn,
+        // because both of them *claim* the request and firmware's ACK arm is
+        // gated on no module having replied. `[relay] unicast_ack` arms it.
+        if cfg.relay.unicast_ack {
+            if let (Some(bits), Some(key)) = (bits.as_ref(), opened_key) {
+                if let Some(kind) = crate::responder::offer_ack(
+                    cfg,
+                    run,
+                    slot,
+                    &h,
+                    key.psk.as_slice(),
+                    bits,
+                    answered,
+                ) {
+                    emit(
+                        sink,
+                        "tx-mt",
+                        format!(
+                            "    {} -> {:08X} id={:08X} slot {}",
+                            kind.word(),
+                            h.from,
+                            h.id,
+                            slot_def.name
                         ),
                     );
                 }
@@ -5503,6 +5543,9 @@ pub(crate) fn trace_open<'a>(
 /// `meshtastic_PortNum_TRACEROUTE_APP` (`fw:src/mesh/generated/meshtastic/portnums.pb.h:145`),
 /// named once so the relay gate and the codec cannot drift apart.
 pub(crate) const PORT_TRACEROUTE: u32 = 70;
+/// `meshtastic_PortNum_ROUTING_APP` (`portnums.pb.h:51`). What every delivery
+/// ACK and NAK is sent on (`fw:src/mesh/MeshModule.cpp:69`).
+pub(crate) const PORT_ROUTING: u32 = 5;
 
 /// Rewrite a TRACEROUTE_APP payload the way every firmware repeater does before
 /// retransmitting (audit gap 27). Returns the new **ciphertext** (header
@@ -6541,7 +6584,11 @@ fn mc_trace_relay(
             emit(sink, "tx-mc", "    mc trace skip: path full".to_string());
             return;
         }
+        // `Terminates` is recorded by the caller — `handle_mc` asks
+        // [`rustmesh_meshcore::Frame::trace_terminates`] and logs the hop list
+        // before it gets here — because a repeater has no trace reply to send.
         rustmesh_meshcore::relay::TraceRelay::NotOurs
+        | rustmesh_meshcore::relay::TraceRelay::Terminates
         | rustmesh_meshcore::relay::TraceRelay::TooShort => return,
     };
     let now = Instant::now();
@@ -6591,6 +6638,107 @@ fn mc_trace_relay(
     if sent == 0 {
         run.stats.mc_fwd_drop += 1;
     }
+}
+
+/// A MeshCore TRACE, said once in words: its tag, which hops the originator
+/// listed, the level each of those hops measured, and how far the trace has
+/// got. The parts come from two places that are easy to confuse — the **payload**
+/// holds the hop list (`sendDirect`, `mc:src/Mesh.cpp:698-702`) and the **header
+/// path** holds one quarter-dB SNR per relay that already carried it (`:61`,
+/// "append SNR (Not hash!)") — so entry *i* and level *i* describe the same hop:
+/// the node named there heard the frame at that level and passed it on.
+///
+/// A bracketed name is the one neighbour row whose MeshCore id **begins** with
+/// that byte (fact 29) — a claim read from the neighbour store, not proof.
+fn mc_trace_summary(f: &rustmesh_meshcore::Frame<'_>, store: &Neighbours) -> String {
+    let tag = f
+        .payload
+        .get(..4)
+        .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]))
+        .unwrap_or(0);
+    let entry = f.trace_entry_size();
+    let hops = f.trace_hops().unwrap_or(&[]);
+    let crossed = f.path_hops();
+    if hops.is_empty() {
+        // A trace routed purely by its header path: nothing listed to cross, so
+        // every entry has been consumed and it ends here.
+        return format!(
+            "trace 0x{tag:08x} — header-routed, no hop list, {} level(s){}",
+            crossed,
+            if f.trace_terminates() {
+                ", ends here"
+            } else {
+                ""
+            }
+        );
+    }
+    let mut parts = Vec::new();
+    for (i, hop) in hops.chunks(entry).enumerate() {
+        let hexv = hex::encode(hop);
+        // Only a one-byte entry can name a node honestly: `candidates` matches
+        // the leading byte, so on a 2- or 4-byte mesh a bracketed name would be
+        // a guess about bytes it never compared.
+        let name = match (entry, store.candidates(hop[0], "meshcore").as_slice()) {
+            (1, [one]) => match one.name.as_deref() {
+                Some(n) => format!("[{}] {n}", one.node),
+                None => format!("[{}] no name", one.node),
+            },
+            (1, []) => format!("[{hexv} ?]"),
+            // Two or more MeshCore ids share this leading byte — the collision
+            // that makes a 1-byte address ambiguous on a shared net, so naming
+            // one of them here would be a guess dressed as a fact.
+            (1, many) => format!("[{hexv} ?{} known]", many.len()),
+            _ => String::new(),
+        };
+        // A relay appends exactly one byte per hop (`pkt->path[pkt->path_len++]`,
+        // `:61`) while the hop entries are `entry` bytes wide, so pairing level
+        // *i* with entry *i* is only sound on a 1-byte mesh — every MeshCore
+        // build this bench has actually seen. Wider, the two arrays drift apart
+        // and the honest answer is "not readable here".
+        parts.push(match (entry, f.path.get(i).copied()) {
+            (1, Some(q4)) => format!("{hexv}{name} {:+.2} dB", q4 as i8 as f64 / 4.0),
+            (1, None) => format!("{hexv}{name} (not crossed)"),
+            _ => format!("{hexv}{name}"),
+        });
+    }
+    format!(
+        "trace 0x{tag:08x} — {} of {} hop(s){}: {}",
+        crossed.min(hops.len() / entry),
+        hops.len() / entry,
+        if f.trace_terminates() {
+            " — ends here"
+        } else {
+            ""
+        },
+        parts.join(" → "),
+    )
+}
+
+/// A TRACE whose hop list is exhausted at us has reached its **destination**
+/// (`mc:src/Mesh.cpp:56` reads exactly that condition and calls `onTraceRecv`).
+/// Stock repeater firmware's override of that hook is empty and the protocol has
+/// **no trace reply** — the originator gets `RESP_CODE_SENT` and a timeout and
+/// expects nothing back (`mc:examples/companion_radio/MyMesh.cpp:1813`, and
+/// `PUSH_CODE_TRACE_DATA` at `:855` goes only to a node's own attached app) — so
+/// this transmits nothing and never will. What a headless repeater can do is
+/// keep the evidence: the hop list and its levels are what an app would have
+/// drawn, and on this segment they exist nowhere else.
+fn mc_trace_end(
+    run: &mut Run,
+    slot: usize,
+    f: &rustmesh_meshcore::Frame<'_>,
+    cfg: &Config,
+    sink: Option<&server::Shared>,
+) {
+    emit(
+        sink,
+        "rx-mc",
+        format!(
+            "    mc trace ends here (slot {}): {}",
+            cfg.scan_plan()[slot].name,
+            mc_trace_summary(f, &run.neighbours)
+        ),
+    );
 }
 
 fn handle_mc(ev: RxEv, run: &mut Run) {
@@ -6682,6 +6830,16 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             "{verb} 0x{dest:02x} from 0x{src:02x}, {} B encrypted",
             f.payload.len()
         ));
+    } else if pt == rustmesh_meshcore::PT_TRACE {
+        // A TRACE's payload is **not** encrypted: `trace_tag | auth_code | flags
+        // | hop list` is what the originator wrote in the clear
+        // (`mc:src/Mesh.cpp:698-702`), and the header path is one SNR per hop
+        // already crossed (`:61`). The generic branch below used to call this
+        // "a frame type this daemon does not decode", which was false — the
+        // framing *is* decoded (`McFramingView::Trace`) and so is the hop list.
+        // The auth code is deliberately left out: four bytes that exist to stop
+        // a forged trace are not something to publish on a feed.
+        sn.preview = Some(mc_trace_summary(&f, &run.neighbours));
     } else if pt != rustmesh_meshcore::PT_ADVERT {
         // A frame type this daemon does not parse: name it and its length,
         // never a string decoded from bytes that are not text.
@@ -6950,6 +7108,19 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             note_frame_cursor(run, &mc_id(key), seq, None, mc_pos);
         }
     }
+    // A trace whose hop list runs out here has reached the node it was aimed at.
+    // Recorded, never answered: MeshCore has no trace reply, and an invented one
+    // would be a frame no client can read (the whole research is in
+    // `mc_trace_end`).
+    //
+    // **Above the relay gate**, because this is a fact about the hearing, not
+    // about a route: the snoop row pushed a moment ago already carries
+    // "— ends here" in its preview, and a monitor run or a run with MeshCore
+    // relaying off would otherwise show that word in the API while its log said
+    // nothing at all.
+    if f.payload_type() == rustmesh_meshcore::PT_TRACE && f.trace_terminates() {
+        mc_trace_end(run, slot, &f, cfg, sink);
+    }
     // The gate is the slot that heard the frame, not the table: a MeshCore slot
     // may carry its own `relay` key and override `[mc_relay] enabled` either
     // way, so "will this frame be repeated" is asked of the air it arrived on
@@ -7006,6 +7177,9 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         {
             return;
         }
+        // A trace that terminates here was already recorded above the gate. What
+        // follows is its *routing* half: a trace whose next listed hop is us
+        // gains our level and goes back out.
         // Copied out, not borrowed: the array is `Copy`, and holding a borrow of
         // `run` across the call would collide with the `&mut` it needs.
         if let Some(own) = run.own_path_hash {
@@ -15579,5 +15753,504 @@ overhear = true
         let g = rustmesh_meshcore::Frame::parse(&item.frame).unwrap();
         assert_eq!(g.path, b, "the silent hop is skipped for a proven link");
         assert_eq!(g.path_hops(), 1, "one hash left of the original two");
+    }
+
+    /// Gap 24, both directions of the switch: **a unicast addressed to us draws
+    /// an ACK — and only when the operator asked for it.**
+    ///
+    /// Firmware's `ReliableRouter::sniffReceived` answers a `want_ack` packet
+    /// for us with `Routing{error_reason: NONE}`, and that answer is the empty
+    /// payload (nanopb skips a default 0), which is what makes it verifiable
+    /// byte-for-byte. The contrast run — `unicast_ack` left off — is the point
+    /// of the flag: a repeater that ACKs is a destination, and a destination
+    /// relaying third-party private traffic cannot know who it promised.
+    #[test]
+    fn a_unicast_for_us_is_acked_when_the_operator_arms_it() {
+        for (on, expect) in [(false, 0usize), (true, 1)] {
+            let dir = std::env::temp_dir();
+            let tag = if on { "rr-ack-on" } else { "rr-ack-off" };
+            let state = dir.join(format!("{tag}.json"));
+            let key_path = dir.join(format!("{tag}.key"));
+            let _ = std::fs::remove_file(&state);
+            let _ = std::fs::remove_file(&key_path);
+            std::fs::write(
+                &key_path,
+                rustmesh_meshtastic::identity::format_secret_file(&[0x7au8; 32], "sim"),
+            )
+            .expect("write the identity");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perm = std::fs::metadata(&key_path).unwrap().permissions();
+                perm.set_mode(0o600);
+                std::fs::set_permissions(&key_path, perm).unwrap();
+            }
+            let (ident, _) = crate::nodeinfo::load_or_create_key(&key_path).expect("load");
+            let me = ident.node_num();
+
+            let cfg: Config = toml::from_str(&format!(
+                r#"
+[device]
+name = "sim-ack"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+dwell_ms = 5000
+
+[relay]
+role = "router"
+unicast_ack = {on}
+
+[nodeinfo]
+enabled = true
+long_name = "sim ack"
+short_name = "ACK"
+interval_s = 14400
+key = "{key}"
+
+[state]
+path = "{state}"
+"#,
+                key = key_path.to_string_lossy(),
+                state = state.to_string_lossy(),
+            ))
+            .expect("parses");
+            cfg.validate().expect("validates");
+
+            let air = rustmesh_sim::medium(tag);
+            let stop = Stop::default();
+            let run = {
+                let stop = stop.clone();
+                thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+            };
+            assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+            // A unicast aimed at us with `want_ack` and no `want_response`:
+            // a message, not a request. Port 1 (TEXT_MESSAGE_APP).
+            let psk = rustmesh_meshtastic::crypto::default_psk(1).expect("PSK #1");
+            let from = 0x1122_3344u32;
+            let packet_id = 0x5566_7788u32;
+            let data = vec![0x08, 1, 0x12, 2, b'h', b'i'];
+            let cipher = rustmesh_meshtastic::crypto::encrypt_channel(&psk, from, packet_id, &data);
+            let mut frame = rustmesh_meshtastic::RadioHeader {
+                to: me,
+                from,
+                id: packet_id,
+                hop_limit: 3,
+                hop_start: 3,
+                channel_hash: rustmesh_meshtastic::crypto::channel_hash(b"LongFast", &psk),
+                next_hop: 0,
+                relay_node: 0,
+                want_ack: true,
+                via_mqtt: false,
+            }
+            .encode()
+            .to_vec();
+            frame.extend_from_slice(&cipher);
+            assert!(air.inject_as(0, &frame, MT_AIRFRAME), "node 0 is not open");
+
+            // Longer than one dwell: an answer that would come has to leave
+            // through the same slot.
+            let mut seen = Vec::new();
+            for _ in 0..60 {
+                thread::sleep(Duration::from_millis(100));
+                seen = air
+                    .aired(0)
+                    .into_iter()
+                    .filter(|f| {
+                        f.len() > HEADER_LEN
+                            && u32::from_le_bytes([f[0], f[1], f[2], f[3]]) == from
+                            && u32::from_le_bytes([f[4], f[5], f[6], f[7]]) == me
+                    })
+                    .collect();
+                if !seen.is_empty() {
+                    break;
+                }
+            }
+            stop.request();
+            run.join().expect("the scan loop").expect("clean stop");
+            let _ = std::fs::remove_file(&state);
+            let _ = std::fs::remove_file(&key_path);
+
+            assert_eq!(
+                seen.len(),
+                expect,
+                "unicast_ack = {on} produced {} answers to {from:#010x} (rx={})",
+                seen.len(),
+                air.rx_count(0),
+            );
+            if let Some(reply) = seen.first() {
+                let h = rustmesh_meshtastic::RadioHeader::decode(reply).expect("header");
+                assert_eq!(h.to, from, "the ACK goes back to the sender");
+                assert!(!h.want_ack, "an answer asks for nothing");
+                assert_eq!(h.relay_node, me as u8, "firmware stamps the replier");
+                // CTR is symmetric, so opening a frame is the same call that
+                // makes one — what any peer's receiver does with the same PSK.
+                let plain = rustmesh_meshtastic::crypto::encrypt_channel(
+                    &psk,
+                    h.from,
+                    h.id,
+                    &reply[HEADER_LEN..],
+                );
+                // The decode half: ROUTING_APP with an empty body, because
+                // nanopb writes nothing at all for a default NONE.
+                assert_eq!(
+                    rustmesh_meshtastic::crypto::data_decode(&plain),
+                    Some((5, Vec::new())),
+                    "Routing{{error_reason: NONE}} is PORT_ROUTING with no payload"
+                );
+                // The request half: it answers this id and asks for nothing
+                // itself — an answer wearing want_response would read as a new
+                // request to a peer (fact 49).
+                let bits =
+                    rustmesh_meshtastic::crypto::data_request(&plain).expect("a Data message");
+                assert_eq!(bits.portnum, 5, "PORT_ROUTING");
+                assert_eq!(bits.request_id, Some(packet_id), "answers that request id");
+                assert_eq!(bits.reply_id, None, "a reply, not a new request");
+                assert!(!bits.want_response, "an answer wants nothing back");
+            }
+        }
+    }
+
+    /// Gap 24, arm C: a **request nobody here answers** gets
+    /// `Routing{error_reason: NO_RESPONSE}`, so the sender stops retrying. An
+    /// unanswered *trace* is not this — gap 26 answers those — so the test asks
+    /// with a text message carrying `want_response`: a port no module here
+    /// claims, which is exactly firmware's `!moduleFound` case.
+    #[test]
+    fn an_unanswered_request_to_us_draws_a_nak() {
+        let dir = std::env::temp_dir();
+        let tag = "rr-nak";
+        let state = dir.join(format!("{tag}.json"));
+        let key_path = dir.join(format!("{tag}.key"));
+        let _ = std::fs::remove_file(&state);
+        let _ = std::fs::remove_file(&key_path);
+        std::fs::write(
+            &key_path,
+            rustmesh_meshtastic::identity::format_secret_file(&[0x7bu8; 32], "sim"),
+        )
+        .expect("write the identity");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perm = std::fs::metadata(&key_path).unwrap().permissions();
+            perm.set_mode(0o600);
+            std::fs::set_permissions(&key_path, perm).unwrap();
+        }
+        let (ident, _) = crate::nodeinfo::load_or_create_key(&key_path).expect("load");
+        let me = ident.node_num();
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-nak"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+dwell_ms = 5000
+
+[relay]
+role = "router"
+unicast_ack = true
+
+[nodeinfo]
+enabled = true
+long_name = "sim nak"
+short_name = "NAK"
+interval_s = 14400
+key = "{key}"
+
+[state]
+path = "{state}"
+"#,
+            key = key_path.to_string_lossy(),
+            state = state.to_string_lossy(),
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let air = rustmesh_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        let psk = rustmesh_meshtastic::crypto::default_psk(1).expect("PSK #1");
+        let from = 0x99aa_bbccu32;
+        let packet_id = 0x4455_6677u32;
+        // `want_response` is **field 3 of the Data message**, not a header bit
+        // (`mesh.pb.h:2621-2631`): a text message that asks for an answer is
+        // what firmware's generic NAK answers, on a port no module here claims.
+        let data = vec![0x08, 1, 0x12, 2, b'h', b'i', 0x18, 1];
+        let cipher = rustmesh_meshtastic::crypto::encrypt_channel(&psk, from, packet_id, &data);
+        let mut frame = rustmesh_meshtastic::RadioHeader {
+            to: me,
+            from,
+            id: packet_id,
+            hop_limit: 3,
+            hop_start: 3,
+            channel_hash: rustmesh_meshtastic::crypto::channel_hash(b"LongFast", &psk),
+            next_hop: 0,
+            relay_node: 0,
+            want_ack: false,
+            via_mqtt: false,
+        }
+        .encode()
+        .to_vec();
+        frame.extend_from_slice(&cipher);
+        assert!(air.inject_as(0, &frame, MT_AIRFRAME), "node 0 is not open");
+
+        let mut got = None;
+        for _ in 0..60 {
+            thread::sleep(Duration::from_millis(100));
+            if let Some(f) = air.aired(0).iter().find(|f| {
+                f.len() > HEADER_LEN
+                    && u32::from_le_bytes([f[0], f[1], f[2], f[3]]) == from
+                    && u32::from_le_bytes([f[4], f[5], f[6], f[7]]) == me
+            }) {
+                got = Some(f.clone());
+                break;
+            }
+        }
+        stop.request();
+        run.join().expect("the scan loop").expect("clean stop");
+        let _ = std::fs::remove_file(&state);
+        let _ = std::fs::remove_file(&key_path);
+
+        let reply = got.expect("an unhandled request drew no Routing answer");
+        let h = rustmesh_meshtastic::RadioHeader::decode(&reply).expect("header");
+        let plain =
+            rustmesh_meshtastic::crypto::encrypt_channel(&psk, h.from, h.id, &reply[HEADER_LEN..]);
+        assert_eq!(
+            rustmesh_meshtastic::crypto::data_decode(&plain),
+            Some((5, vec![0x18, 0x08])),
+            "Routing{{error_reason: NO_RESPONSE}}: field 3, code 8, on PORT_ROUTING"
+        );
+        let bits = rustmesh_meshtastic::crypto::data_request(&plain).expect("a Data message");
+        assert_eq!(bits.request_id, Some(packet_id), "answers that request id");
+        assert_eq!(bits.reply_id, None, "a reply, not a new request");
+        assert!(!bits.want_response, "an answer wants nothing back");
+    }
+
+    /// A MeshCore trace whose hop list runs out **here** is recorded, not
+    /// answered and not relayed: a stock repeater's `onTraceRecv` is a no-op
+    /// and the protocol ships no trace reply, so inventing one would put a
+    /// frame on the air that no MeshCore node can parse.
+    #[test]
+    fn a_trace_that_ends_here_is_recorded_and_nothing_leaves() {
+        let dir = std::env::temp_dir();
+        let tag = "rr-trace-end";
+        let state = dir.join(format!("{tag}.json"));
+        let key = dir.join(format!("{tag}.key"));
+        let state_s = state.to_string_lossy().into_owned();
+        let key_s = key.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&state);
+        let _ = std::fs::remove_file(&key);
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-trace-end"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+dwell_ms = 3000
+
+[mc_relay]
+enabled = true
+same_slot = true
+path_hash = "auto"
+
+[mc_advertise]
+enabled = true
+name = "sim trace end"
+interval_s = 3600
+key = "{key_s}"
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        let hash = crate::advertise::load_or_create_keys(&key)
+            .expect("identity")
+            .0
+            .path_hash()[0];
+
+        let air = rustmesh_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        assert!(
+            until(&mut || air
+                .aired(0)
+                .iter()
+                .any(|f| rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_ADVERT))),
+            "the run put no advert on the air"
+        );
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        // **Ends here**: our hash is the only listed hop and one level has
+        // already been collected, so `offset >= len` — firmware's destination
+        // arm (`Mesh.cpp:56`), where it calls `onTraceRecv` and forwards
+        // nothing. Nothing may reach the air because of this frame.
+        let mut ended = vec![(rustmesh_meshcore::PT_TRACE << 2) | 0x02u8, 0x01];
+        ended.push(0x2c); // the one collected level (+11 dB): the path is full
+        ended.extend_from_slice(&0xC0FFEEu32.to_le_bytes()); // trace_tag
+        ended.extend_from_slice(&0u32.to_le_bytes()); // auth_code
+        ended.push(0); // flags: path_sz 0, one-byte entries
+        ended.push(hash); // the hop list: one entry, us
+        assert!(
+            rustmesh_meshcore::Frame::parse(&ended).is_some_and(|f| f.trace_terminates()),
+            "the fixture must be the shape the predicate names"
+        );
+        mc_inject_heard(&air, &ended);
+
+        // **Still running**: we are the *first* listed hop and a second node
+        // follows, so a repeater that names us appends its level and resends.
+        // This contrast is what keeps the count honest — the run does relay a
+        // TRACE, so "one copy on air" means the ended one added none.
+        let mut trace = vec![(rustmesh_meshcore::PT_TRACE << 2) | 0x02u8, 0x00];
+        trace.extend_from_slice(&0xC0FFEEu32.to_le_bytes());
+        trace.extend_from_slice(&0u32.to_le_bytes());
+        trace.push(0);
+        trace.extend_from_slice(&[hash, 0x42]); // us, then another node
+        let payload_at_inject = trace[2..].to_vec();
+        assert!(air.inject_as(0, &trace, MC_AIRFRAME), "node 0 is not open");
+
+        let relaid = until(|| {
+            air.aired(0).iter().any(|f| {
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_TRACE)
+            })
+        });
+
+        stop.request();
+        run.join().expect("the scan loop").expect("clean stop");
+        let _ = std::fs::remove_file(&state);
+        let _ = std::fs::remove_file(&key);
+
+        let traces: Vec<_> = air
+            .aired(0)
+            .iter()
+            .filter(|f| {
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_TRACE)
+            })
+            .cloned()
+            .collect();
+        assert!(relaid, "nothing TRACE-shaped left the radio");
+        assert_eq!(
+            traces.len(),
+            1,
+            "a trace that ends here must not reach the air: the only TRACE copy \
+             should be the reforward of the one still running"
+        );
+        let copy = rustmesh_meshcore::Frame::parse(&traces[0]).expect("parses");
+        assert_eq!(copy.path.len(), 1, "one level gained, by the running trace");
+        assert_eq!(copy.payload, payload_at_inject, "the hop list is verbatim");
+    }
+
+    /// The record itself, graded on **both** renderings of the hearing. MeshCore
+    /// has no trace reply, so what a headless repeater owes the operator is the
+    /// evidence that the trace arrived: the ring row (what `/api/snoop` serves)
+    /// and the log line (what an offline capture has) must agree — and they must
+    /// agree in a **monitor** run too, because the record is a fact about hearing,
+    /// not about a route. This harness calls `handle_rx` with `monitor: true`.
+    #[test]
+    fn a_trace_that_ends_here_says_so_in_both_renderings() {
+        let cfg = mc_cfg();
+        let mut run = Run::new(&cfg);
+
+        // A **direct** TRACE laid out the way firmware does: `path_len` = the
+        // levels collected so far, then those level bytes, then
+        // `trace_tag | auth_code | flags | hop list` (`mc:src/Mesh.cpp:48-61`,
+        // `:698-702`).
+        let trace = |levels: &[u8], hops: &[u8]| {
+            let mut f = vec![
+                (rustmesh_meshcore::PT_TRACE << 2) | 0x02,
+                levels.len() as u8,
+            ];
+            f.extend_from_slice(levels);
+            f.extend_from_slice(&0xC0FFEEu32.to_le_bytes());
+            f.extend_from_slice(&0u32.to_le_bytes());
+            f.push(0); // path_sz 0: one-byte hop entries
+            f.extend_from_slice(hops);
+            f
+        };
+
+        // One hop listed, one level already collected: `offset >= len`, so this
+        // is the destination arm (`Mesh.cpp:56`).
+        let (lines, rows) = hear_row(&cfg, 0, &trace(&[0x2c], &[0x7d]), &mut run);
+        assert_eq!(rows.len(), 1, "one hearing is one row");
+        let row = &rows[0];
+        assert_eq!(row.packet.as_deref(), Some("TRACE"), "the codec's own name");
+        let prev = row.preview.as_deref().unwrap_or_default();
+        assert!(prev.contains("ends here"), "the ring row says it: {prev:?}");
+        assert!(
+            prev.contains("+11.00 dB"),
+            "and prints the level it carried: {prev:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("mc trace ends here") && l.contains("trace 0x00c0ffee")),
+            "the log line carries the same fact: {lines:?}"
+        );
+
+        // The contrast: a second hop is still waiting, so no rendering may claim
+        // an arrival that did not happen.
+        let (lines, rows) = hear_row(&cfg, 0, &trace(&[0x2c], &[0x7d, 0x42]), &mut run);
+        let prev = rows[0].preview.as_deref().unwrap_or_default();
+        assert!(
+            !prev.contains("ends here"),
+            "a trace with a hop left is not a destination: {prev:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("trace ends here")),
+            "and the log says nothing about an end: {lines:?}"
+        );
     }
 }

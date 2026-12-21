@@ -1811,8 +1811,11 @@ mod tests {
             mc_framing: Some(crate::server::McFramingView::Trace {
                 trace_tag: 1,
                 auth_code: 2,
-                path_sz: 1,
-                snr_levels: 2,
+                path_sz: 0,
+                entry_bytes: 1,
+                targets: 2,
+                levels: 1,
+                terminates: false,
             }),
             portnum: Some(1),
             packet: Some("TXT".into()),
