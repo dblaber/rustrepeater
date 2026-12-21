@@ -1758,7 +1758,11 @@ pub fn relay_run_view(
         );
     }
     if cfg.any_mc_slot_relaying() {
-        let targets: usize = (0..plan.len()).map(|i| cfg.mc_egress_slots(i).len()).sum();
+        // The honest count: egress over the *relaying MeshCore* slots. Summing
+        // the whole plan counted the Meshtastic slot's dead-code egress, and a
+        // `same_slot = false` one-MeshCore-slot plan read "1 forward target"
+        // while forwarding nothing (the pi-directional round, 2026-12-20).
+        let targets = cfg.mc_forward_targets();
         match run.own_path_hash {
             Some(h) => {
                 let hash = if cfg.mc_relay.path_hash_is_auto() {

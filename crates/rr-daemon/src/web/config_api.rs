@@ -240,10 +240,18 @@ pub async fn get_config(State(api): State<Arc<Api>>) -> Response {
 }
 
 /// One view of `[mc_relay]`. `/api/config` serves it and `POST /api/config/mc_relay`
-/// answers it, so the two can never describe the same table differently.
-pub(crate) fn mc_relay_view(rl: &crate::config::McRelay) -> Value {
+/// answers it, so the two can never describe the same table differently. It takes
+/// the whole `Config` because the table alone cannot answer the question a page
+/// actually asks: `enabled` is the key **as written** (three-state), while
+/// `active` is what the run does (any MeshCore slot relaying, the engine's own
+/// resolver) and `egress` the honest target count. A page reading only `enabled`
+/// says "off" over a slot that opted in — the operator's 2026-12-20 report.
+pub(crate) fn mc_relay_view(cfg: &crate::config::Config) -> Value {
+    let rl = &cfg.mc_relay;
     json!({
         "enabled": rl.enabled,
+        "active": cfg.any_mc_slot_relaying(),
+        "egress": cfg.mc_forward_targets(),
         "same_slot": rl.same_slot,
         "contention": rl.contention,
         "max_hops": rl.max_hops,
@@ -640,7 +648,7 @@ pub fn summary(cfg: &Config) -> Value {
         "slots": slots,
         "channels": channels,
         "default_channel": default_channel,
-        "mc_relay": mc_relay_view(&cfg.mc_relay),
+        "mc_relay": mc_relay_view(cfg),
         "identities": identity_entities_json(cfg),
         "mc_advertise": {
             "enabled": cfg.mc_advertise.enabled,
@@ -2077,6 +2085,55 @@ cr = 5
         assert!(
             bare.mc_relay.transport_allowed(Some([0x0000, 0x0000])),
             "the wildcard region is flood-allowed"
+        );
+    }
+
+    /// The view answers the resolved question, not just the table key: `active`
+    /// is the engine's own resolver (a slot opt-in survives a table that says
+    /// false), and `egress` the honest target count over the *relaying MeshCore*
+    /// slots — the pi-directional shape (2026-12-20) where an all-slots sum read
+    /// "1 forward target" over a plan that could forward nothing.
+    #[test]
+    fn the_mc_relay_view_answers_the_resolved_state() {
+        let cfg: Config = toml::from_str(
+            r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+[[slots]]
+name = "meshcore-2"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+relay = true
+
+[mc_relay]
+enabled = false
+same_slot = false
+path_hash = "0x7d1b09"
+"#,
+        )
+        .expect("parses");
+        cfg.validate().expect("validates");
+        let v = summary(&cfg);
+        assert_eq!(v["mc_relay"]["enabled"], json!(false), "the key as written");
+        assert_eq!(
+            v["mc_relay"]["active"],
+            json!(true),
+            "the slot opted in: the run relays whatever the table says"
+        );
+        assert_eq!(
+            v["mc_relay"]["egress"],
+            json!(0),
+            "same_slot = false over one MeshCore slot: nowhere to leave"
         );
     }
 

@@ -294,7 +294,7 @@ fn finish(
                 "restart_required": advert_api::restart_required(api, new, changed),
                 "restarting": restarting,
                 "matches_running": advert_api::matches_running(api, new).unwrap_or(false),
-                "mc_relay_file": config_api::mc_relay_view(&cfg.mc_relay),
+                "mc_relay_file": config_api::mc_relay_view(&cfg),
                 "warnings": warnings,
                 "note": config_api::restart_note(restarting, note),
                 "new_toml": channels_api::scrub(new, &secrets),
