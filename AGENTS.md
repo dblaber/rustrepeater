@@ -4052,7 +4052,37 @@ is genuinely absent there).
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
   omits `docker`); the bench host's is still root-only, so load and recreate there are
   `ssh root@<bench-host>` work. **Today's build is what the bench runs** — 2026-12-21
-   (evening), the on-demand zero-hop advert round, `0a58684`: `rustrepeater:local` =
+   (late), the ACK/NAK + TRACE round, `4cd389e`: `rustrepeater:local` =
+   `arm64-20261221m` on fadeface, built with `--build-arg RR_BUILD_COMMIT=4cd389e`, the
+   deploy's proof being the running daemon's own answer (`commit: 4cd389e`,
+   `commit_full: 4cd389e1082b…`) with the identity trio unchanged (`3f13b5` /
+   `!698b5bcb` / `mc relay ENABLED … path_hash=3f13b5 … 1 forward target(s)`);
+   `rustrepeater:prev` is the image it replaced. **The ACK is witnessed on air**, the
+   witness this feature could not make alone: a traceroute from `05EF4E9D` addressed to
+   `!698b5bcb` (`rx … to=698B5BCB id=09EB77A1 hop=6/7`, decoded `portnum=70 route via
+   !5f5c82f3`) drew `trace reply -> 05EF4E9D request_id=09EB77A1` and
+   `ack -> 05EF4E9D id=09EB77A1`, and both left the chip — two `on air … prio=Direct`
+   frames half a second apart, `mode=0x20 irq=0x0001` each (fact 32's receipt). The peer
+   then answered with `portnum=5 acknowledgement` rows, so the exchange closed.
+   **`pi-directional` runs the same round from the registry**
+   (`ghcr.io/dblaber/rustrepeater:latest`, pulled after CI published the mirrored
+   `main`), relaying MeshCore floods with its own stamp (`mc fwd … stamp=d045c0` +
+   `irq=0x0001`), and **both boxes now publish MeshCore to `mqtt.patinhas.da4.org`** —
+   verified by subscribing: two client ids (`…-mc-554630` fadeface, `…-mc-0ae51d` pi) on
+   `rustrepeater/meshcore/{status,rx}`. The pi's MeshCore silence was its own `[mqtt]
+   url`, still the seed's `mqtt.example.net:1883` (a DNS sinkhole) while Meshtastic had a
+   slice url of its own; the top-level table is what a session with no slice dials.
+   `[relay] unicast_ack = true` is written on **both** boxes, and only after each proved
+   its binary carries the field — `[relay]` is `#[serde(deny_unknown_fields)]`, so the
+   key entering the file before the build that understands it is an outage discovered by
+   the operator. The check that asks the real question greps the field name out of the
+   image's own binary, not a guess from the tag. **The published image now names its
+   commit** (`3f36cf4`): CI passed no `--build-arg`, `.dockerignore` keeps `.git` out,
+   and a pulled image answered `commit: null` — the reader of a registry image is exactly
+   the person who cannot see the repository. `Dockerfile.riscv64` had no `RR_BUILD` block
+   at all, so the arg would have been dropped on the cross-built architecture; the smoke
+   step now greps the short commit out of the installed binary. The record before that,
+   the on-demand zero-hop advert round `0a58684`: `rustrepeater:local` =
    `arm64-20261221k` (dev-host image `e38207eaa137`, fadeface `c44ded38458b`), built
    with `--build-arg RR_BUILD_COMMIT=0a58684` and no tag arg; the deploy's proof is the
    running daemon's own answer over the companion socket (`commit: 0a58684`), the
