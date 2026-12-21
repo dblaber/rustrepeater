@@ -173,10 +173,11 @@ key = "/var/lib/rustrepeater/mt-identity.key"
 # the shape one actually has: `same_slot` forwards a frame back out the air it
 # arrived on, and `path_hash = "auto"` stamps the copy with this node's own
 # identity prefix (the only value peers can attribute — a repeater that never
-# advertises is attributed to no node at all). Until an identity exists the
-# relay is DORMANT: the run starts, hears and decodes, repeats nothing, and the
-# startup banner says so; generating the identity on /identities arms it,
-# because that write restarts the run. `enabled = false` turns relaying off for
+# advertises is attributed to no node at all). Until a MeshCore identity exists
+# AND is carried by a slot the relay is DORMANT: the run starts, hears and
+# decodes, repeats nothing, and the startup banner says so; generating the
+# identity on /identities and assigning it to a MeshCore slot arms it, because
+# those writes restart the run. `enabled = false` turns relaying off for
 # good; a single slot can still opt in with its own `relay = true`.
 [mc_relay]
 path_hash = "auto"

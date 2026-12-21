@@ -26,12 +26,14 @@
 //!   must not make for the operator. (`same_slot` itself defaults to `true` —
 //!   the single-radio shape every MeshCore repeater has.)
 //! * A relay copy must carry this node's path hash. When the file has no
-//!   `path_hash` yet and arms `[mc_advertise]`, turning relay on would be refused
-//!   by `Config::validate` for a stamp the operator did not type — so this route
-//!   writes `path_hash = "auto"` beside `enabled = true` and says so in
-//!   `warnings`. The identity that resolves it is the file's own `[mc_advertise]`
-//!   key; with that table off the validator's own refusal is the answer, and the
-//!   file is left alone.
+//!   `path_hash` yet and arms a MeshCore identity, turning relay on would be
+//!   refused by `Config::validate` for a stamp the operator did not type — so
+//!   this route writes `path_hash = "auto"` beside `enabled = true` and says so
+//!   in `warnings`. The identity that resolves it is the file's own —
+//!   `[mc_advertise]` or an enabled `[[identities]]` row; with neither armed
+//!   there is nothing to derive from, the key stays out, and the validator's
+//!   refusal of an explicit `true` without a stamp is the answer, and the file
+//!   is left alone.
 //!
 //! ## The write rules are the other routes' rules
 //!
@@ -227,11 +229,14 @@ fn rewrite(base: &str, enabled: bool) -> Result<(String, Vec<String>), String> {
     })?;
     advert_api::put(table, "enabled", &Tv::from(enabled));
 
-    // `Config::validate` refuses a relay with no resolvable stamp, so a file that
-    // arms a MeshCore identity and leaves `path_hash` out is given the one value
-    // the engine can derive — and the answer says it wrote it. The armed check
-    // is `Config::mc_advert_armed`, the same one the validator and the engine
-    // ask: a declared `[[identities]]` row counts exactly like the legacy table.
+    // `path_hash = "auto"` is the one stamp this node can derive, so a file
+    // that arms a MeshCore identity and leaves `path_hash` out is given it,
+    // and the answer says it wrote it. The armed check is
+    // `Config::mc_advert_armed`: a declared `[[identities]]` row counts
+    // exactly like the legacy table. With none armed there is nothing to
+    // derive from, the key stays out, and `Config::validate` refuses an
+    // explicit `true` without a stamp — naming both fixes; that refusal is
+    // the message.
     if enabled {
         let table = doc["mc_relay"]
             .as_table()

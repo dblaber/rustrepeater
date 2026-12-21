@@ -960,12 +960,16 @@ overrides. **Relaying is on by default** (operator ask, 2026-12-20): `[mc_relay]
 enabled` is three-state — the key **absent** means on, `true` arms it, `false`
 turns it off — and a slot that names no `relay` of its own inherits that
 default. What the default waits for is a **stamp**: relaying arms when the
-flood-path hash resolves (explicit bytes, or `"auto"` — or the key absent — with
-a MeshCore identity armed). A box with no identity yet starts **dormant** — the
-run starts, hears and decodes, repeats nothing, and the startup banner says so;
-generating the identity (the /identities wizard) is the write whose restart arms
-it. An explicit `enabled = true` still demands a resolvable stamp, and the
-validator's refusal names the fix. It is small and easy to get wrong silently:
+flood-path hash resolves — explicit bytes, or `"auto"` (or the key absent) with
+a MeshCore identity enabled **and carried by a slot**; a declared row no slot
+references is dormant and must not borrow the first slot of its kind. A box with
+nothing to stamp from starts **dormant** — the run starts, hears and decodes,
+repeats nothing, the startup banner says so, and the identities route warns on
+every write while the relay is dormant; generating the identity and carrying it
+on a slot are the writes whose restart arms it. An explicit `enabled = true` is
+not refused for a missing identity — `"auto"` beside none is dormant like any
+other — but `true` beside an absent or malformed `path_hash` is still refused,
+naming both fixes. It is small and easy to get wrong silently:
 with relaying off the loop returns before the relay decision is logged, so RX
 looks healthy (a decoded frame, a snoop row) and TX stays at zero with no refusal
 line to explain it — the dashboard's `/slots` is the switch, and /config's row is
