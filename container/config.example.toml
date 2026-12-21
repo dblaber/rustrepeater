@@ -85,10 +85,11 @@ default_channel = true      # try the published DEFAULTPSK, for RX only
 # first run is receive-only and every identity decision is yours to make:
 #
 #   * want MeshCore peers to be able to name your repeats? Create the identity
-#     on `/identities` (or flip `enabled` below once the key path is decided),
-#     then enable `[mc_relay]` with `path_hash = "auto"` — a forwarded copy is
-#     stamped with the identity's own key prefix, and a repeater that never
-#     advertises is attributed to no node at all.
+#     on `/identities` (or flip `enabled` below once the key path is decided) —
+#     that is also what arms `[mc_relay]`, which is on by default and dormant
+#     until an identity exists to stamp with: a forwarded copy carries the
+#     identity's own key prefix, and a repeater that never advertises is
+#     attributed to no node at all.
 #   * want the Meshtastic half? `[nodeinfo]` below — it additionally needs a
 #     `[channel]`, which the seed cannot carry (its comment says why).
 #
@@ -167,17 +168,20 @@ slot = "longfast"
 # therefore the `!<node>` level of the MQTT uplink topic below.
 key = "/var/lib/rustrepeater/mt-identity.key"
 
-# Relaying someone else's MeshCore traffic off the air it arrived on. Off in a
-# seed: it needs a path hash, and the only value peers can attribute is this
-# node's own identity prefix — which is what an identity ([mc_advertise] above,
-# or an `[[identities]]` row) provides. Turning the advert off again while this
-# says "auto" is refused for that reason.
+# Relaying someone else's MeshCore traffic off the air it arrived on. ON by
+# default — every MeshCore repeater is a single-radio device, so the seed ships
+# the shape one actually has: `same_slot` forwards a frame back out the air it
+# arrived on, and `path_hash = "auto"` stamps the copy with this node's own
+# identity prefix (the only value peers can attribute — a repeater that never
+# advertises is attributed to no node at all). Until an identity exists the
+# relay is DORMANT: the run starts, hears and decodes, repeats nothing, and the
+# startup banner says so; generating the identity on /identities arms it,
+# because that write restarts the run. `enabled = false` turns relaying off for
+# good; a single slot can still opt in with its own `relay = true`.
 [mc_relay]
-enabled = false
-same_slot = false
+path_hash = "auto"
+same_slot = true
 contention = true
-# path_hash = "auto"        # once an identity exists: it resolves to that
-                            # identity's leading byte (the node id)
 
 # The companion socket binds 127.0.0.1 inside the container, so it is reachable
 # with `docker compose exec rustrepeater rmesh ctl --port 7790 status`, not

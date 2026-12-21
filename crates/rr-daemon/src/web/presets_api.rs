@@ -138,10 +138,11 @@ pub(crate) fn starters_for(cfg: &crate::config::Config) -> (Vec<serde_json::Valu
         let has = |slots: &[serde_json::Value], p: &str| slots.iter().any(|s| s["protocol"] == p);
 
         // The file's requirement, not the button's, decides. A slot that opted
-        // in with `relay = true` counts as "relaying are enabled" too.
-        if (cfg.mc_advertise.enabled || cfg.mc_relay.enabled || cfg.any_mc_slot_relaying())
-            && !has(&slots, "meshcore")
-        {
+        // in with `relay = true` counts as "relaying are enabled" too — but
+        // relaying *on by default* does not: a file with no MeshCore air has
+        // nothing to keep, and `any_mc_slot_relaying` is false for it whatever
+        // the table says.
+        if (cfg.mc_advertise.enabled || cfg.any_mc_slot_relaying()) && !has(&slots, "meshcore") {
             if let Some((a, proto)) = lookup("us-ca") {
                 slots.push(slot_json(&a, proto, slots.len()));
                 added.push(

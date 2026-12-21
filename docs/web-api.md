@@ -871,8 +871,9 @@ slot's own airtime — so posting a plan back untouched changes nothing about th
 slots it did not mention. The thirteenth key is `role`, and it is absent more often
 than not: a slot that names none takes `[relay] role` (see *Meshtastic role* above).
 A MeshCore slot may also carry `relay` (a bool): the per-slot MeshCore forwarding
-switch, absent = inherit `[mc_relay] enabled`, `true`/`false` overriding it either
-way (see *MeshCore relay* below). A `relay` on a Meshtastic slot does nothing —
+switch, absent = inherit the plan-wide default — relaying is **on by default**
+unless `[mc_relay] enabled = false` — and `true`/`false` overriding it either way
+(see *MeshCore relay* below). A `relay` on a Meshtastic slot does nothing —
 the key stays in the file with a startup WARN, the same treatment `role` gets.
 Next to each draft, `effective` splits the two answers:
 `preamble`/`sync_word`/`ldro` are what the file said (a string, null when it said
@@ -885,14 +886,16 @@ derivation, and a role is not one.
 `POST` takes the whole plan and answers what applying it would do. Only the
 `[slot]`/`[[slots]]` region is rewritten — every other table keeps its bytes,
 comments included — with **one exception**: a plan that arms MeshCore relaying
-(a slot's `relay = true`, or the file's `[mc_relay] enabled`) on a file whose
+over an **explicit** table state (a slot's `relay = true` on a file whose
+`[mc_relay] enabled = false`, or a hand-written `enabled = true`) on a file whose
 `[mc_relay] path_hash` is absent gets `path_hash = "auto"` written in the same
 write — the one stamp the engine can derive, taken from the armed MeshCore
 identity (`[mc_advertise]` or an enabled `[[identities]]` row) — and the answer
-says so in `warnings`. A typed value is never overwritten (a malformed one still
-refuses, with the file's bytes intact), and with no armed identity the validation
-refusal stands. Inside the region a key whose value did not move keeps the text
-the file used for it, so `freq_hz = 906_875_000` and `sync_word = 0x1424` come
+says so in `warnings`. With the keys absent no write is needed: a missing hash
+already reads as `"auto"` and resolves from the armed identity. A typed value is
+never overwritten (a malformed one still refuses, with the file's bytes intact),
+and with no armed identity the validation refusal stands. Inside the region a key
+whose value did not move keeps the text the file used for it, so `freq_hz = 906_875_000` and `sync_word = 0x1424` come
 back unchanged and the diff lists only what was actually edited. The blocks
 themselves are rebuilt from the canonical key set, so a comment sitting *between*
 two slot blocks leaves with them, visibly, in the diff. A plan interleaved with
@@ -945,22 +948,31 @@ curl -s -X POST localhost:8080/api/config/mc_relay -H 'content-type: application
 ```
 
 MeshCore forwarding is decided **per slot**: a MeshCore slot's `relay` key
-overrides `[mc_relay] enabled` in either direction, and the question the engine,
+overrides the plan-wide default in either direction, and the question the engine,
 the validator and the banner all ask is `Config::any_mc_slot_relaying()` — one
 resolver, so a slot that opted in cannot be told "relay is off" by the table it
-overrides. `[mc_relay] enabled` remains the default a slot inherits when it names
-no `relay` of its own, and this route still moves that one bit for callers that
-want the plan-wide default. It is small and easy to get wrong silently: with
-relaying off the loop returns before the relay decision is logged, so RX looks
-healthy (a decoded frame, a snoop row) and TX stays at zero with no refusal line
-to explain it — the dashboard's `/slots` is the switch, and /config's row is a
-read-only resolved view pointing at it.
+overrides. **Relaying is on by default** (operator ask, 2026-12-20): `[mc_relay]
+enabled` is three-state — the key **absent** means on, `true` arms it, `false`
+turns it off — and a slot that names no `relay` of its own inherits that
+default. What the default waits for is a **stamp**: relaying arms when the
+flood-path hash resolves (explicit bytes, or `"auto"` — or the key absent — with
+a MeshCore identity armed). A box with no identity yet starts **dormant** — the
+run starts, hears and decodes, repeats nothing, and the startup banner says so;
+generating the identity (the /identities wizard) is the write whose restart arms
+it. An explicit `enabled = true` still demands a resolvable stamp, and the
+validator's refusal names the fix. It is small and easy to get wrong silently:
+with relaying off the loop returns before the relay decision is logged, so RX
+looks healthy (a decoded frame, a snoop row) and TX stays at zero with no refusal
+line to explain it — the dashboard's `/slots` is the switch, and /config's row is
+a read-only resolved view pointing at it.
 
 The body moves **only** `enabled`; `same_slot`, `contention`, `max_hops` and
 `transport_codes` stay as the file states them, and an unknown key is a 400, not
 ignored. The route is not gated by `[web] key_edits`: it carries no credential,
 and `new_toml`/`diff` go through the channel scrubber so a neighbouring PSK
-cannot leak through diff context.
+cannot leak through diff context. Because an absent table is the on-by-default
+state and not the off one, toggling **off** on a table-less file writes the
+explicit `false` — the "already off, nothing moved" shortcut is gone.
 
 Two things are answered rather than assumed:
 
@@ -969,12 +981,16 @@ Two things are answered rather than assumed:
   **or** an enabled `[[identities]]` row — the same write puts `path_hash =
   "auto"` beside the bit (the identity the engine can resolve it from) and says
   so in `warnings`. The slots route performs the same repair when a slot's
-  `relay = true` arms relaying (see *The slot editor*). A file with no armed
-  identity is refused by the startup validator instead — 400 with `new_toml` and
-  `diff`, file untouched.
+  `relay = true` arms relaying over an explicit table state (see *The slot
+  editor*); with the keys absent the missing hash already reads as `"auto"`, so
+  no write is needed. A file with no armed identity and an **explicit** on is
+  refused by the startup validator instead — 400 with `new_toml` and `diff`,
+  file untouched.
 * **A one-radio plan.** `enabled = true` with `same_slot = false` has no egress
   slot for a MeshCore forward. The route does not change that direction for the
   operator; the answer carries a `warnings` line naming `same_slot`.
+  (`same_slot` itself defaults to `true` — the single-radio shape every MeshCore
+  repeater has.)
 
 Base, refusals and flags are the other config writers' rules: the file on disk is
 the base, a file that no longer parses is refused before any value rule, the

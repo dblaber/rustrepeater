@@ -72,7 +72,11 @@ same_slot = true
 # Our stamp is our identity's public-key prefix (fact 29); `auto` needs the
 # advert identity below.
 path_hash = "auto"
-max_hops = 3
+# max_hops is not pinned: the default (64) is firmware's own path-capacity
+# ceiling, so a deep mesh is relayed like every other repeater. A low value
+# here is a tightening, not a safety net — it makes this node deaf to any
+# flood stamped deeper than it.
+max_hops = 64
 adverts = true
 contention = true
 

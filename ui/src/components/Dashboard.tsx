@@ -430,17 +430,19 @@ function Policy({
             <Fact
               k="MeshCore relay"
               v={
-                relay?.enabled
+                relay && relay.enabled !== false
                   ? `on · up to ${relay.max_hops} hops · ${
                       relay.same_slot ? "same slot" : "other slots"
                     } · ${relay.contention ? "contention" : "fixed delay"}`
                   : "off"
               }
               note={
-                relay?.enabled
-                  ? relay.path_hash
+                relay && relay.enabled !== false
+                  ? relay.path_hash && relay.path_hash !== "auto"
                     ? `flood-path hash ${relay.path_hash}`
-                    : "no flood-path hash — forwards are dropped"
+                    : mcSide?.armed
+                      ? "flood-path hash resolves from the MeshCore identity"
+                      : "dormant — no MeshCore identity to resolve the flood-path hash"
                   : "packets are counted, never relayed"
               }
             />

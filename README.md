@@ -181,8 +181,12 @@ secret_b64 = "<b64-secret>"
 role = "client"              # firmware's rebroadcast timing
 
 [mc_relay]
-enabled = false              # MeshCore forwarding: opt-in
-path_hash = "auto"           # required once enabled — your identity's own bytes
+# enabled absent = ON: MeshCore forwarding is on by default, and dormant
+# until a MeshCore identity gives the stamp something to resolve to.
+path_hash = "auto"           # your identity's own bytes (the key absent reads
+                             # as "auto" while `enabled` is absent too)
+same_slot = true             # the single-radio shape: forward out the air
+                             # the frame arrived on
 
 [web]
 listen = "0.0.0.0:8080"       # LAN dashboard; use 127.0.0.1:8080 for local-only
@@ -332,13 +336,17 @@ unplugged mid-run.
   **coverage** (`window / cycle`, frame size stated), because a dwell that is
   shorter than the frame it expects is blind, and a longer one trades another
   slot's share for it.
-* **MeshCore** forwarding is off until `[mc_relay] enabled` is true. The
-  forwarding node's stamp is its **own identity's key prefix** — write
-  `path_hash = "auto"` and the daemon derives it, so your repeats show up
-  attributed to your node rather than being dropped by every client's dedup
-  table. `same_slot` is what makes a one-radio repeater possible at all: it
-  forwards back out of the channel the frame arrived on, bounded by that stamp plus
-  dedup recorded the instant a frame is heard.
+* **MeshCore** forwarding is **on by default**: `[mc_relay] enabled` is
+  three-state and the key absent means on. What the default waits for is a
+  stamp — the forwarding node's stamp is its **own identity's key prefix** —
+  write `path_hash = "auto"` (or leave the key out) and the daemon derives it
+  from the MeshCore identity, so your repeats show up attributed to your node
+  rather than being dropped by every client's dedup table. With no identity
+  yet, the run starts **dormant** — it hears and decodes, repeats nothing, and
+  the startup banner says so — and generating the identity is the write that
+  arms it. `same_slot` (also on by default) is what makes a one-radio repeater
+  possible at all: it forwards back out of the channel the frame arrived on,
+  bounded by that stamp plus dedup recorded the instant a frame is heard.
 
 Adverts and node-info broadcasts make the radio a named node, and **all of them
 default to off**. They go out on the cadence you set, with MeshCore's

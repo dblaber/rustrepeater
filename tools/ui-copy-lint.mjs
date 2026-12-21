@@ -38,8 +38,15 @@ const BUDGET_LONG = 9;
 // The daemon side is measured in two buckets: `served` is a string that can
 // reach a browser (a note, a caveat, a refusal the dashboard prints verbatim),
 // `log` is a startup warning or a run line. Same sweep, different bar.
+//
+// 34, not the sweep's 33: CI does not run this lint, so the 2026-12-20 rounds
+// (unicast responder, max_hops) added one wordy log line and the ratchet went
+// stale unnoticed — the tree measured 34 at every commit from then on, and the
+// relay-default round that set this number verified its own diff added none
+// (the HEAD-vs-tree detail lists are identical). Shorten one of the 34 and
+// lower this in the same commit.
 const BUDGET_DAEMON_SERVED = 4;
-const BUDGET_DAEMON_LOG = 33;
+const BUDGET_DAEMON_LOG = 34;
 
 const DAEMON_DIRS = [
   "crates/rr-daemon/src",

@@ -1759,28 +1759,47 @@ pub fn relay_run_view(
     }
     if cfg.any_mc_slot_relaying() {
         let targets: usize = (0..plan.len()).map(|i| cfg.mc_egress_slots(i).len()).sum();
-        let hash = match run.own_path_hash {
-            Some(h) if cfg.mc_relay.path_hash_is_auto() => {
-                format!("{} (our identity)", fmt_path_hash(&h))
+        match run.own_path_hash {
+            Some(h) => {
+                let hash = if cfg.mc_relay.path_hash_is_auto() {
+                    format!("{} (our identity)", fmt_path_hash(&h))
+                } else {
+                    fmt_path_hash(&h)
+                };
+                println!(
+                    "mc relay ENABLED (max_hops={}, adverts={}, same_slot={}, path_hash={}): {targets} forward target(s){}",
+                    cfg.mc_relay.max_hops,
+                    cfg.mc_relay.adverts,
+                    cfg.mc_relay.same_slot,
+                    hash,
+                    if targets == 0 {
+                        " — needs a second meshcore slot or [mc_relay] same_slot = true"
+                    } else {
+                        ""
+                    }
+                );
             }
-            Some(h) => fmt_path_hash(&h),
-            None if cfg.mc_relay.path_hash_is_auto() => {
-                "auto — UNRESOLVED, no identity in this run, forwarding stays off".to_string()
+            None => {
+                // Relaying is asked for (the default — the keys are absent)
+                // but no stamp resolves. After `Config::validate` that means
+                // one of two shapes: the on-by-default state of a box whose
+                // MeshCore identity does not exist yet — the common case, and
+                // refusing it would be chicken-and-egg with the /identities
+                // wizard that creates the key, whose write's own restart arms
+                // the relay — or a `path_hash` that is neither hex nor "auto".
+                // Either way the run starts, forwards nothing, and says so
+                // here rather than turning every heard frame into a skip line.
+                let why = match cfg.mc_relay.path_hash.as_deref() {
+                    None => "no MeshCore identity to stamp with".to_string(),
+                    Some(raw) => format!("path_hash {raw:?} reads as neither hex nor \"auto\""),
+                };
+                println!(
+                    "mc relay DORMANT (on by default): {why} — frames are heard and \
+                     decoded, never repeated; generate an identity on /identities and \
+                     this run restarts with the relay armed"
+                );
             }
-            None => "unset — forwarding stays off".to_string(),
-        };
-        println!(
-            "mc relay ENABLED (max_hops={}, adverts={}, same_slot={}, path_hash={}): {targets} forward target(s){}",
-            cfg.mc_relay.max_hops,
-            cfg.mc_relay.adverts,
-            cfg.mc_relay.same_slot,
-            hash,
-            if targets == 0 {
-                " — needs a second meshcore slot or [mc_relay] same_slot = true"
-            } else {
-                ""
-            }
-        );
+        }
     } else if plan.iter().any(|s| s.protocol == "meshcore") {
         // The disabled case has to say as much, in the same words at the same
         // place: a bench whose MeshCore traffic is decoded but never repeated is
@@ -1788,17 +1807,22 @@ pub fn relay_run_view(
         // two it is. Silence here is what made "MeshCore stopped working"
         // unanswerable from the log alone. With per-slot switches "off" has two
         // answers, and the line says which one this run is in.
-        let why = if cfg.mc_relay.enabled {
+        let why = if cfg.mc_relay.relay_enabled() {
             "every MeshCore slot sets relay = false"
         } else {
             "[mc_relay] enabled = false and no MeshCore slot sets relay = true"
         };
         println!("mc relay off ({why}): MeshCore frames are heard and decoded, never repeated");
     } else {
-        println!(
-            "mc relay off ([mc_relay] enabled = false): MeshCore frames are heard and \
-             decoded, never repeated"
-        );
+        // No MeshCore air in the plan at all: nothing can be repeated whatever
+        // the table says, and with the key absent "enabled = false" would be a
+        // claim about a file that never made it.
+        let why = if cfg.mc_relay.enabled == Some(false) {
+            "[mc_relay] enabled = false"
+        } else {
+            "the scan plan has no MeshCore slot"
+        };
+        println!("mc relay off ({why}): MeshCore frames are heard and decoded, never repeated");
     }
     // A monitor run cannot repeat anything on either airframe, and the one run
     // that needs to be told this loudly is the one where someone is watching for
@@ -1815,7 +1839,7 @@ pub fn relay_run_view(
     // MeshCore air in it at all: `[mc_relay] enabled` then describes a relay with
     // no egress, and only the plan can say so.
     if !monitor
-        && cfg.mc_relay.enabled
+        && cfg.mc_relay.relay_enabled()
         && !plan.iter().any(|s| s.protocol == "meshcore")
         && !cfg.mc_channels.is_empty()
     {
@@ -6846,8 +6870,12 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     let Some(own) = run.own_path_hash else {
         // Without our own hash there is nothing to stamp the copy with, and a
         // verbatim copy is the one thing that *causes* storms: every repeater
-        // that hears it sees a fresh zero-path flood. Refuse instead.
-        skip("path_hash unset (a copy must carry our hash)", run);
+        // that hears it sees a fresh zero-path flood. Refuse — silently: after
+        // `Config::validate` this arm is only reachable by a **dormant** run
+        // (relaying on by default, no MeshCore identity yet — or a path_hash
+        // that reads as neither), which the startup banner already declared, so
+        // a busy air would otherwise turn every heard flood into a refusal line
+        // for a relay that was never armed.
         return;
     };
     // Upstream's switch on payload type comes before any routing decision:
@@ -9262,6 +9290,219 @@ path = "{state_s}"
             .expect("the scan loop")
             .expect("the scan loop ran cleanly to the stop request");
         let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
+    }
+
+    /// Relaying is **on by default** (operator ask, 2026-12-20): a file with no
+    /// `[mc_relay]` table at all — the exact shape pi-directional shipped — is
+    /// a repeater out of the box, as long as a MeshCore identity exists to
+    /// resolve the stamp from. The table's keys are absent, so `enabled` reads
+    /// as on, `same_slot` reads as the single-radio shape, and the absent
+    /// `path_hash` reads as "auto"; the copy must leave stamped with the
+    /// identity's own prefix, byte for byte.
+    ///
+    /// Under the old bool default this run relayed nothing (absent meant off),
+    /// which is the regression the test exists to pin.
+    #[test]
+    fn mc_relay_defaults_to_on_and_repeats_with_an_identity() {
+        let dir = std::env::temp_dir();
+        let tag = "rr-default-on";
+        let key = dir.join(format!("{tag}.key"));
+        let state = dir.join(format!("{tag}.json"));
+        let state_s = state.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
+        // A seed we know, so the expected stamp is known before the run starts.
+        std::fs::write(
+            &key,
+            rustmesh_meshcore::identity::format_seed_file(&[13u8; 32], "sim"),
+        )
+        .expect("write the identity");
+        let key_s = key.to_string_lossy().into_owned();
+        let (keys, _created) = advertise::load_or_create_keys(&key).expect("load the identity");
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-default-on"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+dwell_ms = 5000
+
+[relay]
+backoff_ms = 0
+
+[mc_advertise]
+enabled = true
+name = "default on bench"
+type = "repeater"
+interval_s = 7200
+key = "{key_s}"
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        // The file asks for nothing explicitly — and still relays.
+        assert_eq!(cfg.mc_relay.enabled, None, "the key is absent");
+        assert!(cfg.mc_relay.relay_enabled(), "absent means on");
+        assert!(
+            cfg.mc_relay.same_slot,
+            "the single-radio shape is the default"
+        );
+        assert!(
+            cfg.mc_relay.path_hash_is_auto(),
+            "an absent key reads as auto"
+        );
+        assert!(cfg.any_mc_slot_relaying());
+        assert!(!cfg.mc_relay_explicitly_asked());
+
+        let air = rustmesh_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+
+        // The advert first: it proves the identity loaded, and waiting it out
+        // keeps the injected frame from landing while the board is deaf in TX.
+        let advert = until(&mut || {
+            air.aired(0).iter().any(|f| {
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_ADVERT)
+            })
+        });
+        assert!(advert, "the run put no advert on the air");
+        assert!(
+            until(&mut || air.is_rx(0)),
+            "the simulated board never settled into RX"
+        );
+
+        let secret: Vec<u8> = (0..16u8).collect();
+        let payload = rustmesh_meshcore::channel::build_group_txt(&secret, "peer", "default on", 0);
+        let frame = rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_GRP_TXT, &payload);
+        assert!(air.inject_as(0, &frame, MC_AIRFRAME), "node 0 is not open");
+
+        assert!(
+            until(|| !grp_copies(&air, 0).is_empty()),
+            "the default-on run repeated nothing (aired {})",
+            air.aired(0).len()
+        );
+        let got = grp_copies(&air, 0);
+        assert_eq!(got.len(), 1, "exactly one copy, not a burst");
+        let want = rustmesh_meshcore::relay::forward_for_relay(&frame, &keys.path_hash())
+            .expect("the fixture is forwardable");
+        assert_eq!(
+            got[0], want,
+            "the default-on run's copy is the frame a repeater builds, byte for byte"
+        );
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop ran cleanly to the stop request");
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
+    }
+
+    /// The other half of the default: a box with **no** MeshCore identity starts
+    /// and stays **dormant** — the frame is heard (the hear proves the board was
+    /// not deaf) and nothing is repeated, silently: the startup banner is the
+    /// witness, and a busy air must not turn every heard flood into a skip line.
+    /// Generating the identity later (the /identities wizard) is what arms it —
+    /// that write's own restart is the mechanism, pinned at the config level by
+    /// `mc_relay_defaults_to_on_and_goes_dormant_without_an_identity`.
+    #[test]
+    fn mc_relay_defaults_to_on_but_stays_dormant_without_an_identity() {
+        let dir = std::env::temp_dir();
+        let tag = "rr-default-dormant";
+        let state = dir.join(format!("{tag}.json"));
+        let state_s = state.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&state);
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-default-dormant"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+dwell_ms = 5000
+
+[relay]
+backoff_ms = 0
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        // The fresh-box contract: relaying is asked for by default, no stamp
+        // resolves, and the run starts anyway. A refusal here would be
+        // chicken-and-egg with the identity wizard.
+        cfg.validate().expect("dormant is never a refusal");
+        assert!(cfg.any_mc_slot_relaying());
+        assert!(!cfg.mc_advert_armed());
+
+        let air = rustmesh_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        assert!(
+            until(&mut || air.is_rx(0)),
+            "the simulated board never settled into RX"
+        );
+
+        let secret: Vec<u8> = (0..16u8).collect();
+        let payload = rustmesh_meshcore::channel::build_group_txt(&secret, "peer", "dormant", 0);
+        let frame = rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_GRP_TXT, &payload);
+        assert!(air.inject_as(0, &frame, MC_AIRFRAME), "node 0 is not open");
+
+        // Heard first — the hear is what makes "nothing went out" evidence.
+        assert!(
+            until(&mut || air.rx_count(0) >= 1),
+            "the board never heard the injected frame"
+        );
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            grp_copies(&air, 0).is_empty(),
+            "the dormant run repeated anyway (aired {})",
+            air.aired(0).len()
+        );
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop ran cleanly to the stop request");
         let _ = std::fs::remove_file(&state);
     }
 

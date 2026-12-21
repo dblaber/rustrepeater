@@ -453,8 +453,11 @@ export function SlotsPage() {
   const planRole = data?.effective?.role ?? null;
   // The plan-wide MeshCore switch the per-slot select falls back to, so its
   // "default" option can name what it means on this file (operator ask,
-  // 2026-12-20: the relay switch belongs to the slot, not the table).
-  const mcRelayDefault = data?.effective?.mc_relay?.enabled === true;
+  // 2026-12-20: the relay switch belongs to the slot, not the table). The
+  // table's key is three-state: absent (`null`) means relaying is **on by
+  // default**, so only an explicit `false` makes the inherited state off.
+  const mcRelayEnabled = data?.effective?.mc_relay?.enabled;
+  const mcRelayDefault = mcRelayEnabled === true || mcRelayEnabled === null;
   const isPendingRestart = matchesRunning === false;
 
   const fileSnapshotCurrent = useMemo(() => {

@@ -63,7 +63,8 @@ pub struct Config {
     /// MeshCore group channels to decrypt in monitor output (RX only).
     #[serde(default)]
     pub mc_channels: Vec<McChannel>,
-    /// MeshCore flood forwarding (opt-IN; off by default — see `McRelay`).
+    /// MeshCore flood forwarding (ON by default; the key is three-state — see
+    /// `McRelay`).
     #[serde(default)]
     pub mc_relay: McRelay,
     /// Originate signed MeshCore adverts (opt-IN; off by default — see
@@ -1748,7 +1749,23 @@ pub struct McChannel {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McRelay {
-    pub enabled: bool,
+    /// Whether MeshCore flood relaying is armed. Three states, and the absent
+    /// one is the common case:
+    ///
+    /// - **Key absent (the default): relaying is ON.** A slot that names no
+    ///   `relay` inherits this, and the run arms the relay whenever a stamp can
+    ///   resolve — explicit `path_hash` bytes, or `"auto"` *or the key absent*
+    ///   with a MeshCore identity armed (`Config::mc_advert_armed`, the same
+    ///   question [`Config::validate`] asks). With no identity yet the relay is
+    ///   **dormant**: the daemon starts as usual and one banner line says so,
+    ///   so the `/identities` wizard can create the identity — and that write's
+    ///   own restart arms the relay. This is the shape every stock MeshCore
+    ///   repeater has: a node that repeats by default, attributable by its own
+    ///   stamp.
+    /// - `true`: armed; the stamp must resolve or [`Config::validate`] refuses,
+    ///   because a copy without our hash reads as a fresh zero-hop flood.
+    /// - `false`: off; a slot can still opt in with its own `relay = true`.
+    pub enabled: Option<bool>,
     /// Optional tightening: refuse to forward once a frame's flood path already
     /// carries this many stamps.
     ///
@@ -1769,15 +1786,16 @@ pub struct McRelay {
     pub adverts: bool,
     /// Forward back out the very slot the frame was heard on.
     ///
-    /// Off by default, because "transmit on the air I am listening to" is the
-    /// classic storm shape and has to be asked for. It is also the only shape a
-    /// MeshCore repeater actually has: those are single-radio devices, so a
-    /// bench with one MeshCore air cannot forward at all without this
-    /// ([`Config::mc_egress_slots`]). It is safe for the same reason the stamp
-    /// exists — the copy carries our `path_hash`, so `flood_would_loop` refuses
-    /// any frame that already has it, and the ingress frame's packet hash is
-    /// recorded the moment we hear it, so our own copy comes back as `mc dup`
-    /// instead of a second transmit.
+    /// **On by default.** A MeshCore repeater is a single-radio device — this is
+    /// the only shape it actually has, and a plan with one MeshCore slot has
+    /// nowhere else to send ([`Config::mc_egress_slots`]) — and it is safe for
+    /// the same reason the stamp exists: the copy carries our `path_hash`, so
+    /// `flood_would_loop` refuses any frame that already has it, and the
+    /// ingress frame's packet hash is recorded the moment we hear it, so our own
+    /// copy comes back as `mc dup` instead of a second transmit. A plan with
+    /// more than one MeshCore slot pays one extra transmit per relayed frame
+    /// (the ingress slot joins the egress list); set this to `false` to forward
+    /// only to the *other* slots.
     pub same_slot: bool,
     /// Our MeshCore path hash (hex, e.g. `"0xA7C3F1"`, or `"auto"`), used both
     /// for the loop-guard and to stamp the copy we transmit. **Required** when
@@ -1839,10 +1857,10 @@ pub struct McRelay {
 impl Default for McRelay {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: None,
             max_hops: 64,
             adverts: false,
-            same_slot: false,
+            same_slot: true,
             path_hash: None,
             forward_delay_ms: None,
             contention: false,
@@ -1885,14 +1903,32 @@ impl McRelay {
     /// Whether [`Self::path_hash`] asks for the `[mc_advertise]` identity
     /// instead of naming bytes. Checked before [`Self::parsed_path_hash`]
     /// because "auto" is not hex and so parses as `None`.
+    ///
+    /// A *default-on* run — the `enabled` key absent — treats an absent
+    /// `path_hash` as `"auto"`: a fresh box has no identity yet, and once
+    /// [`Config::mc_advert_armed`] one exists its write's own restart arms the
+    /// relay without the operator naming a stamp. An explicit `enabled =
+    /// true` does **not** get this treatment — its refusal names the fix
+    /// (`path_hash = "auto"` or bytes), which is the point of the explicit
+    /// state.
     pub fn path_hash_is_auto(&self) -> bool {
-        matches!(
+        if matches!(
             self.path_hash
                 .as_deref()
                 .map(str::trim)
                 .map(|s| s.to_ascii_lowercase()),
             Some(ref s) if s == "auto" || s == "identity" || s == "node_id" || s == "node-id"
-        )
+        ) {
+            return true;
+        }
+        self.path_hash.is_none() && self.enabled.is_none()
+    }
+
+    /// Whether relaying is armed from the table alone — the slot-independent
+    /// half of [`Config::any_mc_slot_relaying`]: an absent key is on, `true`
+    /// is on, `false` is off (a slot can still opt in with its own `relay`).
+    pub fn relay_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
     }
 
     /// Parsed [`Self::path_hash`]; `None` when unset, `"auto"`, or malformed.
@@ -2557,14 +2593,14 @@ pub struct Slot {
     #[serde(default)]
     pub identity: Option<String>,
     /// Whether frames heard on **this slot's air** are forwarded, overriding
-    /// `[mc_relay] enabled` for this slot alone — the relay switch belongs to
+    /// the plan-wide default for this slot alone — the relay switch belongs to
     /// the air it repeats on, so a two-MeshCore-air bench can forward one and
     /// only listen on the other (operator ask, 2026-12-20). **A Meshtastic
     /// slot ignores it**: Meshtastic forwarding is governed by `[relay] role`
     /// (including `client_mute`), so the key stays in the file and warns at
     /// startup rather than being silently erased — the same rule `role` follows
-    /// on a MeshCore slot. Unset means `[mc_relay] enabled`, so single-air
-    /// configs are unchanged.
+    /// on a MeshCore slot. Unset means the inherited default: relaying is **on
+    /// by default** unless `[mc_relay] enabled = false`.
     #[serde(default)]
     pub relay: Option<bool>,
 }
@@ -2882,9 +2918,10 @@ impl Slot {
     }
 
     /// Whether this slot forwards MeshCore frames: its own `relay` when it
-    /// names one, else the plan-wide `[mc_relay] enabled` default.
+    /// names one, else the plan-wide inherited default
+    /// ([`McRelay::relay_enabled`] — on unless the table says otherwise).
     pub fn mc_relays(&self, cfg: &Config) -> bool {
-        self.relay.unwrap_or(cfg.mc_relay.enabled)
+        self.relay.unwrap_or(cfg.mc_relay.relay_enabled())
     }
 
     /// The resolved MeshCore-forward state a view should print, and whether it
@@ -3546,6 +3583,19 @@ impl Config {
             .iter()
             .filter(|s| s.protocol == "meshcore")
             .any(|s| s.mc_relays(self))
+    }
+
+    /// Whether the file **explicitly** asks for relaying somewhere: the table
+    /// says `enabled = true`, or a MeshCore slot's own `relay` key says `true`.
+    /// The on-by-default state (both keys absent) is not an explicit ask — that
+    /// is the fresh-box state a MeshCore identity may not exist for yet, and
+    /// [`Config::validate`] lets it start dormant rather than refusing.
+    pub fn mc_relay_explicitly_asked(&self) -> bool {
+        self.mc_relay.enabled == Some(true)
+            || self
+                .scan_plan()
+                .iter()
+                .any(|s| s.protocol == "meshcore" && s.relay == Some(true))
     }
 
     /// The first entity of a kind, or `None` when the file declares no such
@@ -4656,16 +4706,30 @@ impl Config {
             }
         }
         if self.any_mc_slot_relaying() && self.mc_relay.parsed_path_hash().is_none() {
-            if self.mc_relay.path_hash_is_auto() {
-                anyhow::ensure!(
-                    self.mc_advert_armed(),
+            // No stamp resolves from the table alone. Whether that is a
+            // refusal or dormancy depends on who asked for relaying:
+            //
+            // - **Explicitly** (`enabled = true`, or a slot's `relay =
+            //   true`): refused. The operator asked, and a copy without
+            //   our hash reads as a fresh zero-hop flood — the storm
+            //   shape this section exists to avoid.
+            // - **On by default** (both keys absent): the fresh-box
+            //   state. A MeshCore identity may not exist yet — the
+            //   /identities wizard creates it after the first start —
+            //   so refusing here would be chicken-and-egg with the UI
+            //   the relay's own stamp comes from. The run starts, the
+            //   relay is dormant (the startup banner says so), and the
+            //   identity write's own restart arms it.
+            let auto = self.mc_relay.path_hash_is_auto();
+            if auto && !self.mc_advert_armed() && self.mc_relay_explicitly_asked() {
+                anyhow::bail!(
                     "[mc_relay] path_hash = \"auto\" takes our flood-path hash from the \
                      MeshCore advert identity (its public-key prefix, i.e. our node id, \
                      which is what a MeshCore repeater actually stamps), but no MeshCore \
                      advert is on — enable [mc_advertise] or an [[identities]] \
                      mc_advertise row, or name the bytes explicitly"
                 );
-            } else {
+            } else if !auto && self.mc_relay_explicitly_asked() {
                 anyhow::bail!(
                     "MeshCore relaying is armed (by [mc_relay] or by a slot's relay key) \
                      but path_hash is unset or malformed (want \"auto\", or hex like \
@@ -5349,8 +5413,72 @@ path_hash = "0xa7c3f1"
 "#,
         );
         assert_eq!(cfg.mc_relay.parsed_path_hash(), Some([0xA7, 0xC3, 0xF1]));
-        // Still off by default.
-        assert!(!parse("").mc_relay.enabled);
+        // The key absent is the on-by-default state: relaying is asked for,
+        // and a run whose stamp cannot resolve starts dormant instead of
+        // refusing (see `mc_relay_defaults_to_on_and_goes_dormant_without_an_identity`).
+        assert!(parse("").mc_relay.relay_enabled());
+        assert_eq!(parse("").mc_relay.enabled, None);
+    }
+
+    /// Relaying is **on by default** (operator ask, 2026-12-20): a fresh box
+    /// is a repeater out of the box, but only when a stamp can resolve. With
+    /// no MeshCore identity it goes **dormant** rather than refusing — a
+    /// refusal would be chicken-and-egg with the /identities wizard that
+    /// creates the key after the first start, and that write's own restart is
+    /// what arms the relay. The explicit states keep their old semantics:
+    /// `true` demands a resolvable stamp (a refusal that names the fix),
+    /// `false` is off and gets no auto treatment.
+    #[test]
+    fn mc_relay_defaults_to_on_and_goes_dormant_without_an_identity() {
+        let mc = "[[slots]]\nname = \"mc-a\"\nprotocol = \"meshcore\"\nfreq_hz = 910525000\nbw_khz = 62\nsf = 7\ncr = 5\n";
+        // The deployed shape (pi-directional, 2026-12-20): a MeshCore slot, an
+        // `[[identities]]` row, and no `[mc_relay]` table at all.
+        let row = "[[identities]]\nid = \"mc_advertise-2\"\nkind = \"mc_advertise\"\nenabled = true\ninterval_s = 169200\nname = \"bench directional\"\n";
+
+        // No table, no identity: relaying is asked for (the default), the
+        // absent key reads as "auto", and with nothing to derive from the run
+        // starts dormant — `parse` validates, so reaching here is the proof.
+        let dormant = parse(mc);
+        assert!(dormant.any_mc_slot_relaying(), "the default is on");
+        assert!(!dormant.mc_relay_explicitly_asked());
+        assert!(dormant.mc_relay.path_hash_is_auto(), "absent key = auto");
+
+        // Same file plus an identity: the absent key resolves from it.
+        let armed = parse(&format!("{mc}{row}"));
+        assert!(armed.mc_advert_armed());
+        assert!(armed.validate().is_ok());
+
+        // Explicit `true` with no stamp: still a refusal, and it names the fix.
+        let explicit: Config = toml::from_str(&format!(
+            "[radio]\nbackend = \"ch341\"\n[slot]\nname = \"mt\"\nprotocol = \"meshtastic\"\n\
+             freq_hz = 906875000\nbw_khz = 250\nsf = 11\ncr = 5\n{mc}[mc_relay]\nenabled = true\n"
+        ))
+        .expect("parses");
+        let err = explicit.validate().unwrap_err();
+        assert!(err.to_string().contains("path_hash"), "{err}");
+
+        // Explicit `true` + "auto" + an identity: armed, as before.
+        let explicit_auto = parse(&format!(
+            "{mc}[mc_relay]\nenabled = true\npath_hash = \"auto\"\n{row}"
+        ));
+        assert!(explicit_auto.mc_relay_explicitly_asked());
+
+        // Explicit `false` stays off — and the default treatment does not leak
+        // into it: an explicit off is not "auto", so a slot opting in over it
+        // still has to name a stamp.
+        let off = parse(&format!("{mc}[mc_relay]\nenabled = false\n"));
+        assert!(!off.any_mc_slot_relaying());
+        assert!(!off.mc_relay.path_hash_is_auto());
+        let opt_over_off: Config = toml::from_str(&format!(
+            "[radio]\nbackend = \"ch341\"\n[slot]\nname = \"mt\"\nprotocol = \"meshtastic\"\n\
+             freq_hz = 906875000\nbw_khz = 250\nsf = 11\ncr = 5\n{mc}relay = true\n\
+             [mc_relay]\nenabled = false\n"
+        ))
+        .expect("parses");
+        assert!(
+            opt_over_off.validate().is_err(),
+            "a slot over an explicit off still needs a stamp"
+        );
     }
 
     /// The relay switch belongs to the slot (operator ask, 2026-12-20): a
@@ -5783,15 +5911,16 @@ path_hash = "0xa7c3f1"
         let one = load(MC_ONE);
         assert_eq!(
             one.mc_egress_slots(0),
-            Vec::<usize>::new(),
-            "one MeshCore air has nowhere to forward by default"
+            vec![0],
+            "the single-radio shape is the default: a repeater floods back the \
+             air it heard (operator ask, 2026-12-20 — relay on by default)"
         );
         // `MC_ONE` ends inside `[mc_relay]`, so this lands in that table.
-        let one = load(&format!("{MC_ONE}same_slot = true\n"));
+        let no_same = load(&format!("{MC_ONE}same_slot = false\n"));
         assert_eq!(
-            one.mc_egress_slots(0),
-            vec![0],
-            "same_slot hands the repeater its own air back"
+            no_same.mc_egress_slots(0),
+            Vec::<usize>::new(),
+            "same_slot = false leaves one MeshCore air with nowhere to forward"
         );
 
         // With a second MeshCore air the other slot is the target either way,
@@ -5815,16 +5944,19 @@ cr = 5
 enabled = true
 path_hash = "0xa7c3f1"
 "#;
-        assert_eq!(parse(MC_TWO).mc_egress_slots(1), vec![2]);
+        // same_slot now defaults to true, so the default plan hands a MeshCore
+        // ingress its own air back plus every other MeshCore air; an explicit
+        // `false` forwards only to the others.
+        assert_eq!(parse(MC_TWO).mc_egress_slots(1), vec![1, 2]);
         assert_eq!(
             parse(MC_TWO).mc_egress_slots(0),
             vec![1, 2],
             "BASE's slot is Meshtastic, so it is never its own MeshCore egress"
         );
-        let both = parse(&format!("{MC_TWO}same_slot = true\n"));
-        assert_eq!(both.mc_egress_slots(1), vec![1, 2]);
+        let no_same = parse(&format!("{MC_TWO}same_slot = false\n"));
+        assert_eq!(no_same.mc_egress_slots(1), vec![2]);
         assert_eq!(
-            both.mc_egress_slots(0),
+            no_same.mc_egress_slots(0),
             vec![1, 2],
             "same_slot only ever re-adds a MeshCore ingress"
         );
@@ -5857,23 +5989,26 @@ enabled = true
 path_hash = "0xa7c3f1"
 "#;
         // BASE's Meshtastic slot is index 0, so these two are 1 and 2.
-        let off = parse(MC_SF_SCAN);
-        assert_eq!(
-            off.mc_egress_slots(1),
-            Vec::<usize>::new(),
-            "SF11 on the same frequency cannot carry an SF7 frame"
-        );
-        assert_eq!(off.mc_egress_slots(2), Vec::<usize>::new());
-        // A Meshtastic ingress may still be MeshCore's egress: different air.
-        assert_eq!(off.mc_egress_slots(0), vec![1, 2]);
-
-        let on = parse(&format!("{MC_SF_SCAN}same_slot = true\n"));
+        // `same_slot` now defaults to true: each preset forwards on the air it
+        // heard, and never on the same-frequency other-SF sibling.
+        let on = parse(MC_SF_SCAN);
         assert_eq!(
             on.mc_egress_slots(1),
             vec![1],
-            "and with same_slot the copy leaves by exactly the preset it arrived on"
+            "SF11 on the same frequency cannot carry an SF7 frame"
         );
         assert_eq!(on.mc_egress_slots(2), vec![2]);
+        // A Meshtastic ingress may still be MeshCore's egress: different air.
+        assert_eq!(on.mc_egress_slots(0), vec![1, 2]);
+
+        let off = parse(&format!("{MC_SF_SCAN}same_slot = false\n"));
+        assert_eq!(
+            off.mc_egress_slots(1),
+            Vec::<usize>::new(),
+            "and with same_slot = false an SF7 frame has nowhere to go"
+        );
+        assert_eq!(off.mc_egress_slots(2), Vec::<usize>::new());
+        assert_eq!(off.mc_egress_slots(0), vec![1, 2]);
     }
 
     /// One simulated board, on a short-airtime slot so a harness stays fast.
