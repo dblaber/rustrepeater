@@ -180,7 +180,7 @@ clone_or_create_branch() { # $1=url $2=dest $3=branch
 
 say "A: generating the library tree from the branch (this runs cargo test in it)"
 python3 tools/make-libs-tree.py "$WORK/src" "$WORK/a-gen" \
-    || die "the library tree failed its own tests on this branch — fix the branch, not the publisher"
+    || die "the library tree generator refused this branch — a failing test, or a tree shape the generators do not know (a branch cut from an old main); fix the branch, not the publisher"
 
 clone_or_create_branch "$LIBS_URL" "$WORK/a-pub" "$BRANCH"
 rsync -a --delete --exclude .git --exclude target --exclude node_modules \

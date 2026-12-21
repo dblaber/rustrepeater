@@ -742,11 +742,18 @@ public branch that answers to nothing; prune both when the merge lands.
 **What is proven and what is not** (the honesty rule): the generator's branch
 mode is exercised offline — a tree generated against a placeholder URL with
 its manifest, both Dockerfiles and the install lines inspected, and the
-workflow's `plan` job checked by hand against five ref shapes. The first real
-branch push has not happened yet: the GitLab side of it runs the same
-`tools/ci.sh` main does, but the GitHub side — the mirrored branch, the
-`dev-<branch>` image — waits on the mirror-row click above. Until a branch
-has been synced for real, no image claim for it is made anywhere.
+workflow's `plan` job checked by hand against five ref shapes; and
+`tools/sync-branch.sh` itself was rehearsed end to end in `--dry-run`
+against a temporary branch — the worktree, the generation, the clone, the
+diff it would push, and the library-side-first skip all behaved (2026-12-21).
+What that rehearsal could not prove, because it pushes nothing: the real
+pushes, and the application tree's `Cargo.lock` resolving the library
+branch — which by construction needs the branch to exist on the published
+side first. The first real branch push has not happened yet: the GitLab side
+of it runs the same `tools/ci.sh` main does, but the GitHub side — the
+mirrored branch, the `dev-<branch>` image — waits on the mirror-row click
+above. Until a branch has been synced for real, no image claim for it is
+made anywhere.
 
 ## What the first publication measured (2026-12-14)
 
