@@ -2670,6 +2670,45 @@ pub fn identity_label(kind: &str) -> Option<&'static str> {
         .map(|(_, label, _)| *label)
 }
 
+/// The seed file a **declared** entity of `kind`/`id` derives when it names no
+/// explicit key — the derivation [`IdentityEntity::key_path`] runs, available before
+/// the entity exists. The identities route names new rows with it, and it must
+/// be able to ask which ids' seeds are already taken: a removed row leaves its
+/// key on disk (a key outlives its row), so an auto-named row landing on that
+/// orphan would have `generate` adopt the very identity the operator removed —
+/// same node id, same colliding first byte (fadeface, 2026-12-21). `None` for
+/// a kind with no key of its own (`position`).
+pub fn derived_key_path(
+    kind: &str,
+    id: &str,
+    state_path: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let (legacy_name, prefix, default_path) = match kind {
+        "mc_advertise" => (
+            "mc-identity.key",
+            "mc-identity",
+            rustmesh_meshcore::identity::default_key_path(),
+        ),
+        "nodeinfo" => (
+            "mt-identity.key",
+            "mt-identity",
+            rustmesh_meshtastic::identity::default_key_path(),
+        ),
+        _ => return None,
+    };
+    let file_name = if id == kind {
+        legacy_name.to_string()
+    } else {
+        format!("{prefix}-{id}.key")
+    };
+    let mut path = match state_path {
+        Some(p) => std::path::PathBuf::from(p),
+        None => default_path.unwrap_or_else(|| std::path::PathBuf::from(legacy_name)),
+    };
+    path.set_file_name(file_name);
+    Some(path)
+}
+
 /// A **named identity entity**: one scheduled broadcast identity, declared as a
 /// `[[identities]]` row. This is the many-identity shape — a radio may carry
 /// several adverts, several nodeinfos and (at most one) a fixed position, each
@@ -2776,30 +2815,7 @@ impl IdentityEntity {
         if let Some(k) = self.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             return Some(expand_home(k));
         }
-        let (legacy_name, prefix, default_path) = match self.kind.as_str() {
-            "mc_advertise" => (
-                "mc-identity.key",
-                "mc-identity",
-                rustmesh_meshcore::identity::default_key_path(),
-            ),
-            "nodeinfo" => (
-                "mt-identity.key",
-                "mt-identity",
-                rustmesh_meshtastic::identity::default_key_path(),
-            ),
-            _ => return None,
-        };
-        let file_name = if self.id == self.kind {
-            legacy_name.to_string()
-        } else {
-            format!("{prefix}-{}.key", self.id)
-        };
-        let mut path = match state_path {
-            Some(p) => std::path::PathBuf::from(p),
-            None => default_path.unwrap_or_else(|| std::path::PathBuf::from(legacy_name)),
-        };
-        path.set_file_name(file_name);
-        Some(path)
+        derived_key_path(&self.kind, &self.id, state_path)
     }
 
     /// `User.long_name` after the `[device] name` default and firmware's cap —

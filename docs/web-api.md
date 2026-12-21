@@ -1366,9 +1366,15 @@ which is why it writes `enabled = false` rather than deleting a block.
   (MeshCore only), the `key_path`, and `created`. The key is made **after** the
   candidate validates and **before** the file moves, so an existing key that does
   not parse is a 400 with the daemon's reason and neither file moves; an existing
-  valid key is adopted with `created: false`. A MeshCore advert needs a `name`
-  (refused before a key exists); a nodeinfo needs none — `[device] name` and its
-  first four bytes stand in. A position is refused outright: it has no identity.
+  valid key is adopted with `created: false` — and an answer that adopted says so
+  in `warnings`, because a reused seed is not a new identity. An auto-named row
+  (`id` absent) never lands on an orphaned seed: ids whose derived key file
+  already exists are skipped, so remove→generate mints a **fresh** identity
+  instead of re-adopting the removed row's — the trap that once answered a
+  regenerate with the same node id the remove was meant to escape. A MeshCore
+  advert needs a `name` (refused before a key exists); a nodeinfo needs none —
+  `[device] name` and its first four bytes stand in. A position is refused
+  outright: it has no identity.
 * **Entity rows carry the key's public facts.** `GET /api/config/effective`'s
   `identities` rows answer `node_id` and `public_key` read-only whenever the
   entity's key file exists — a GET never creates a key, never serves the seed,
@@ -1381,14 +1387,15 @@ which is why it writes `enabled = false` rather than deleting a block.
 * **An id that names a built-in identity is refused.** `mc_advertise`, `nodeinfo`
   and `position` are ids in this API (they address the tables), so a declared row
   that took one would be indistinguishable from the block beside it.
-* **The stamp is the one refusal this shape keeps.** `[mc_relay] path_hash =
-  "auto"` takes our flood-path byte from the MeshCore advert's key prefix, so it is
-  armed by *any* enabled advert — the table's or a row's. Disabling or removing one
-  while another stays enabled is allowed; the write that would leave **none** is a
-  400 naming `path_hash`, because a forwarded copy no peer can attribute to a node
-  is a storm with no source. Before this rule was per-entity, a file whose MeshCore
-  identity was a declared row refused to load at all — and since every identity
-  write revalidates the whole file, add and remove both answered that refusal.
+* **The stamp goes dormant, it is not refused.** `[mc_relay] path_hash = "auto"`
+  takes our flood-path byte from the MeshCore advert's key prefix, so it needs an
+  enabled advert **a slot carries** — the table's or a row's. Disabling, removing
+  or leaving unassigned the one that stamps is allowed: the write answers a
+  `warnings` line saying the relay is dormant (frames are heard and decoded, never
+  repeated), and the run starts the same way. A `path_hash` that is neither
+  `"auto"` nor valid hex is still a 400. Before the dormancy semantics this very
+  state was a refusal, and since every identity write revalidates the whole file,
+  removing the MeshCore identity answered `Not saved`.
 
 * **`enable` and `disable` write `enabled` and nothing else.** A body that also
   retunes the interval or moves the identity key while switching the schedule off is
