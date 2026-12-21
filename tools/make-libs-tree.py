@@ -27,7 +27,7 @@ import subprocess
 import sys
 import tomllib
 
-from puburl import LIBS_MIRROR, LIBS_TAG, LIBS_URL
+from puburl import LIBS_MIRROR, LIBS_RELEASE_TAG, LIBS_URL
 
 # How far into a file the token scan reads: far above every source file here, and
 # a file past it is named on the way out rather than passed over silently.
@@ -121,8 +121,9 @@ def main() -> int:
     ap.add_argument("--mirror", default=LIBS_MIRROR,
                     help="the read-only mirror this repository is pushed to "
                          "(default: %(default)s)")
-    ap.add_argument("--tag", default=LIBS_TAG,
-                    help="the tag the README's install lines name (default: %(default)s)")
+    ap.add_argument("--tag", default=LIBS_RELEASE_TAG,
+                    help="the tag the README's install lines name — a *released* "
+                         "one, never the floating dev pin (default: %(default)s)")
     args = ap.parse_args()
 
     src = pathlib.Path(args.src).resolve()

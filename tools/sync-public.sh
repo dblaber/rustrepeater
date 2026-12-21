@@ -11,13 +11,15 @@
 #
 #   * a tree whose generated content already matches what is published is
 #     skipped, and its tag is not moved;
-#   * a library tree that moved takes its tag with it, and the application tree
-#     is regenerated afterwards, because the app's Cargo.lock pins the tag's
-#     commit — the order in docs/publishing.md, not a preference. The tag is
-#     **lightweight**, so primary and mirror can hold the exact same ref, and
-#     after a move the GitHub mirror's tag ref is aligned through `gh` — the
-#     mirror cannot force-update an existing tag while "keep divergent refs"
-#     is on, and a moved tag it has never seen is rejected there;
+#   * a library tree that moved takes the floating **dev** tag with it (never a
+#     released `v*` tag — those are immutable, cut by tools/release.sh), and
+#     the application tree is regenerated afterwards, because the app's
+#     Cargo.lock pins the tag's commit — the order in docs/publishing.md, not
+#     a preference. The tag is **lightweight**, so primary and mirror can hold
+#     the exact same ref, and after a move the GitHub mirror's tag ref is
+#     aligned through `gh` — the mirror cannot force-update an existing tag
+#     while "keep divergent refs" is on, and a moved tag it has never seen is
+#     rejected there;
 #   * both trees run tools/scan-clean.sh and tools/ci.sh in their clone before
 #     anything is pushed; a failed gate stops that tree's push and leaves the
 #     other alone;
@@ -122,10 +124,15 @@ if [ "$FORCE" -eq 0 ] && [ -f "$STATE/last-dev" ] \
 fi
 
 # One sync at a time: a run's ci.sh takes a quarter of an hour, and a timer
-# firing into it must not start a second.
-exec 9>"$STATE/lock"
-if ! flock -n 9; then
-    skip_quiet "another sync is already running"
+# firing into it must not start a second. RR_SYNC_LOCKED=1 says the caller
+# already holds this lock — tools/release.sh takes it and calls this script as
+# one step of a release, where a second flock on the same file would refuse the
+# run that is meant to be serialised with it.
+if [ "${RR_SYNC_LOCKED:-0}" != "1" ]; then
+    exec 9>"$STATE/lock"
+    if ! flock -n 9; then
+        skip_quiet "another sync is already running"
+    fi
 fi
 
 # ---------------------------------------------------------------- URLs (one source)
@@ -135,7 +142,7 @@ LIBS_URL=$(py puburl.LIBS_URL)
 LIBS_PUSH=$(py puburl.LIBS_PUSH)
 APP_URL=$(py puburl.APP_URL)
 APP_PUSH=$(py puburl.APP_PUSH)
-LIBS_TAG=$(py puburl.LIBS_TAG)
+LIBS_DEV_TAG=$(py puburl.LIBS_DEV_TAG)
 
 # ---------------------------------------------------------------- work directory
 
@@ -172,7 +179,7 @@ gate_and_push() {
 # so a failed alignment is a loud note, not a failed sync.
 align_mirror_tag() {
     command -v gh >/dev/null 2>&1 || {
-        say "note: gh is not installed — cannot align the mirror's $LIBS_TAG; its push will keep being rejected until the tag is aligned by hand"
+        say "note: gh is not installed — cannot align the mirror's $LIBS_DEV_TAG; its push will keep being rejected until the tag is aligned by hand"
         return 0
     }
     mirror_path=$(python3 -c "import sys; sys.path.insert(0, 'tools'); import puburl; print(puburl.LIBS_MIRROR.replace('https://github.com/', ''))")
@@ -186,13 +193,13 @@ align_mirror_tag() {
         sleep 10
     done
     if [ "$remote_main" != "$1" ]; then
-        say "note: the mirror has not carried main after 3 minutes — aligning $LIBS_TAG anyway; read the mirror row if GitHub still refuses it"
+        say "note: the mirror has not carried main after 3 minutes — aligning $LIBS_DEV_TAG anyway; read the mirror row if GitHub still refuses it"
     fi
-    if gh api -X PATCH "repos/$mirror_path/git/refs/tags/$LIBS_TAG" \
+    if gh api -X PATCH "repos/$mirror_path/git/refs/tags/$LIBS_DEV_TAG" \
             -f sha="$1" -F force=true >/dev/null 2>&1; then
-        say "mirror: $LIBS_TAG aligned on GitHub to $(printf '%.7s' "$1")"
+        say "mirror: $LIBS_DEV_TAG aligned on GitHub to $(printf '%.7s' "$1")"
     else
-        say "note: could not align $LIBS_TAG on GitHub via gh — the mirror will keep rejecting the moved tag until it is; the structural fix is the mirror row's keep-divergent-refs, off"
+        say "note: could not align $LIBS_DEV_TAG on GitHub via gh — the mirror will keep rejecting the moved tag until it is; the structural fix is the mirror row's keep-divergent-refs, off"
     fi
 }
 
@@ -206,7 +213,7 @@ refresh_clone "$WORK/a-gen" "$WORK/a-pub" "$LIBS_URL"
 
 A_MOVED=0
 if git -C "$WORK/a-pub" diff --cached --quiet; then
-    say "A: the published tree already matches — not pushing, not moving $LIBS_TAG"
+    say "A: the published tree already matches — not pushing, not moving $LIBS_DEV_TAG"
 else
     say "A: $(git -C "$WORK/a-pub" diff --cached --shortstat)"
     if [ "$DRY" -eq 1 ]; then
@@ -214,15 +221,17 @@ else
     else
         gate_and_push "$WORK/a-pub" "$LIBS_PUSH" "$SUBJECT" \
             "Regenerated from the development workspace at $HEAD_SHA."
-        # The library half moved, so its tag moves with it — lightweight, so
-        # the mirror can hold the exact same ref — and the application tree
-        # below is then regenerated against the moved tag, because its lock
-        # names the tag's commit.
+        # The library half moved, so the *floating dev tag* moves with it —
+        # lightweight, so the mirror can hold the exact same ref — and the
+        # application tree below is then regenerated against the moved tag,
+        # because its lock names the tag's commit. A released `v*` tag never
+        # moves here: those are immutable and cut only by tools/release.sh,
+        # on the operator's certification.
         A_HEAD=$(git -C "$WORK/a-pub" rev-parse HEAD)
-        git -C "$WORK/a-pub" tag -f "$LIBS_TAG"
-        git -C "$WORK/a-pub" push -q -f "$LIBS_PUSH" "$LIBS_TAG"
+        git -C "$WORK/a-pub" tag -f "$LIBS_DEV_TAG"
+        git -C "$WORK/a-pub" push -q -f "$LIBS_PUSH" "$LIBS_DEV_TAG"
         A_MOVED=1
-        say "A: pushed main and moved $LIBS_TAG to $(printf '%.7s' "$A_HEAD")"
+        say "A: pushed main and moved $LIBS_DEV_TAG to $(printf '%.7s' "$A_HEAD")"
         align_mirror_tag "$A_HEAD"
     fi
 fi

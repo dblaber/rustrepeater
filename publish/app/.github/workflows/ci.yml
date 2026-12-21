@@ -49,12 +49,14 @@ jobs:
 
   # Decides, once, what this ref publishes. This is the single source of truth
   # the three image jobs and the manifest job all read, so the rule cannot be
-  # true in one job and stale in another. A push to main publishes `latest` (the
-  # mutable tag that tracks the default branch); a push of a `v*` tag publishes
-  # the tag itself (`{{APP_REGISTRY}}:v<version>`, immutable — that is the
-  # release); a pull request or a dispatch run publishes nothing, at all, so a
-  # build never ships a tag nobody released. The empty output is what gates every
-  # push step and the whole manifest job.
+  # true in one job and stale in another. A push to main publishes `master` —
+  # the mutable tag that tracks the default branch, the development build. A
+  # push of a strict-semver `v*` tag publishes that tag **and moves `latest`
+  # onto it**: `latest` is the release tag and nothing else populates it. A
+  # pre-release tag (`v1.2.3-rc1`) publishes its own tag and leaves `latest`
+  # where the last release put it. A pull request or a dispatch run publishes
+  # nothing, at all, so a build never ships a tag nobody released. The empty
+  # output is what gates every push step and the whole manifest job.
   plan:
     name: decide what this ref publishes
     runs-on: ubuntu-latest
@@ -62,15 +64,25 @@ jobs:
       tags: ${{ steps.target.outputs.tags }}
     steps:
       - id: target
+        # The ref is read from the runner's own environment, not interpolated
+        # into the script: a tag name may carry shell metacharacters, and this
+        # step is the one that decides what every push step below ships.
         run: |
-          if [ "${{ github.event_name }}" != "push" ]; then
+          if [ "$GITHUB_EVENT_NAME" != "push" ]; then
             echo "tags=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          case "${{ github.ref }}" in
-            refs/heads/main) echo "tags=latest" >> "$GITHUB_OUTPUT" ;;
-            refs/tags/v*)   echo "tags=${{ github.ref_name }}" >> "$GITHUB_OUTPUT" ;;
-            *)             echo "tags=" >> "$GITHUB_OUTPUT" ;;
+          case "$GITHUB_REF" in
+            refs/heads/main)
+              echo "tags=master" >> "$GITHUB_OUTPUT" ;;
+            refs/tags/v*)
+              if printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+                echo "tags=$GITHUB_REF_NAME latest" >> "$GITHUB_OUTPUT"
+              else
+                echo "tags=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+              fi ;;
+            *)
+              echo "tags=" >> "$GITHUB_OUTPUT" ;;
           esac
 
   # Builds the container for each architecture, smoke-tests it, and — when this
@@ -148,7 +160,8 @@ jobs:
         # `/api/status`, and the reader of a pulled image is exactly the person who
         # cannot see the repository it came from (measured on the pi box, whose
         # container had no way to say which build it was). The release tag rides a
-        # tag push only — `latest` is a branch, not a version.
+        # tag push only — the rolling `master` tag is a branch build and names no
+        # version.
         run: |
           SHORT=$(printf '%.7s' "$GITHUB_SHA")
           TAG=""

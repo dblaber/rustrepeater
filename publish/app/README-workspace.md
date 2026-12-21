@@ -48,11 +48,13 @@ how the development workspace (every crate a member) runs them. In this tree tho
 two packages are *dependencies*, so `cargo run -p` cannot reach them and neither can
 `cargo build -p`: a dependency's binary is only put on disk by `cargo install`,
 which wants the **package** named, because a `--git` source is searched whole and
-holds two packages with binaries —
+holds two packages with binaries. The install lines name the newest **release**;
+this tree's own dependency pin (`{{LIBS_TAG}}`) equals it at a release and tracks
+the floating `dev` tag between releases —
 
 ```sh
-cargo install --git {{LIBS_URL}} --tag {{LIBS_TAG}} rustmesh-cli   --locked
-cargo install --git {{LIBS_URL}} --tag {{LIBS_TAG}} rustmesh-spike --locked
+cargo install --git {{LIBS_URL}} --tag {{LIBS_RELEASE_TAG}} rustmesh-cli   --locked
+cargo install --git {{LIBS_URL}} --tag {{LIBS_RELEASE_TAG}} rustmesh-spike --locked
 rmesh devices
 rspike
 ```

@@ -404,12 +404,14 @@ publishes its own goodbye before it disconnects, so a stopped run reads as
 
 The commands above build the image locally, for your architecture. CI also
 publishes `ghcr.io/dblaber/rustrepeater` as a multi-arch manifest list — amd64,
-arm64 and riscv64 — `latest` from a push to `main`, `v<version>` from a release
-tag. **On an SBC, pulling is the recommended path**: a native build on a
-2 GB-class Pi is slow enough to be painful, and CI publishes within minutes of
-a push to `main`, so `docker pull ghcr.io/dblaber/rustrepeater` (resolving to
-the image for your architecture) is usually the faster and equally current
-one. The container reference — the device grant, the SPI override, the seeds,
+arm64 and riscv64 — under three tags: `master` (the rolling build of `main`,
+published within minutes of every push), `latest` (the newest **release**, moved
+only when a release is certified) and `v<version>` (an immutable release).
+**On an SBC, pulling is the recommended path**: a native build on a
+2 GB-class Pi is slow enough to be painful, and CI publishes within minutes, so
+`docker pull ghcr.io/dblaber/rustrepeater:master` (resolving to the image for
+your architecture) is usually the faster and equally current one — or the same
+pull without `:master` for the last release. The container reference — the device grant, the SPI override, the seeds,
 how each architecture is built, and the GPL §6 duty a published image carries —
 is [`containerization.md`](docs/containerization.md).
 

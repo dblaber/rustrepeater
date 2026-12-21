@@ -345,19 +345,26 @@ definition of "green".
 
 **The mirror's container job also publishes the image — on a push, and only a push.**
 It builds the image and smoke-checks it (`rustrepeater --help` and `rmesh --help`)
-on every run, and then — only on a push to `main` or to a `v*` tag — pushes that
+on every run, and then — only on a push to `main`, to a `v*` tag — pushes that
 image to GitHub Container Registry, `ghcr.io/dblaber/rustrepeater`. The container
 work is now **three architectures and a manifest**, in four jobs: a `plan` job, an
 `image` matrix, and an `image-manifest` job.
 
 The `plan` job decides **once** what the ref publishes, and that decision is the
 single source of truth the other jobs read — a rule cannot be true in one job and
-stale in another. A push to `main` publishes `latest` (the mutable tag that tracks
-the default branch); a push of a `v*` tag publishes **that tag and nothing else** —
-the immutable release tag (immutable because it is cut from the one place it should
-be: `main`); a pull request or a dispatch run publishes nothing, at all, so a build
-never ships a tag nobody released. The empty output is what gates every push step
-and the whole manifest job.
+stale in another. The tag table is the release contract:
+
+| pushed ref | image tag(s) | what it means |
+| --- | --- | --- |
+| `main` | `master` | the rolling development build — moves with every push, never a release |
+| strict-semver `vX.Y.Z` | `vX.Y.Z` **and `latest`** | the release: the immutable tag, and `latest` — the tag deployed boxes pull — moves onto it |
+| pre-release `vX.Y.Z-rc1` | `vX.Y.Z-rc1` only | publishes its own tag; `latest` stays where the last release put it |
+| a pull request / a dispatch run | nothing | a build never ships a tag nobody pushed |
+
+`latest` is populated by **released versions only** — that split is the point: a
+box that pulls `latest` gets a release, a box that pulls `master` gets whatever
+`main` built last. The empty output is what gates every push step and the whole
+manifest job.
 
 The `image` matrix builds each architecture on its own runner and pushes a
 per-architecture tag (`<tag>-amd64`, `<tag>-arm64`, `<tag>-riscv64`) when the plan
@@ -593,9 +600,9 @@ key — a repository carrying a key nobody uses is a diagnostic trap — then pr
 Two details about what arrives:
 
 * **Tags come over**, even with *mirror only protected branches* ticked: that
-  option filters branches, not tags. `rustmesh`'s `v0.1.0` is on the mirror.
-  `rustrepeater` has no tag there because it has no tag on the primary either — only
-  the library repository is consumed by tag, so only it carries one.
+  option filters branches, not tags. `rustmesh`'s `v0.1.0` is on the mirror, and
+  every release tag `tools/release.sh` cuts arrives the same way — the mirrored
+  tag push is what fires the container jobs.
 * **GitHub's workflow fires on the mirrored push.** Both repositories ran `ci` on
   the commit the mirror delivered and both passed. That is the point of shipping the
   file, and it is a reason to keep the two pipelines one script: a failure now
@@ -603,23 +610,66 @@ Two details about what arrives:
 
 ## Releasing
 
-1. bump `version` in the development workspace's `[workspace.package]`;
-2. regenerate and push `rustmesh`, tag it `v<version>`;
-3. regenerate this tree with `--git <that URL> --tag v<version>`, which rewrites
-   `Cargo.toml`, **both** Dockerfiles' `ARG LIBS_TAG` (`Dockerfile` and
-   `Dockerfile.riscv64`), the README's workspace and licence regions, and the CI
-   file — then commit the regenerated tree **with its new `Cargo.lock`**;
-4. push, and note in the release that the image published from it corresponds to
-   this commit: GPL-3.0's §6 means a distributed container image carries an
-   obligation to keep its source reachable and named. The publish happens
-   automatically: a push of a `v*` tag to the application repository makes the
-   mirror's container jobs push `ghcr.io/dblaber/rustrepeater:<tag>-<arch>` for each
-   of the three architectures and merge them into the multi-arch
-   `ghcr.io/dblaber/rustrepeater:<tag>`, and a push of `main` does the same as
-   `latest`. Verify it from the registry —
-   `docker pull ghcr.io/dblaber/rustrepeater:<tag>`, or the repository's packages
-   page — rather than from the workflow run: a green job says the push was
-   attempted, not that the image is there.
+A release is one command, run by the operator, from a synced `main`:
+
+```sh
+tools/sync-public.sh     # keep the pair current (the 30-minute timer usually has)
+tools/release.sh 0.2.0   # prints its plan, then asks for certification
+```
+
+`tools/release.sh X.Y.Z` is the whole mechanism, and the certification prompt is
+the gate: **nothing is tagged until a person says yes**, because tags are
+immutable, `latest` is what deployed boxes pull, and a release is a statement to
+strangers. `--dry-run` prints the plan and the diff a release commit would carry
+and writes nothing; `--yes` certifies without the prompt — passing it *is* the
+certification. One run does, in order:
+
+1. **the version** — `[workspace.package] version` must say `X.Y.Z`; if it does
+   not, the script bumps `Cargo.toml`, `ui/package.json`, its lockfile and
+   `Cargo.lock`, then commits and pushes;
+2. **publishes `main`** through `tools/sync-public.sh` — the same gates, the
+   same generated trees, under the same lock, so a timer sync cannot slip a
+   commit between this script's clone and its push;
+3. **cuts the library tag** — an *immutable* lightweight `vX.Y.Z` on the library
+   repository's published head, after a shallow clone proves that head's tree
+   declares the version. A tag that already exists must already point at that
+   head (the re-run case); one that points anywhere else is a refusal, because a
+   frozen tag never moves;
+4. **pushes a gated release commit** on the application repository — the tree
+   regenerated with `--tag vX.Y.Z`, so `Cargo.toml`, both Dockerfiles'
+   `ARG LIBS_TAG` and the regenerated `Cargo.lock` all name the tag — through
+   `scan-clean` + `ci.sh`, then **tags it**. That tag push is what makes the
+   mirror's container jobs publish `ghcr.io/dblaber/rustrepeater:vX.Y.Z` *and
+   move `latest` onto it*;
+5. **creates the GitHub release page** on the mirror (best effort — a failure
+   is a loud note, not a failed release), naming the library tag and commit the
+   image corresponds to: GPL-3.0's §6 means a distributed container image
+   carries the obligation to keep its source reachable and named;
+6. **points the docs at it** — `puburl.py`'s `LIBS_RELEASE_TAG` moves, so the
+   next sync's README install lines name the new release.
+
+A failed gate stops that tree's push and leaves the other alone. Every step
+reads what the remote already says before writing, so a re-run after a partial
+failure resumes where it stopped instead of duplicating — and the script refuses
+outright when a *newer* release exists, because `latest` never moves backwards.
+Verify the result from the registry rather than the workflow run: a green job
+says the push was attempted, not that the image is there.
+
+### The tag vocabulary
+
+Three kinds of ref, and the difference is the design:
+
+| ref | kind | moved by |
+| --- | --- | --- |
+| `dev` (library repository) | floating | `tools/sync-public.sh`, on every library-tree change — the pin the application `main` tracks |
+| `vX.Y.Z` (both repositories) | immutable | `tools/release.sh`, once, on certification — never again |
+| `latest` (registry) | moves with releases | the mirror's container jobs, on a strict-semver tag push |
+
+`v0.1.0` was the floating pin before the release mechanism existed; it was
+frozen where it stood so the name could mean a release, and the floating role
+moved to `dev`. A pre-release tag (`v1.2.3-rc1`) is cut by hand and publishes
+its own registry tag without moving `latest` — the workflow's semver check is
+what decides that, not this script.
 
 Crates.io is a separate decision from a git tag: nothing here is published there
 yet, and the `rustmesh-*` names are reserved for that case. `Cargo.lock` is
@@ -638,8 +688,8 @@ cargo build --locked           # in this tree: resolves the eight libraries
 is part of the release: a tag readable only by its owner is a broken release that
 still shows a green pipeline, because the pipeline runs with the owner's token.
 `--locked` is what makes the second command grade the commit the lock names rather
-than whatever the tag points at today — which is also what makes step 4's source
-statement checkable.
+than whatever the tag points at today — which is also what makes the release
+page's source statement checkable.
 
 ## What the first publication measured (2026-12-14)
 

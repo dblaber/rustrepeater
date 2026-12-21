@@ -497,8 +497,11 @@ builder image from Docker Hub and the anonymous pull limit refused it.
 ## Architecture: amd64, arm64, riscv64
 
 The image is built for three architectures and published as one multi-arch
-manifest list, so `docker pull <registry>:latest` resolves to the image for the
-reader's architecture. Each architecture is built its own way, and the shape of
+manifest list, so any pull resolves to the image for the reader's architecture.
+The tag decides *what* resolves: `master` is the rolling build of `main`,
+`latest` is the newest **release** (moved only by a release tag — see
+`publishing.md`'s *Releasing*), and `v<version>` is an immutable release. Each
+architecture is built its own way, and the shape of
 each build is the interesting part:
 
 | arch | how it is built | emulation | Dockerfile |
@@ -892,8 +895,10 @@ one for either reason.
 > **On the SBC itself, pulling is usually the better path.** CI publishes
 > `ghcr.io/dblaber/rustrepeater` as a multi-arch manifest list within minutes of
 > a push to `main`, so on a 2 GB-class Pi — where a native build is slow enough
-> to be painful — `docker pull ghcr.io/dblaber/rustrepeater` is the recommended
-> install. The build-and-load recipe below is for the bench this repo is
+> to be painful — `docker pull ghcr.io/dblaber/rustrepeater:master` is the
+> recommended install for the newest development build, and the same pull
+> without `:master` (`latest`) for the newest **release**. The build-and-load
+> recipe below is for the bench this repo is
 > developed on (an air-gapped arm64 host with no registry route), and it stamps
 > the build identity the pulled image also carries.
 
