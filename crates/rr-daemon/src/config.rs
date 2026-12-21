@@ -4757,30 +4757,25 @@ impl Config {
             }
         }
         if self.any_mc_slot_relaying() && self.mc_relay.parsed_path_hash().is_none() {
-            // No stamp resolves from the table alone. Whether that is a
-            // refusal or dormancy depends on who asked for relaying:
+            // No stamp resolves from the table alone. This is a DORMANT
+            // state, not a refusal, whoever asked for relaying: the engine
+            // will not air a MeshCore copy that has no stamp to carry — the
+            // flood path's no-stamp arm and the bridge both drop it — so a
+            // relaying run whose identity is missing hears and decodes but
+            // repeats nothing, and the startup banner declares it in words.
             //
-            // - **Explicitly** (`enabled = true`, or a slot's `relay =
-            //   true`): refused. The operator asked, and a copy without
-            //   our hash reads as a fresh zero-hop flood — the storm
-            //   shape this section exists to avoid.
-            // - **On by default** (both keys absent): the fresh-box
-            //   state. A MeshCore identity may not exist yet — the
-            //   /identities wizard creates it after the first start —
-            //   so refusing here would be chicken-and-egg with the UI
-            //   the relay's own stamp comes from. The run starts, the
-            //   relay is dormant (the startup banner says so), and the
-            //   identity write's own restart arms it.
+            // The explicit ask (`enabled = true`, or a slot's `relay = true`)
+            // used to be refused here, and that refusal bricked the one flow
+            // an operator must be able to finish: removing the MeshCore
+            // identity `path_hash = "auto"` resolves from, in order to
+            // replace it. Waiting it out is safe and self-healing — the
+            // identity write's own restart re-arms the relay the moment a
+            // stamp resolves again, which is also how a fresh box arms.
+            //
+            // A `path_hash` that is neither "auto" nor valid hex is still a
+            // refusal: that is a value typed wrong, not a state to wait out.
             let auto = self.mc_relay.path_hash_is_auto();
-            if auto && !self.mc_advert_armed() && self.mc_relay_explicitly_asked() {
-                anyhow::bail!(
-                    "[mc_relay] path_hash = \"auto\" takes our flood-path hash from the \
-                     MeshCore advert identity (its public-key prefix, i.e. our node id, \
-                     which is what a MeshCore repeater actually stamps), but no MeshCore \
-                     advert is on — enable [mc_advertise] or an [[identities]] \
-                     mc_advertise row, or name the bytes explicitly"
-                );
-            } else if !auto && self.mc_relay_explicitly_asked() {
+            if !auto && self.mc_relay_explicitly_asked() {
                 anyhow::bail!(
                     "MeshCore relaying is armed (by [mc_relay] or by a slot's relay key) \
                      but path_hash is unset or malformed (want \"auto\", or hex like \
@@ -5836,18 +5831,27 @@ sync_word = 0x1424
     }
 
     #[test]
-    fn auto_path_hash_is_the_identity_and_needs_one() {
+    fn auto_path_hash_is_the_identity_and_goes_dormant_without_one() {
         // "auto" means our public-key prefix (what a repeater actually stamps),
-        // so it can only resolve when an identity exists: [mc_advertise] on.
-        let err = relay_with_auto("").validate().unwrap_err().to_string();
+        // so it resolves only when an identity exists. With none armed the run
+        // is DORMANT, not refused: the engine drops every unstamped forward, so
+        // the file loads and validates and the startup banner says the relay is
+        // dormant. (Refusing here used to brick removing an identity in order to
+        // replace it — the /identities remove→generate round-trip.)
+        let dormant = relay_with_auto("");
+        dormant
+            .validate()
+            .expect("auto with no identity is dormant, not an error");
+        assert!(!dormant.mc_advert_armed(), "nothing is armed to stamp with");
         assert!(
-            err.contains("[mc_advertise]"),
-            "should say where the hash comes from: {err}"
+            dormant.any_mc_slot_relaying(),
+            "the slot still asks to relay"
         );
 
         let cfg = relay_with_auto("[mc_advertise]\nenabled = true\nname = \"bench\"\n");
         cfg.validate().expect("auto + an identity validates");
         assert!(cfg.mc_relay.path_hash_is_auto());
+        assert!(cfg.mc_advert_armed());
         assert_eq!(
             cfg.mc_relay.parsed_path_hash(),
             None,
@@ -5869,13 +5873,14 @@ sync_word = 0x1424
         assert!(declared.mc_advert_armed());
 
         // A file whose ONLY advert is a declared row that is switched off has no
-        // stamp at all: the run says so instead of forwarding anonymously.
+        // stamp at all: the run is dormant (the startup banner says so) instead
+        // of forwarding anonymously or refusing to load.
         let off = relay_with_auto(
             "[[identities]]\nid = \"mc-main\"\nkind = \"mc_advertise\"\nenabled = false\nname = \"bench\"\n",
         );
         assert!(!off.mc_advert_armed());
-        let err = off.validate().unwrap_err().to_string();
-        assert!(err.contains("path_hash"), "{err}");
+        off.validate()
+            .expect("an off advert leaves the relay dormant, not refused");
 
         // A declared row that is switched off is inert: it does not cover the kind,
         // so the legacy advert stays armed and the relay keeps its stamp. This is

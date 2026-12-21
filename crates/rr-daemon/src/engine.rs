@@ -6917,11 +6917,12 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         // Without our own hash there is nothing to stamp the copy with, and a
         // verbatim copy is the one thing that *causes* storms: every repeater
         // that hears it sees a fresh zero-path flood. Refuse — silently: after
-        // `Config::validate` this arm is only reachable by a **dormant** run
-        // (relaying on by default, no MeshCore identity yet — or a path_hash
-        // that reads as neither), which the startup banner already declared, so
-        // a busy air would otherwise turn every heard flood into a refusal line
-        // for a relay that was never armed.
+        // `Config::validate` this arm is only reachable by a **dormant** run —
+        // relaying asked for (by default *or* explicitly) with no stamp to
+        // resolve, because no MeshCore identity is armed for `auto` to read or
+        // its key file is missing — which the startup banner already declared,
+        // so a busy air would otherwise turn every heard flood into a refusal
+        // line for a relay that was never armed.
         return;
     };
     // Upstream's switch on payload type comes before any routing decision:
