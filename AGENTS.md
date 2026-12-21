@@ -3663,6 +3663,78 @@ pass. **TRACE stays stock by the same operator's decision**: we reforward a trac
 whose path names us (fact 29's positional fix) and never answer one as destination,
 because a repeater's `onTraceRecv` is a no-op (`Mesh.cpp:42-68`).
 
+**A Meshtastic unicast to us can now be ACKed, and a MeshCore trace that ends
+here is recorded rather than answered (2026-12-21, operator ask: make the
+repeater behave like stock firmware for a ping and a tracepath).** Two halves,
+one decision each.
+
+**(1) Gap 24 landed behind `[relay] unicast_ack` (default `false`).**
+`responder::AckKind` + `offer_ack` port firmware's three `ReliableRouter::
+sniffReceived` arms (`fw:src/mesh/ReliableRouter.cpp:95-160`): a request
+(`want_ack && !is_answer`) → `Routing{NONE}`; an **answer** heard directly
+(`hop_start >= hop_limit`) or with `next_hop == us` → the same ACK, which is how
+firmware knows it is the reply's recipient rather than a listener three hops on;
+a `want_response` no module here handles → `Routing{NO_RESPONSE}`
+(`RoutingModule.cpp:64-80`, one code so a remote cannot probe PSKs). The reply is
+`crypto::data_reply` — fact 49's fresh `Data`, no `want_response`, no `dest`,
+`request_id` set — and `hop_limit_for_response` the same helper the nodeinfo and
+trace answers use. **`Refusal::Suppressed` and `NotArmed` claim the request** (the
+NAK is suppressed) because they are firmware's `ignoreRequest`: a module that has
+the ask and declines still owns it (`NodeInfoModule.cpp:153/:159`). **No ACK
+suppression was ported** — firmware allows several ACKs of one packet "in case the
+our first ack gets lost" (`ReliableRouter.cpp:110-112`), so three hearings of one
+frame earn three answers; suppressing them would look like an improvement and
+would weaken the net's own redundancy. The gate is `if cfg.relay.unicast_ack`
+with **no separate monitor check**, because the TX path's existing `tx refused: …
+is a monitor run (RX only)` arm already keeps it off the air — the same shape
+the nodeinfo and traceroute replies already use (neither has its own monitor
+check either), so "RX only" is enforced in one place rather than once per
+feature. `ack ->` / `nak ->` are `tx-mt` **decision** lines, never `push_tx`
+receipts (fact 39).
+
+**(2) MeshCore has no trace answer to build, so the repeater keeps the evidence
+instead.** The vendored tree's only `onTraceRecv` override is the *companion*
+build's, and it pushes `PUSH_CODE_TRACE_DATA` (0x89) to its own attached app
+(`mc:examples/companion_radio/MyMesh.cpp:855`); a repeater's is an empty virtual
+(`Mesh.h:107`) and the originator expects nothing back. **No reply frame exists,
+so none was invented** — that would be inventing protocol. `mc_trace_end` logs
+`mc trace ends here (slot …)` and the snoop row's `preview` says the same. The
+record sits **above** the `monitor || !mc_relays(cfg)` gate, because the ring row
+is pushed above it: a log line below would make two renderings of one hearing
+disagree about whether the hearing happened (the operator has been shown this
+class of disagreement before). Flood-routed traces still never match —
+`Frame::trace_terminates()` requires `is_direct()`, as firmware's arm does.
+`trace_terminates()` / `trace_entry_size()` / a public `trace_hops()` are now the
+**one** predicate for "is this trace mine, and where does its hop list end",
+shared by the engine, `relay::relay_trace` (which gained a distinct
+`TraceRelay::Terminates` instead of filing the destination as `NotOurs`) and the
+framing view. Two same-round fixes were `8c0cc14`'s bug in new clothes:
+`McFraming::Trace` carried a never-filled `snr_levels` (now `path_sz`,
+`entry_bytes`, `targets`, `levels`, `terminates`), and **the packet viewer
+rendered a TRACE's header path as a relay list** — the SNR bytes became "relays",
+naming nodes that were never on the path. A TRACE row now reads `+11.00 dB` per
+byte, `structure[]` names the array `snr_levels`, and `path_note` says what those
+bytes are. Three harness facts cost a cycle each: `want_response` is **Data field
+3**, not a header bit; opening a frame for a test goes through
+`crypto::encrypt_channel` (CTR is symmetric — there is no `decrypt_channel`); and
+`0xC0FF_EEu32` is a clippy `unusual_byte_groupings` error, so fixture tags are
+written as byte arrays.
+
+Graded: `tools/ci.sh` green — dashboard, fmt, `scan-clean --self-test`, clippy
+`--all-targets -D warnings`, **1021 workspace tests**, doc both feature sets. New
+tests: `a_unicast_for_us_is_acked_when_the_operator_arms_it`,
+`an_unanswered_request_to_us_draws_a_nak`,
+`a_trace_that_ends_here_is_recorded_and_nothing_leaves`,
+`a_trace_that_ends_here_says_so_in_both_renderings` (log line **and** ring row,
+and a still-running trace that must say nothing), and
+`a_trace_shows_its_levels_and_not_a_relay_list` in the viewer. The record hook and
+the ACK gate were each **verified to fail with the feature disabled** (`if false`
+over the hook makes the both-renderings test fail; the ACK tests fail with
+`unicast_ack = true produced 0 answers`). **The on-air witness for the ACK, for
+the corrected TRACE relay and for a terminating trace still belongs to the
+operator** — a node never repeats or answers its own frames (facts 21, 29), so
+the app has to originate the ping and the tracepath.
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is
@@ -4144,15 +4216,16 @@ are the `radio-settings.json` in an `openhop_repeater` checkout.
   table. Read it before touching `rustmesh-ch341`/`rustmesh-sx1262`/`rustmesh-radio`; update
   it when you learn something new (probe it in `rspike` first).
 - `docs/protocol-adherence.md` (committed, 2026-12-06, statuses updated
-  2026-12-09): the audit of our Meshtastic and MeshCore codecs against
+  2026-12-21): the audit of our Meshtastic and MeshCore codecs against
   `references/firmware` and `references/meshcore`, cited line-by-line to those
-  checkouts. Every one of its 32 gaps carries a **Status** column: **29 landed,
-  1 kept deliberate (21), 2 open (23, 24)**, with the commit named for each
-  landed one. P0, P1 and the whole relay-policy block are closed. Read it before
+  checkouts. Every one of its 32 gaps carries a **Status** column: **30 landed,
+  1 kept deliberate (21), 1 open (23, the multipart-ACK dedup key)**, with the
+  commit named for each landed one. P0, P1 and the whole relay-policy block are
+  closed. Read it before
   changing a codec constant, a relay gate, or a TX frame size — and note its
   *Verified correct* list, which is the part that saves re-auditing. What is
-  left is the ACK responder (24) and two decode-coverage items (AEAD channels
-  10, the multipart-ACK dedup key 23). Three landed gaps have
+  left is the multipart-ACK dedup key (23), a 10-minute cosmetic difference.
+  Three landed gaps have
   a *half*-grade un-run and say so in the row (4's and 15's sim shapes, 3's live
   witness) — do not claim those proven. It also corrects three claims our own
   comments made about upstream (no PKCS#7 in firmware's CTR path; firmware's

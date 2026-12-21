@@ -462,17 +462,44 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
         summary.push_str(&format!(" on {ch}"));
     }
     let path = path_entries(e.path.as_deref(), e.hops);
+    // A TRACE is the one MeshCore frame whose header path is **not** a relay
+    // list: every relay appends its quarter-dB SNR there instead of its hash
+    // (`mc:src/Mesh.cpp:61` — "append SNR (Not hash!)"). Reading those bytes as
+    // relays would name nodes that were never on the path, so the row is
+    // rendered as levels and the note says so.
+    let is_trace = e.packet.as_deref() == Some("TRACE");
+    let path = if is_trace {
+        path.into_iter()
+            .filter_map(|p| u8::from_str_radix(p.trim_start_matches("0x"), 16).ok())
+            .map(|b| format!("{:+.2} dB", b as i8 as f64 / 4.0))
+            .collect()
+    } else {
+        path
+    };
     if let Some(h) = e.hops {
-        summary.push_str(&format!(
-            ", {} relay{} in ({})",
-            h,
-            if h == 1 { "" } else { "s" },
-            if path.is_empty() {
-                "no relay path".to_string()
-            } else {
-                path.join(" → ")
-            }
-        ));
+        summary.push_str(&if is_trace {
+            format!(
+                ", {} level{} collected ({})",
+                h,
+                if h == 1 { "" } else { "s" },
+                if path.is_empty() {
+                    "none yet".to_string()
+                } else {
+                    path.join(" · ")
+                }
+            )
+        } else {
+            format!(
+                ", {} relay{} in ({})",
+                h,
+                if h == 1 { "" } else { "s" },
+                if path.is_empty() {
+                    "no relay path".to_string()
+                } else {
+                    path.join(" → ")
+                }
+            )
+        });
     }
     if e.dup {
         summary.push_str(" — a repeat hearing of a packet already seen");
@@ -523,10 +550,14 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
     }
     if !path.is_empty() {
         out["path"] = json!(path);
-        out["path_note"] = json!(
+        out["path_note"] = json!(if is_trace {
+            "a TRACE path holds one quarter-dB SNR per relay already crossed \
+             (Mesh.cpp:61), not a node id — these are levels, and the hop list \
+             the originator aimed sits at the end of the payload"
+        } else {
             "a MeshCore flood-path byte is the relaying node's public-key prefix (fact \
                  29), so it resolves only against an identity the daemon has seen"
-        );
+        });
     }
     // --- content: by what the frame *is*, not by whether a key opened it ----
     if e.kind == "advert" {
@@ -582,7 +613,11 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
     // which is not the same as nothing to show. This is the frame's own layout,
     // stated as the row's fields rather than as a parse of retained bytes.
     let flood_path = if path.is_empty() {
-        "empty (this node transmitted it)".to_string()
+        if is_trace {
+            "none collected yet".to_string()
+        } else {
+            "empty (this node transmitted it)".to_string()
+        }
     } else {
         path.join(" ")
     };
@@ -590,8 +625,11 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
         json!({"number": null, "name": "header", "wire": "u8",
                "value": format!("{} packet", e.kind)}),
         json!({"number": null, "name": "route", "wire": "u8", "value": e.route}),
-        json!({"number": null, "name": "flood_path", "wire": "bytes",
-               "value": flood_path, "hops": e.hops}),
+        json!({"number": null,
+               // The same array, two names: a TRACE's is a level list, every
+               // other type's is a relay list (Mesh.cpp:61).
+               "name": if is_trace { "snr_levels" } else { "flood_path" },
+               "wire": "bytes", "value": flood_path, "hops": e.hops}),
         json!({"number": null, "name": "payload", "wire": "bytes", "value": format!("{} bytes transmitted", e.len)}),
     ];
     if e.kind == "advert" {
@@ -1016,6 +1054,69 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("public-key prefix"));
+    }
+
+    /// The same array, a different meaning: a **TRACE**'s header path holds one
+    /// quarter-dB SNR per relay (`mc:src/Mesh.cpp:61` — "append SNR (Not
+    /// hash!)"), not a relay's public-key prefix. Rendering those bytes as
+    /// relays would name nodes that were never on the path.
+    #[test]
+    fn a_trace_shows_its_levels_and_not_a_relay_list() {
+        let mut raw = vec![(rustmesh_meshcore::PT_TRACE << 2) | 0x02, 0x02];
+        raw.extend_from_slice(&[0x2cu8, 0xF6]); // +11 dB, then -2.5 dB
+        raw.extend_from_slice(&0xC0FFEEu32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.push(0); // path_sz 0: one-byte hop entries
+        raw.extend_from_slice(&[0x7du8, 0x42]); // the list the originator aimed
+        let f = rustmesh_meshcore::Frame::parse(&raw).expect("a direct TRACE parses");
+        let mut e = SnoopEntry::new("meshcore", "meshcore-us", raw.len());
+        e.route = Some("direct".into());
+        e.kind = "frame".into();
+        e.packet = Some(f.type_name().to_string());
+        e.hops = Some(f.path_hops() as u8);
+        e.path = Some(crate::hex::encode(f.path));
+        e.mc_framing = crate::server::McFramingView::of(f.framing());
+        let v = view(&e, None);
+
+        let path: Vec<&str> = v["path"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            path,
+            vec!["+11.00 dB", "-2.50 dB"],
+            "levels, not two relay stamps"
+        );
+        assert!(
+            v["path_note"].as_str().unwrap().contains("not a node id"),
+            "the note says what these bytes are: {}",
+            v["path_note"]
+        );
+        assert!(
+            !v["path_note"]
+                .as_str()
+                .unwrap()
+                .contains("public-key prefix"),
+            "a TRACE path is not an identity list"
+        );
+        assert!(v["summary"].as_str().unwrap().contains("+11.00 dB"));
+        assert!(
+            !v["summary"].as_str().unwrap().contains("relay"),
+            "the line must not call them relays: {}",
+            v["summary"]
+        );
+        let names: Vec<&str> = v["structure"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&"snr_levels") && !names.contains(&"flood_path"),
+            "the layout tree names the array for what it is: {names:?}"
+        );
     }
 
     /// Gap 12's rendering half. Two things a viewer must not get wrong about a

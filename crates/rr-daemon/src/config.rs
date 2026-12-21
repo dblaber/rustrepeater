@@ -3218,6 +3218,20 @@ pub struct Relay {
     /// (yayrf `CAD_FAIL_MAX_MS = 4000`). Lab configs shorten it to test the
     /// force path without waiting four seconds.
     pub lbt_force_ms: u64,
+    /// Answer a **Meshtastic unicast addressed to us** the way a stock node
+    /// does: `want_ack` earns `Routing{NONE}` (delivered), and a
+    /// `want_response` that nothing here answers earns
+    /// `Routing{NO_RESPONSE}` — a NAK, which is what stops the sender burning
+    /// its retries and reporting `MAX_RETRANSMIT`. Audit gap 24; cited in
+    /// [`crate::responder::offer_ack`].
+    ///
+    /// **Off by default**, because it is new air on a deployment that today
+    /// answers only a nodeinfo request and a traceroute. It is bounded: only a
+    /// frame whose `to` is *our* node number earns an answer, never a broadcast
+    /// and never a frame aimed elsewhere. One frame heard through three
+    /// repeaters earns three answers, which is firmware's own behaviour ("in
+    /// case the our first ack gets lost", `ReliableRouter.cpp:110-112`).
+    pub unicast_ack: bool,
     /// Wake-slot / idle-probe mode (yayrf's `wake.*`): with **exactly two**
     /// slots, the named one is the *probed* wake slot — the other stays in
     /// continuous RX while this one gets a single CAD probe every
@@ -3273,6 +3287,7 @@ impl Default for Relay {
             scan: "dwell".into(),
             lbt: false,
             lbt_force_ms: 4000,
+            unicast_ack: false,
             wake_slot: None,
             wake_probe_ms: wake_probe_default_ms(),
             wake_timeout_s: wake_timeout_default_s(),

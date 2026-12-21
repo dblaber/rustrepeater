@@ -35,12 +35,17 @@ pub enum McFramingView {
     },
     /// `CONTROL`: its sub-type byte, and whether the high bit asks for release.
     Control { sub: u8, wants_release: bool },
-    /// `TRACE`: tag, auth code, path size, and how many levels follow.
+    /// `TRACE`: tag, auth code, path-size code, one hop entry's width, how many
+    /// hops the originator listed, how many level bytes the header path holds,
+    /// and whether the hop list runs out here (= this trace was aimed at us).
     Trace {
         trace_tag: u32,
         auth_code: u32,
         path_sz: usize,
-        snr_levels: usize,
+        entry_bytes: usize,
+        targets: usize,
+        levels: usize,
+        terminates: bool,
     },
     /// `GRP_DATA`: the channel byte, and the sealed length this build cannot open.
     GroupData { channel_hash: u8, sealed_len: usize },
@@ -69,12 +74,18 @@ impl McFramingView {
                 trace_tag,
                 auth_code,
                 path_sz,
-                snr_levels,
+                entry_bytes,
+                targets,
+                levels,
+                terminates,
             } => McFramingView::Trace {
                 trace_tag,
                 auth_code,
                 path_sz,
-                snr_levels,
+                entry_bytes,
+                targets,
+                levels,
+                terminates,
             },
             F::GroupData {
                 channel_hash,

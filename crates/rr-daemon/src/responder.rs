@@ -359,6 +359,147 @@ pub(crate) fn offer_trace(
     Some(())
 }
 
+/// What an answer to a unicast addressed to us *is*, firmware's two words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AckKind {
+    /// `Routing{error_reason: NONE}` — it arrived here, said the destination.
+    Ack,
+    /// `Routing{error_reason: NO_RESPONSE}` — it arrived, and nothing here will
+    /// answer a request for that port.
+    Nak,
+}
+
+impl AckKind {
+    /// The `Routing` message as bytes. `NONE` is proto3's default, so nanopb
+    /// writes **no field at all** and the payload is empty — an empty
+    /// `ROUTING_APP` payload is what a delivery ACK looks like on air, not a
+    /// missing payload (`fw:src/mesh/MeshModule.cpp:57-65`, and
+    /// `mesh.pb.h:523` `NONE = 0`). `NO_RESPONSE` is 8 (`mesh.pb.h:540`):
+    /// field 3, varint — `18 08`.
+    fn payload(self) -> &'static [u8] {
+        match self {
+            Self::Ack => &[],
+            Self::Nak => &[0x18, 0x08],
+        }
+    }
+
+    /// The word this run prints for it, because an ACK and a NAK look identical
+    /// on the wire unless the line says which was sent.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::Ack => "ack",
+            Self::Nak => "nak",
+        }
+    }
+}
+
+/// Answer a **unicast addressed to us** the way a stock node does (gap 24).
+///
+/// Firmware's rule is split across two places, and both are needed to be a node
+/// other nodes can address at all:
+///
+/// * `ReliableRouter::sniffReceived` (`fw:src/mesh/ReliableRouter.cpp:113-158`):
+///   addressed to us and `want_ack` and the payload decoded → `Routing{NONE}` to
+///   the sender with `getHopLimitForResponse`. If the packet is itself an answer
+///   (`request_id` or `reply_id` set) it is ACKed only when we heard it directly
+///   or were its named next hop, and then with a **0** hop limit — the sender
+///   won't overhear an implicit ACK, so the explicit one has to reach it.
+/// * `MeshModule::iterateAllModules` (`fw:src/mesh/MeshModule.cpp:213-229`):
+///   `want_response` and addressed to us and **no module answered** →
+///   `Routing{NO_RESPONSE}`. That is a NAK, not an ACK: firmware says *nobody
+///   here will answer*, which is what stops the sender burning
+///   `NUM_RELIABLE_UNICAST_ATTEMPTS` and reporting `MAX_RETRANSMIT`.
+///
+/// Deliberately **not** implemented, each for a stated reason:
+///
+/// * The `NO_CHANNEL` / `PKI_UNKNOWN_PUBKEY` arms (`:141-147`) answer a
+///   `want_ack` packet we could **not** decrypt, on the *primary* channel. We
+///   cannot encrypt an answer for a channel whose key we do not hold, and a
+///   reply on some other channel would be a claim about a channel the request
+///   never used.
+/// * Firmware sends no suppression for either arm — its own comment says a
+///   `want_ack` packet may earn several ACKs "in case the our first ack gets
+///   lost" (`:110-112`), which is also why three copies of one frame heard
+///   through three repeaters earn three ACKs. That is stock air, kept.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn offer_ack(
+    cfg: &crate::config::Config,
+    run: &mut crate::engine::Run,
+    slot: usize,
+    h: &rustmesh_meshtastic::RadioHeader,
+    psk: &[u8],
+    bits: &DataBits,
+    handled: bool,
+) -> Option<AckKind> {
+    use rustmesh_meshtastic::crypto as mtc;
+    let me = run.my_id?;
+    // `isToUs` and "not ours". A broadcast never earns an answer; a frame we
+    // originated never answers itself.
+    if h.to != me || h.from == me {
+        return None;
+    }
+    // An answer carries `request_id` or `reply_id`; a request carries neither.
+    let is_answer = bits.request_id.unwrap_or(0) != 0 || bits.reply_id.unwrap_or(0) != 0;
+    let kind = if h.want_ack && !is_answer {
+        AckKind::Ack
+    } else if h.want_ack && is_answer && (h.hop_start >= h.hop_limit || h.next_hop == me as u8) {
+        // Heard directly (nothing between) or named as the next hop: the 0-hop
+        // arm. `hop_start >= hop_limit` is this stack's "zero hops used".
+        AckKind::Ack
+    } else if bits.want_response && !handled {
+        AckKind::Nak
+    } else {
+        return None;
+    };
+    let hop = if is_answer {
+        0
+    } else {
+        hop_limit_for_response(h.hop_start, h.hop_limit, crate::nodeinfo::HOP_LIMIT)
+    };
+    let id = crate::nodeinfo::next_id(run.last_reply_id);
+    run.last_reply_id = id;
+    // A fresh `Data` for the same reason `offer_trace` builds one: the request's
+    // envelope carries `want_response` and its `dest`, and a reply wearing those
+    // reads as a *new request* to a peer (`fw:src/mesh/Router.cpp:1088`).
+    let data = mtc::data_reply(crate::engine::PORT_ROUTING, kind.payload(), h.id, false);
+    let header = rustmesh_meshtastic::RadioHeader {
+        to: h.from,
+        from: me,
+        id,
+        hop_limit: hop,
+        hop_start: hop,
+        channel_hash: h.channel_hash,
+        next_hop: 0,
+        relay_node: me as u8,
+        // An ACK never asks to be ACKed: that is a storm with no terminating
+        // condition, and firmware's `allocAckNak` leaves the bit alone.
+        want_ack: false,
+        via_mqtt: false,
+    };
+    let ct = mtc::encrypt_channel(psk, header.from, header.id, &data);
+    let mut frame = header.encode().to_vec();
+    frame.extend_from_slice(&ct);
+    if frame.len() > rustmesh_radio::MAX_FRAME_LEN {
+        return None;
+    }
+    let spec = cfg.slot_radio_spec(cfg.scan_plan()[slot]);
+    let airtime = rustmesh_radio::airtime_of(&spec, frame.len());
+    run.queue.push(crate::queue::TxItem {
+        priority: crate::queue::Priority::Direct,
+        frame,
+        airtime,
+        not_before: Instant::now(),
+        slot,
+        mt_from: None,
+        mt_id: None,
+        snr4: None,
+        hops: Some(h.hop_start),
+        redraw: false,
+        tag: 0,
+    });
+    Some(kind)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

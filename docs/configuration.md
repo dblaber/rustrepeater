@@ -53,7 +53,7 @@ may start with `~`, which is expanded when the file is read.
 | `[[radios]]` + `[bridge]` | more than one radio in one process — [`fabric.md`](fabric.md) |
 | `[slot]` + `[[slots]]` | the scan plan: what airs this radio visits, in order |
 | `[duty]` | per-slot time-on-air budget |
-| `[relay]` | Meshtastic rebroadcast policy: role, timeouts, scanner, LBT |
+| `[relay]` | Meshtastic rebroadcast policy: role, timeouts, scanner, LBT, opt-in unicast ACK |
 | `[retry]` | opt-in flood retries and MeshCore overhear stand-ins (`off` by default) |
 | `[channel]` | the Meshtastic channel used by TX (name + PSK) |
 | `[[mc_channels]]` | MeshCore group channels to decrypt and send on |
@@ -144,6 +144,31 @@ deferring it 120/240/360/480 ms while the air is busy and forcing it after
 `lbt_force_ms` of continuous busy. `[relay] wake_slot` names one slot as the
 probed wake slot so the other stays in continuous RX. Each is off by default, so
 a running deployment's behaviour never moves silently.
+
+### Answering what is addressed to us
+
+Three Meshtastic answers exist, and they are gated differently:
+
+| Answer | Key | Default |
+|---|---|---|
+| a `nodeinfo` reply to a `want_response` `NODEINFO_APP` | none — needs `[device] node_id` | on |
+| a traceroute reply (our id + SNR appended) | none | on |
+| `Routing{NONE}` / `Routing{NO_RESPONSE}` for any other unicast | `[relay] unicast_ack` | **off** |
+
+```toml
+[relay]
+unicast_ack = true   # ACK/NAK every unicast to us, as firmware's ReliableRouter does
+```
+
+With it on, a unicast to our node number gets `Routing{error_reason: NONE}` when
+it asked for an ACK (`want_ack`), a 0-hop ACK when it was an **answer** to us that
+we heard directly, and `Routing{error_reason: NO_RESPONSE}` when it asked for an
+answer (`want_response`) that no module here handles. It never answers a broadcast
+or a frame aimed at someone else, and a nodeinfo request we do answer is not
+NAKed on top. One packet heard three times earns three answers, which is
+firmware's own behaviour — it deliberately skips ACK suppression "in case the our
+first ack gets lost" (`ReliableRouter.cpp:110-112`). Off, the run behaves exactly
+as before this key existed.
 
 ## MeshCore forwarding: `[mc_relay]`
 

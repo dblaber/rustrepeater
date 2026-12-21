@@ -156,13 +156,18 @@ pub enum McFraming {
     /// (`:70-76`). The sub-type stays a number: this module names payload
     /// types, not control frames.
     Control { sub: u8, wants_release: bool },
-    /// `TRACE`: the three header fields, then how many level bytes follow
-    /// (`:44-56`).
+    /// `TRACE`: the three header fields, one hop entry's width in bytes, how
+    /// many hops the originator listed in the **payload**, how many level bytes
+    /// the **header path** holds (`:44-58`), and whether the hop list runs out
+    /// at us — which is MeshCore's test for "this trace was aimed at me".
     Trace {
         trace_tag: u32,
         auth_code: u32,
         path_sz: usize,
-        snr_levels: usize,
+        entry_bytes: usize,
+        targets: usize,
+        levels: usize,
+        terminates: bool,
     },
     /// `GRP_DATA`: the channel byte it is sealed against, and the length after
     /// it that this daemon cannot open.
@@ -371,19 +376,33 @@ impl<'a> Frame<'a> {
                     wants_release: b & 0x80 != 0,
                 },
             },
-            // `trace_tag | auth_code | flags`, then the collected levels
-            // (`:44-56`). Same three fields gap 28's relay reads, named once.
+            // `trace_tag | auth_code | flags`, then the originator's hop list
+            // (`:44-58`). Same fields gap 28's relay reads, named once: the
+            // **payload** after those 9 bytes is the list of nodes to cross,
+            // the **header path** is one level byte per relay that already did.
             PT_TRACE => match (
                 p.get(..4).and_then(|b| b.try_into().ok()),
                 p.get(4..8).and_then(|b| b.try_into().ok()),
                 p.get(8),
             ) {
-                (Some(tag), Some(auth), Some(&flags)) => McFraming::Trace {
-                    trace_tag: u32::from_le_bytes(tag),
-                    auth_code: u32::from_le_bytes(auth),
-                    path_sz: (flags & 0x03) as usize,
-                    snr_levels: p.len().saturating_sub(9),
-                },
+                (Some(tag), Some(auth), Some(&flags)) => {
+                    let code = (flags & 0x03) as usize;
+                    let entry = 1usize << code;
+                    let hops = self.trace_hops().unwrap_or(&[]);
+                    McFraming::Trace {
+                        trace_tag: u32::from_le_bytes(tag),
+                        auth_code: u32::from_le_bytes(auth),
+                        path_sz: code,
+                        entry_bytes: entry,
+                        // Firmware divides before it compares (`len =
+                        // (payload_len - 9) / path_sz`), so this is entries,
+                        // not bytes: a 2-byte mesh lists half as many hops in
+                        // the same space.
+                        targets: hops.len() / entry,
+                        levels: self.path_hops(),
+                        terminates: self.trace_terminates(),
+                    }
+                }
                 _ => McFraming::TooShort { needs: 9 },
             },
             // GRP_DATA shares GRP_TXT's `channel_hash` lead byte (`:213-216`),
@@ -1256,12 +1275,24 @@ mod tests {
             relay::TraceRelay::NotOurs
         );
         // The destination arm (`Mesh.cpp:56`): every given hop has been
-        // crossed, and a stock repeater's `onTraceRecv` is a no-op — nothing
-        // to append, nothing to answer.
+        // crossed. A stock repeater's `onTraceRecv` is a no-op, so there is
+        // nothing to append and nothing to answer — but the frame is *ours* in
+        // the one sense an operator cares about, so it is named `Terminates`
+        // rather than being filed under "not ours" and dropped without a trace.
         let ended = trace_frame(&[0x7d], &[0x20], 0);
         assert_eq!(
             relay::relay_trace(&ended, &[0x7d], Some(4)),
-            relay::TraceRelay::NotOurs
+            relay::TraceRelay::Terminates
+        );
+        assert!(
+            Frame::parse(&ended).expect("parses").trace_terminates(),
+            "the same condition, one arithmetic: relay_trace and the predicate agree"
+        );
+        // One hop short of that, it is still on its way and not ours to end.
+        let running = trace_frame(&[0x7d, 0x42], &[0x20], 0);
+        assert!(
+            !Frame::parse(&running).expect("parses").trace_terminates(),
+            "1 level for 2 listed hops"
         );
         // A flood TRACE is refused by `sendFlood` outright (`Mesh.cpp:638-641`).
         let flood = build_flood_frame(PT_TRACE, &[0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -1391,22 +1422,73 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_trace_frames_its_header_and_level_count() {
+    /// A TRACE's framing with a header path of `levels` bytes, which is the
+    /// whole point of the view: those bytes are levels, not hops, and the hop
+    /// list the originator wrote is in the payload (`mc:src/Mesh.cpp:48-56`).
+    fn framed_trace(payload: &[u8], path_len_byte: u8, levels: &[u8]) -> McFraming {
+        let mut raw = vec![(PT_TRACE << 2) | ROUTE_DIRECT, path_len_byte];
+        raw.extend_from_slice(levels);
+        raw.extend_from_slice(payload);
+        Frame::parse(&raw).expect("a well-formed trace").framing()
+    }
+
+    /// `trace_tag | auth_code | flags | hop list` — the payload a `sendDirect`
+    /// TRACE carries (`mc:src/Mesh.cpp:698-702`), unencrypted.
+    fn trace_payload(flags: u8, hops: &[u8]) -> Vec<u8> {
         let mut p = 0xAABB_CCDD_u32.to_le_bytes().to_vec();
         p.extend_from_slice(&0x1122_3344_u32.to_le_bytes());
-        p.push(0x02); // flags: path_sz 2, upper bits reserved
-        p.extend_from_slice(&[-37i8 as u8, 40]); // two collected levels
+        p.push(flags);
+        p.extend_from_slice(hops);
+        p
+    }
+
+    #[test]
+    fn a_trace_frames_its_header_and_level_count() {
+        // Two hops listed, one relay already crossed: the hop list is not
+        // exhausted, so this is neither our destination nor a complete trace.
+        let p = trace_payload(0x00, &[0xB4, 0x35]);
         assert_eq!(
-            framed(PT_TRACE, &p),
+            framed_trace(&p, 0x01, &[-37i8 as u8]),
+            McFraming::Trace {
+                trace_tag: 0xAABB_CCDD,
+                auth_code: 0x1122_3344,
+                path_sz: 0,
+                entry_bytes: 1,
+                targets: 2,
+                levels: 1,
+                terminates: false,
+            }
+        );
+        // Every listed hop has left a level behind: this is the arm firmware
+        // reads as "TRACE has reached end of given path" (`:56`).
+        assert_eq!(
+            framed_trace(&p, 0x02, &[0x00, 0x00]),
+            McFraming::Trace {
+                trace_tag: 0xAABB_CCDD,
+                auth_code: 0x1122_3344,
+                path_sz: 0,
+                entry_bytes: 1,
+                targets: 2,
+                levels: 2,
+                terminates: true,
+            }
+        );
+        // A wider mesh: the v1.11+ code 2 means four bytes an entry, and the
+        // counts are entries, not bytes (`len / (1 << path_sz)`).
+        let wide = trace_payload(0x02, &[1; 8]);
+        assert_eq!(
+            framed_trace(&wide, 0x41, &[0; 2]),
             McFraming::Trace {
                 trace_tag: 0xAABB_CCDD,
                 auth_code: 0x1122_3344,
                 path_sz: 2,
-                snr_levels: 2,
+                entry_bytes: 4,
+                targets: 2,
+                levels: 1,
+                terminates: false,
             }
         );
-        // Short by one byte of the nine a trace needs.
+        // Short by one byte of the nine a trace header needs.
         assert_eq!(framed(PT_TRACE, &p[..8]), McFraming::TooShort { needs: 9 });
     }
 
@@ -1711,6 +1793,11 @@ pub mod relay {
         /// Our hash is not in the collected path: the trace does not run through
         /// us, and a repeater that answers anyway invents a hop.
         NotOurs,
+        /// `offset >= len`: the trace's hop list is exhausted, so it has reached
+        /// the node it was aimed at (`Mesh.cpp:56`, which calls `onTraceRecv`).
+        /// A repeater has nothing to append and the protocol has **no trace
+        /// reply**, so this is not a frame to transmit — only one to record.
+        Terminates,
         /// Parsed, but too short for `trace_tag | auth_code | flags`.
         TooShort,
         /// The collected path is already at `MAX_PATH_SIZE` (64, `Packet.h:49`).
@@ -1725,8 +1812,37 @@ pub mod relay {
         /// starting after `trace_tag(4) | auth_code(4) | flags(1)`. The header
         /// `path` does **not** hold these hashes: a relay appends its
         /// quarter-dB SNR there (`:61`), one byte per hop already crossed.
-        fn trace_hops(&self) -> Option<&'a [u8]> {
+        ///
+        /// Each entry is `1 << (flags & 3)` bytes wide, so a caller that names a
+        /// hop has to read the width from `flags` before slicing.
+        pub fn trace_hops(&self) -> Option<&'a [u8]> {
             self.payload.get(9..)
+        }
+
+        /// Byte width of one [`Self::trace_hops`] entry: `1 << path_sz`, the
+        /// v1.11+ 2-bit code in the flags byte (`Mesh.cpp:52`).
+        pub fn trace_entry_size(&self) -> usize {
+            1 << (self.payload.get(8).copied().unwrap_or(0) & 0x03) as usize
+        }
+
+        /// Whether this TRACE has collected every hop its originator listed,
+        /// which is how MeshCore recognises **its own destination**: the arm at
+        /// `mc:src/Mesh.cpp:56` tests `offset >= len` and calls `onTraceRecv()`.
+        /// A repeater's override of that hook is empty, so stock firmware does
+        /// nothing here — which is why this daemon records the frame and puts
+        /// **nothing** on air (there is no reply frame in the protocol to send).
+        pub fn trace_terminates(&self) -> bool {
+            if self.payload_type() != crate::PT_TRACE || !self.is_direct() {
+                return false;
+            }
+            match self.trace_hops() {
+                // A payload shorter than the nine bytes a trace header needs:
+                // upstream logs "incomplete" and drops the frame at the same
+                // point, so this is not a destination. A nine-byte payload —
+                // an empty hop list — *is*: `offset >= len` with len 0.
+                None => false,
+                Some(h) => self.path_hops() * self.trace_entry_size() >= h.len(),
+            }
         }
     }
 
@@ -1773,9 +1889,10 @@ pub mod relay {
         let offset = passed * entry;
         // `offset >= len`: the trace has reached the end of its given hop list
         // (`Mesh.cpp:56` — the destination's arm). A repeater has no
-        // `onTraceRecv` to run and nothing to append, so it is not ours.
+        // `onTraceRecv` to run and nothing to append, so it is named, not
+        // relayed. Same condition as [`Frame::trace_terminates`], one arithmetic.
         if offset >= hops.len() {
-            return TraceRelay::NotOurs;
+            return TraceRelay::Terminates;
         }
         if own.len() < entry || hops.len() - offset < entry {
             return TraceRelay::NotOurs;
