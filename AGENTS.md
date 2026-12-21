@@ -3634,6 +3634,41 @@ there still a pinging problem?").** The evidence, from fadeface's own log:
   `next_epoch` — not the local one. The witness still owed is the operator's: the app
   reading `Direct` after one click, then a tracepath over that path.
 
+**MeshCore advert forwarding is on by default, and the advert log line names its
+frame (2026-12-21, operator decision when asked: forward adverts on both boxes and
+as the code default; keep TRACE stock — no reply).** `[mc_relay] adverts` was
+`false`, so both deployed boxes logged `mc fwd skip: advert` on every advert they
+heard while the air's other repeaters copy them (facts 20/31's `11 01 b4 …`,
+`11 01 35 …`). The reason to forward is the same fact that made the ping round
+unsolvable: **an advert is the only MeshCore frame that carries an identity**, and
+the app learns a contact's `out_path` from the **flood** advert's relay stamps
+(`CMD_GET_ADVERT_PATH` → `updateContactFromFrame`), so a segment that drops adverts
+makes every node behind it unnameable and untraceable — and a **zero-hop** advert,
+which is what `Send 0-Hop Advert` sends, fixes only a listener already in earshot,
+because a direct frame with an empty path has nothing for a repeater to extend.
+Firmware's `routeRecvPacket` (`mc:src/Mesh.cpp:252-288`) has no advert exception at
+all. This is the third invented-conservative-default corrected here after
+`max_hops = 3` and `same_slot = false`; the storm argument is bounded by mechanisms
+firmware already relies on (the Ed25519 verify a forged advert cannot pass, the
+packet-hash dedup that turns our own copy into `mc dup`, the strictly-newer
+timestamp — fact 23). `adverts = false` remains the off switch and saves ~0.76 s of
+air per advert; the skip runs **before** the verify, so refusing costs nothing. The
+gate is unchanged in code (`pt == PT_ADVERT && !rl.adverts`), only the `Default`
+moved, and `mc fwd skip: advert` is now an explicit operator choice rather than a
+silent one. The second half is instrumentation: `emit_frame`'s receipt carries the
+frame head (`f=…`) like the relay line already did, because the two advert forms
+differ in **one byte** — `0x11` flood vs `0x12` direct — and without it the log
+cannot answer "which form actually left?" That question is the operator's first
+click after the button, and the answer was previously only inferable from the byte
+count. Verified on a `backend = "sim"` run: the button emits `f=1200…`, the flood
+send `f=1100…`, both `mode=0x20 irq=0x0001`. Graded by `tools/ci.sh` (773
+`rr-daemon` tests), with the default's own assertion added to
+`mc_relay_defaults_to_on_and_goes_dormant_without_an_identity`, and
+`examples/config.mc-sweep.toml` corrected off its retired `max_hops = 3` in the same
+pass. **TRACE stays stock by the same operator's decision**: we reforward a trace
+whose path names us (fact 29's positional fix) and never answer one as destination,
+because a repeater's `onTraceRecv` is a no-op (`Mesh.cpp:42-68`).
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is

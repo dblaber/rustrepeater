@@ -86,8 +86,13 @@ dwell_ms = 2400
 enabled = true
 same_slot = true
 path_hash = "auto"
-max_hops = 3
-adverts = false
+# Both keys are the defaults now and are named here only to show the shape:
+# 64 is firmware's own path-capacity ceiling (an invented 3 refused every frame
+# on a net whose traffic arrived at 9-19 hops), and forwarding adverts is what
+# every other repeater on the air does — an advert is how a distant client learns
+# a node's name and path at all.
+max_hops = 64
+adverts = true
 
 [mc_advertise]
 enabled = true

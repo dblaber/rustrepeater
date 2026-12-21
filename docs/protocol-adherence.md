@@ -148,7 +148,7 @@ answers the question too.)
 **3 — advert signature.** [confirmed] `Mesh::onRecvPacket` builds
 `message = pub_key ‖ ts ‖ app_data`, verifies, and only then calls *both*
 `onAdvertRecv` **and** `routeRecvPacket` (`mc:src/Mesh.cpp:263-283`). Our relay
-gate is `pt == PT_ADVERT && !rl.adverts` (`crates/rr-daemon/src/engine.rs:3061`)
+gate is `pt == PT_ADVERT && !rl.adverts` (`crates/rr-daemon/src/engine.rs:7077`)
 and `parse_advert` never verifies
 (`crates/rustmesh-meshcore/src/lib.rs:725-745`) even though `identity::verify` exists
 and is already used on the TX side (`crates/rr-daemon/src/advertise.rs:219`).

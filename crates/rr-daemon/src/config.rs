@@ -1822,7 +1822,34 @@ pub struct McRelay {
     /// 2026-12-20 outage was the old default of 3 refusing every frame on a net
     /// whose traffic arrived at 9–19 hops, leaving the relay armed and silent.
     pub max_hops: usize,
-    /// Also forward `ADVERT` floods (they storm harder than chat traffic).
+    /// Also forward `ADVERT` floods.
+    ///
+    /// **On by default, because that is what every other repeater on the air
+    /// does.** `Mesh::routeRecvPacket` has no advert exception at all: an ADVERT
+    /// flood reaches `forwardForSend` like any other (`mc:src/Mesh.cpp:252-288`,
+    /// where the signature is verified *before* it stores the contact **or**
+    /// forwards the packet), and the 2026-11-24/25 captures on this net prove it
+    /// live — `11 01 b4 78…` and `11 01 35 78…` are two repeaters' stamped copies
+    /// of a third node's advert (facts 20 and 31).
+    ///
+    /// This matters more than it looks: **an advert is the only frame that
+    /// teaches a client who a node is and how to reach it.** A repeater that
+    /// drops them is a hole in exactly the mechanism a distant client needs — a
+    /// far phone learns a contact's path from the *flood* advert's relay stamps
+    /// (`populateContactFromAdvert` ← `CMD_GET_ADVERT_PATH`), and a repeater that
+    /// refuses to carry one leaves every node behind it unnameable and
+    /// untraceable. The old `false` was our own invented caution, the same class
+    /// as the `max_hops = 3` and `same_slot = false` outages: a conservative
+    /// default that reads as a broken network.
+    ///
+    /// The storm concern is real but already bounded by mechanisms firmware
+    /// relies on: the Ed25519 verify (a forged advert is dropped by every real
+    /// node, so we would be its only carrier — gap 3), the packet-hash dedup (a
+    /// copy we hear back is `mc dup`, never a second transmit), and the strictly
+    /// newer timestamp a re-advert needs (fact 23). A repeater advert is ~0.76 s
+    /// of air; an operator who wants that back sets `false`, and the frame is
+    /// then skipped *before* the verify, so the cost of refusing is one ed25519
+    /// check we do not pay.
     pub adverts: bool,
     /// Forward back out the very slot the frame was heard on.
     ///
@@ -1899,7 +1926,7 @@ impl Default for McRelay {
         Self {
             enabled: None,
             max_hops: 64,
-            adverts: false,
+            adverts: true,
             same_slot: true,
             path_hash: None,
             forward_delay_ms: None,
@@ -5514,6 +5541,16 @@ path_hash = "0xa7c3f1"
         assert!(dormant.any_mc_slot_relaying(), "the default is on");
         assert!(!dormant.mc_relay_explicitly_asked());
         assert!(dormant.mc_relay.path_hash_is_auto(), "absent key = auto");
+        // And it forwards adverts, because that is what every other repeater on
+        // the air does (fact 31's captured `11 01 b4 …` / `11 01 35 …`): the old
+        // `false` made our segment a hole in the one mechanism that teaches a
+        // distant client a node's name and path. The deployed boxes ran
+        // `adverts = false` and logged `mc fwd skip: advert` on every one.
+        assert!(dormant.mc_relay.adverts, "advert forwarding is on");
+        // An operator who wants the airtime back still can, and that is the
+        // only way the skip arm is reachable.
+        let no_adverts = parse(&format!("{mc}[mc_relay]\nadverts = false\n"));
+        assert!(!no_adverts.mc_relay.adverts);
 
         // Same file plus an identity: the absent key resolves from it.
         let armed = parse(&format!("{mc}{row}"));
