@@ -6456,12 +6456,12 @@ fn mc_trace_relay(
             sink,
             "tx-mc",
             format!(
-                "    mc trace {} -> slot {} len={} hops={} stamp={} delay={:?} airtime={:?}",
+                "    mc trace {} -> slot {} len={} hops={} snr={} delay={:?} airtime={:?}",
                 f.type_name(),
                 cfg.scan_plan()[eg].name,
                 copy.len(),
                 f.path_hops() + 1,
-                fmt_path_hash(own),
+                snr_s(snr4),
                 delay,
                 airtime
             ),
@@ -13580,13 +13580,16 @@ path = "{state_s}"
         );
         assert!(until(|| air.is_rx(0)), "the board never settled into RX");
 
-        // A direct TRACE carrying our hash in its one collected entry, with one
-        // level for that hop. `Packet::writeTo` order in `direct_trace`.
-        let mut trace = vec![(rustmesh_meshcore::PT_TRACE << 2) | 0x02u8, 0x01, own[0]];
+        // A direct TRACE whose **hop list** rides in the payload and names us
+        // as the next hop; no SNR has been collected yet (`path_len = 0`).
+        // Firmware matches the next hop positionally at `payload[9 + n<<path_sz]`
+        // (`Mesh.cpp:53-58`) — the header path is for appended SNRs, not hops.
+        let mut trace = vec![(rustmesh_meshcore::PT_TRACE << 2) | 0x02u8, 0x00];
         trace.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes()); // trace_tag
         trace.extend_from_slice(&0u32.to_le_bytes()); // auth_code
         trace.push(0); // flags: path_sz 0
-        trace.push(40); // the level already collected
+        trace.extend_from_slice(&[own[0]]); // the hop list: us
+        let payload_at_inject = trace[2..].to_vec();
         assert!(air.inject_as(0, &trace, MC_AIRFRAME), "node 0 is not open");
 
         let aired = until(|| {
@@ -13594,7 +13597,7 @@ path = "{state_s}"
                 rustmesh_meshcore::Frame::parse(f).is_some_and(|p| {
                     p.payload_type() == rustmesh_meshcore::PT_TRACE
                         && p.is_direct()
-                        && p.path_hops() == 2
+                        && p.path_hops() == 1
                 })
             })
         });
@@ -13618,8 +13621,12 @@ path = "{state_s}"
         // nothing for — so the exact value is whatever the run heard, which this
         // test cannot predict. Only its presence is ours to assert.
         let copy = rustmesh_meshcore::Frame::parse(&copies[0]).expect("the copy parses");
-        assert_eq!(copy.path.len(), 2, "one entry gained, nothing else");
-        assert_eq!(copy.path[0], own[0], "the hop that named us survives");
+        assert_eq!(copy.path.len(), 1, "one SNR gained, nothing else");
+        assert_eq!(
+            copy.payload,
+            &payload_at_inject[..],
+            "tag, auth, flags and the hop list travel verbatim"
+        );
 
         stop.request();
         run.join().expect("the scan loop").expect("clean stop");

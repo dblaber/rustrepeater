@@ -1179,59 +1179,88 @@ mod tests {
         assert_eq!(short.anon_hashes(), None, "one byte is not a pair");
     }
 
-    /// A direct TRACE exactly as `Packet::writeTo` lays one out
-    /// (`mc:src/Packet.cpp:52-63`): header, `path_len`, collected path, payload
-    /// (`trace_tag | auth_code | flags`, then the levels).
-    fn direct_trace(path: &[u8], tag: u32, levels: &[u8], path_sz: u8) -> Vec<u8> {
+    /// A direct TRACE exactly as the **originator** lays one out: the hop list
+    /// travels at the end of the **payload** (`sendDirect` appends it there for
+    /// TRACE, `mc:src/Mesh.cpp:698-702`), the header `path` holds only the SNRs
+    /// relays append (`:61`), and `flags` carries the hop-entry size code.
+    fn trace_frame(hops: &[u8], snrs: &[u8], entry_code: u8) -> Vec<u8> {
         let mut out = vec![(PT_TRACE << 2) | ROUTE_DIRECT];
-        out.push((path_sz << 6) | path.len() as u8);
-        out.extend_from_slice(path);
-        out.extend_from_slice(&tag.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // auth_code
-        out.push(path_sz);
-        out.extend_from_slice(levels);
+        out.push(snrs.len() as u8); // size bits 0: an SNR entry is one byte
+        out.extend_from_slice(snrs);
+        out.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        out.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        out.push(entry_code);
+        out.extend_from_slice(hops);
         out
     }
 
-    /// Gap 28: a direct TRACE whose path runs through us comes back with our
-    /// level appended — everything else byte-identical.
+    /// Gap 28: a direct TRACE whose **next hop** is us comes back with our
+    /// level appended — everything else byte-identical. The match is
+    /// positional: on a copy with `n` SNRs collected, the expected hop is
+    /// `payload[9 + n << path_sz]` (`mc:src/Mesh.cpp:53-58`), never a scan of
+    /// the header path.
     #[test]
     fn a_direct_trace_is_reforwarded_with_our_snr_on_the_path() {
         let own = [0x7d];
-        // One hop already collected, and one level for it.
-        let raw = direct_trace(&[0x7d], 0xDEAD_BEEF, &[32], 0);
+        let raw = trace_frame(&[0x7d, 0x42], &[], 0);
         let f = Frame::parse(&raw).expect("a direct TRACE parses");
         assert!(f.is_direct() && !f.is_flood());
-        assert_eq!(f.path_hops(), 1);
+        assert_eq!(f.path_hops(), 0, "the originator collects no SNRs");
 
         let relay::TraceRelay::Reforward(copy) = relay::relay_trace(&raw, &own, Some(-37)) else {
-            panic!("our hash is on the path, so the trace is ours to relay");
+            panic!("the first hop is us, so the trace is ours to relay");
         };
-        // Header untouched, path grew by exactly one byte, payload verbatim.
+        // Header untouched, one SNR byte appended, payload verbatim.
         assert_eq!(copy[0], raw[0], "the header is not rewritten");
         let g = Frame::parse(&copy).expect("the copy parses");
-        assert_eq!(g.path_hops(), 2);
-        assert_eq!(g.path[1], 0xDBu8, "-37 quarter-dB is 0xDB as an int8");
+        assert_eq!(g.path_hops(), 1);
+        assert_eq!(g.path, &[0xDB][..], "-37 quarter-dB is 0xDB as an int8");
         assert_eq!(g.payload, f.payload, "the payload is not ours to change");
         assert_eq!(g.path_hash_size, f.path_hash_size, "the size bits are kept");
+
+        // The next hop (0x42) is matched at SNR count 1 — the header path now
+        // holds the SNR, not a hop hash.
+        let relay::TraceRelay::Reforward(copy2) = relay::relay_trace(&copy, &[0x42], Some(8))
+        else {
+            panic!("the second hop is us");
+        };
+        let h = Frame::parse(&copy2).expect("the second copy parses");
+        assert_eq!(h.path_hops(), 2);
+        assert_eq!(h.path, &[0xDB, 0x08][..]);
+        assert_eq!(h.payload, f.payload);
     }
 
-    /// Gap 28: the three refusals that make this a *relay* rule rather than a
+    /// Gap 28: the refusals that make this a *relay* rule rather than a
     /// "forward anything direct" rule.
     #[test]
     fn a_direct_trace_not_on_our_path_is_not_ours() {
-        // Somebody else's path: forwarding would add a hop to a trace that
-        // never crossed us.
-        let theirs = direct_trace(&[0x35], 1, &[8], 0);
+        // Position matters: our byte appears in the hop list, but not as the
+        // next expected hop — relaying would add a hop to a trace that has
+        // not reached us yet.
+        let later = trace_frame(&[0x42, 0x7d], &[], 0);
+        assert_eq!(
+            relay::relay_trace(&later, &[0x7d], Some(4)),
+            relay::TraceRelay::NotOurs
+        );
+        // The next hop is another node.
+        let theirs = trace_frame(&[0x35], &[], 0);
         assert_eq!(
             relay::relay_trace(&theirs, &[0x7d], Some(4)),
             relay::TraceRelay::NotOurs
         );
-        // Our hash, but no level: there is no byte to append, and writing one
-        // would put an invented reading on the trace.
-        let ours = direct_trace(&[0x7d], 1, &[8], 0);
+        // Our hop, but no level to append: there is no byte to write, and a
+        // fabricated one would be a reading nobody measured.
+        let ours = trace_frame(&[0x7d], &[], 0);
         assert_eq!(
             relay::relay_trace(&ours, &[0x7d], None),
+            relay::TraceRelay::NotOurs
+        );
+        // The destination arm (`Mesh.cpp:56`): every given hop has been
+        // crossed, and a stock repeater's `onTraceRecv` is a no-op — nothing
+        // to append, nothing to answer.
+        let ended = trace_frame(&[0x7d], &[0x20], 0);
+        assert_eq!(
+            relay::relay_trace(&ended, &[0x7d], Some(4)),
             relay::TraceRelay::NotOurs
         );
         // A flood TRACE is refused by `sendFlood` outright (`Mesh.cpp:638-641`).
@@ -1241,54 +1270,54 @@ mod tests {
             relay::TraceRelay::NotOurs
         );
         // Too short for `trace_tag | auth_code | flags`.
-        let mut short = vec![(PT_TRACE << 2) | ROUTE_DIRECT, 0x01, 0x7d];
-        short.extend_from_slice(&[1, 2, 3]);
+        let short = vec![(PT_TRACE << 2) | ROUTE_DIRECT, 0x00, 1, 2, 3];
         assert_eq!(
             relay::relay_trace(&short, &[0x7d], Some(4)),
             relay::TraceRelay::TooShort
         );
     }
 
+    /// The two low bits of `flags` size a hop entry (`1 << code`, `Mesh.cpp:50`),
+    /// so a 2-byte trace matches two bytes — and a one-byte `own` cannot stand
+    /// in for it.
+    #[test]
+    fn a_two_byte_trace_entry_matches_two_bytes() {
+        let raw = trace_frame(&[0x7d, 0x11, 0x42, 0x22], &[], 1);
+        let relay::TraceRelay::Reforward(copy) = relay::relay_trace(&raw, &[0x7d, 0x11], Some(-10))
+        else {
+            panic!("the two-byte first hop is us");
+        };
+        assert_eq!(Frame::parse(&copy).expect("parses").path_hops(), 1);
+        assert_eq!(
+            relay::relay_trace(&copy, &[0x7d, 0x99], Some(1)),
+            relay::TraceRelay::NotOurs,
+            "the next entry is 0x42 0x22, not us"
+        );
+    }
+
     /// Gap 28: a full path array is a trace we cannot join, not one we
     /// truncate. Upstream's guard is `path_len < MAX_PATH_SIZE` on a 64-byte
     /// array (`Packet.h:49`, `Mesh.cpp:43`), so this is the boundary the code
-    /// must respect: 63 entries appends, 64 cannot.
+    /// must respect: 62 SNRs appends a 63rd, 63 cannot.
     #[test]
     fn a_trace_is_not_appended_past_the_path_array() {
-        // 63 collected entries fill all but one byte of the array: room for our
-        // level, so the copy goes out.
-        let room = {
-            let mut raw = vec![(PT_TRACE << 2) | ROUTE_DIRECT, 63];
-            raw.extend_from_slice(&[0x7du8; 63]);
-            raw.extend_from_slice(&7u32.to_le_bytes());
-            raw.extend_from_slice(&0u32.to_le_bytes());
-            raw.push(0);
-            raw
-        };
-        let f = Frame::parse(&room).expect("63 entries parse");
-        assert_eq!(f.path_hops(), 63);
-        // 63 entries is already the widest count a 6-bit field can spell, so
-        // this is the *full* case: appending would wrap `path_len` to 0x40 and
-        // leave a peer reading size 2 / count 0 — the trap `append_path`
-        // avoids with the same `n >= 63` guard.
+        let hops = vec![0x7du8; 64];
+        // 63 SNRs is the widest count a 6-bit field spells; appending a 64th
+        // would wrap `path_len` and a peer would read the wrong size/count.
+        let full = trace_frame(&hops, &[0x20u8; 63], 0);
         assert_eq!(
-            relay::relay_trace(&room, &[0x7d], Some(1)),
+            relay::relay_trace(&full, &[0x7d], Some(1)),
             relay::TraceRelay::PathFull
         );
-
-        // Two entries of room: the copy goes out and parses to one more hop.
-        let mut two = vec![(PT_TRACE << 2) | ROUTE_DIRECT, 1];
-        two.push(0x7d);
-        two.extend_from_slice(&7u32.to_le_bytes());
-        two.extend_from_slice(&0u32.to_le_bytes());
-        two.push(0);
-        let g = match relay::relay_trace(&two, &[0x7d], Some(1)) {
-            relay::TraceRelay::Reforward(c) => {
-                Frame::parse(&c).expect("the copy parses").path_hops()
-            }
-            other => panic!("a one-hop trace is ours to relay, got {other:?}"),
+        // 62 SNRs: room for ours, so the copy goes out with count 63.
+        let room = trace_frame(&hops, &[0x20u8; 62], 0);
+        let relay::TraceRelay::Reforward(copy) = relay::relay_trace(&room, &[0x7d], Some(1)) else {
+            panic!("62 SNRs leaves room for ours");
         };
-        assert_eq!(g, 2);
+        assert_eq!(
+            Frame::parse(&copy).expect("the copy parses").path_hops(),
+            63
+        );
     }
 
     /// Gap 13: the five payload types this module named but never framed. Each
@@ -1691,21 +1720,27 @@ pub mod relay {
     }
 
     impl<'a> Frame<'a> {
-        /// Whether a direct-routed TRACE's collected `path` already names us —
-        /// the test upstream makes with `self_id.isHashMatch(path,
-        /// getPathHashSize())` (`mc:src/Mesh.cpp:58` compares the entry against
-        /// our public key's prefix, which is `own`).
-        fn trace_names_me(&self, own: &[u8]) -> bool {
-            let entry = self.path_hash_size as usize;
-            own.len() >= entry
-                && self.path.len().is_multiple_of(entry)
-                && self.path.chunks(entry).any(|e| e == &own[..entry])
+        /// The trace's own hop list — the bytes the originator appended to the
+        /// **payload** (`sendDirect` for TRACE, `mc:src/Mesh.cpp:698-702`),
+        /// starting after `trace_tag(4) | auth_code(4) | flags(1)`. The header
+        /// `path` does **not** hold these hashes: a relay appends its
+        /// quarter-dB SNR there (`:61`), one byte per hop already crossed.
+        fn trace_hops(&self) -> Option<&'a [u8]> {
+            self.payload.get(9..)
         }
     }
 
     /// Relay a direct-routed TRACE the way a MeshCore repeater does
-    /// (`mc:src/Mesh.cpp:42-68`): if our hash sits in the collected path, append
-    /// the quarter-dB SNR this frame arrived with and return the copy.
+    /// (`mc:src/Mesh.cpp:42-68`) — and the rule is **positional**, not a scan.
+    ///
+    /// The originator stores the hop list at the end of the **payload** and
+    /// starts with `path_len = 0`. Each relay that is the next hop appends its
+    /// SNR to the **header path** and retransmits, so on a copy with `n` SNRs
+    /// collected, the next expected hop is `payload[9 + n << path_sz]`
+    /// (`:53-58`). A trace whose next entry is a different node is not ours to
+    /// relay, and once `offset >= len` the trace has reached the end of its
+    /// list — the destination arm; stock repeater firmware's `onTraceRecv` is a
+    /// no-op (`MyMesh.cpp`'s override is empty), so we do not resurrect it.
     ///
     /// `own` is our path hash — the same public-key prefix `[mc_relay]
     /// path_hash` derives — and `snr4` is the measured level in quarter-dB,
@@ -1728,12 +1763,25 @@ pub mod relay {
         if f.payload_type() != crate::PT_TRACE || !f.is_direct() {
             return TraceRelay::NotOurs;
         }
-        // trace_tag(4) | auth_code(4) | flags(1), then the levels.
-        if f.payload.len() < 9 {
+        // trace_tag(4) | auth_code(4) | flags(1), then the hop list.
+        let Some(hops) = f.trace_hops() else {
             return TraceRelay::TooShort;
-        }
-        if !f.trace_names_me(own) {
+        };
+        let path_sz = (f.payload[8] & 0x03) as usize; // v1.11+: 2 bits, entry = 1 << code
+        let entry = 1usize << path_sz;
+        let passed = f.path_hops();
+        let offset = passed * entry;
+        // `offset >= len`: the trace has reached the end of its given hop list
+        // (`Mesh.cpp:56` — the destination's arm). A repeater has no
+        // `onTraceRecv` to run and nothing to append, so it is not ours.
+        if offset >= hops.len() {
             return TraceRelay::NotOurs;
+        }
+        if own.len() < entry || hops.len() - offset < entry {
+            return TraceRelay::NotOurs;
+        }
+        if hops[offset..offset + entry] != own[..entry] {
+            return TraceRelay::NotOurs; // the next hop is another node
         }
         let Some(q4) = snr4 else {
             return TraceRelay::NotOurs;
@@ -1743,7 +1791,7 @@ pub mod relay {
         // `path_hops() + 1 > 63`, not the array's length. Wrapping the count
         // instead writes `path_len` 0x40, which a peer reads as size 2 / count 0:
         // a trace that silently loses every hop.
-        if f.path_hops() + 1 > 63 || f.path.len() + 1 > MAX_PATH_BYTES {
+        if passed + 1 > 63 || f.path.len() + 1 > MAX_PATH_BYTES {
             return TraceRelay::PathFull;
         }
         let mut out = Vec::with_capacity(raw.len() + 1);
@@ -1752,9 +1800,10 @@ pub mod relay {
             out.extend_from_slice(&t[0].to_le_bytes());
             out.extend_from_slice(&t[1].to_le_bytes());
         }
-        // `path[path_len++] = (int8_t)(getSNR()*4)`: appended after the entries
-        // already there, with the hash_size bits kept and only the count moved.
-        out.push(((f.path_hash_size - 1) << 6) | (f.path_hops() as u8 + 1));
+        // `path[path_len++] = (int8_t)(getSNR()*4)`: appended after the SNRs
+        // already there, with the size bits kept and only the count moved. The
+        // payload (tag | auth | flags | hop list) travels verbatim.
+        out.push(((f.path_hash_size - 1) << 6) | (passed as u8 + 1));
         out.extend_from_slice(f.path);
         out.push(q4 as u8);
         out.extend_from_slice(f.payload);
