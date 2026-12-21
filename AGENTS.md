@@ -3408,6 +3408,77 @@ which is the operator's direction decision. Pinned by
 whose contrast half (the default `same_slot`, the single-radio shape) asserts
 silence.
 
+**An identity removes cleanly: the auto path_hash refusal became dormancy, and
+the ping root cause turned out to be a first-byte collision (2026-12-21,
+operator ask: "please fix, an identity should easilly be removed/added. It
+shold disable any slots that all ready use that identity until a new one is
+replaced" — the continuation of the ping/traceroute round, whose root cause
+this session also pinned).**
+
+**The ping root cause is a first-hash-byte collision, not a responder bug.**
+Forensics on fadeface found that frames addressed to any current or retired id
+**never arrived** — Meshtastic `to=698B5BCB` (current) and `to=9D211C4E`
+(retired): zero; MeshCore `to=0x78` (current prefix) and `to=0x02` (retired):
+zero; not one `mc request skipped:` or `reply ->` line in the whole log — while
+the responder is proven alive by three sim tests
+(`an_anon_clock_request_is_answered_and_rate_limited`,
+`a_flood_status_request_draws_a_path_return_and_a_replay_is_refused`,
+`a_meshcore_unicast_reports_both_addresses_without_naming_a_node`). The
+neighbour table shows why: fadeface's node `788344` and **BIRDSEYE ROUTER's
+`78c372`** share the leading hash byte `0x78`, and MeshCore's ANON_REQ
+addressing works on the 1-byte dest — the app resolves "prefix 78" to two
+repeaters and the ping is never addressed or encrypted for fadeface's full
+key. Remove+rebroadcast cannot fix it (BIRDSEYE stays on the net); the fix is
+**regenerating fadeface's identity with a non-`78` first byte**, which needs
+the remove flow to work.
+
+**The remove flow was bricked by a bail in `Config::validate`.** Removing the
+MeshCore identity `path_hash = "auto"` resolves from answered a refusal
+("Not saved"): an explicit relay ask (`enabled = true`) + `auto` + no armed
+identity was a bail. But that state is **dormant and safe** — the engine
+provably never airs a MeshCore copy without a stamp (the flood path's no-stamp
+arm and the bridge both drop it; the only two production `forward_for_relay`
+sites are gated on `own_path_hash`), the startup banner already declares
+dormancy in words, and the default-on relay already treated this exact state as
+dormant. Refusing the explicit case was inconsistent and blocked the one flow
+an operator must be able to finish. The bail is gone: `auto` + no identity is
+dormancy for an explicit ask too, while a `path_hash` that is **neither**
+`"auto"` **nor** valid hex is still refused (a value typed wrong, not a state
+to wait out). Slot detachment on remove already existed
+(`detach_slot_identity`); the refusal was the only blocker.
+
+**The dormancy warning asks the engine's real question, not a looser one.**
+The first version warned on `!mc_advert_armed()` ("some mc_advertise entity is
+enabled") — but the engine arms an advertiser only for an entity a slot
+**carries** (`Advertiser::from_entity` resolves `identity_egress_id`, and a
+declared row "must not borrow the first slot of its kind"), so an enabled
+row no slot references leaves the relay dormant exactly like no row at all —
+and the warning missed it. That is fadeface's live shape after its detach:
+`mc_advertise-2` enabled, `meshcore-2` carrying `identities = []`, relay
+DORMANT in the log. The warning now asks *is there an enabled mc_advertise
+entity with an egress slot*, and its wording names both remedies (add one; or
+assign the one you have to a slot). The same correction swept every place that
+still described the old refusal: `McRelay::enabled`'s doc, `mc_advert_armed`'s
+doc, `mc_relay_api`'s header and repair comment, the openapi description,
+`web-api.md`, `containerization.md`, the example seed, and the DORMANT banner
+itself — the "(on by default)" parenthetical is gone (an explicit ask reaches
+that arm now), the auto arm asks the carried question instead of "does its key
+file exist" (a missing key is created on the spot, never a cause), and the
+advice names carrying the identity on a slot, because generating alone does
+not arm it.
+
+Pinned by tests: `disabling_the_last_advert_goes_dormant_not_refused`,
+`removing_the_last_stamping_advert_goes_dormant` (an additive write while the
+built-in table stamps warns nothing → disabling it, leaving an unassigned row,
+warns → removing warns),
+`removing_and_regenerating_the_relay_stamp_identity_round_trips` (the
+operator's click path: remove → dormant warning → generate → armed again;
+generate-while-unassigned is still dormant), and
+`auto_path_hash_is_the_identity_and_goes_dormant_without_one`. The `MC_RELAY`
+fixture's slot now **carries** `mc-main`, so the fixture matches what its own
+doc claims. 768 `rr-daemon` tests green, workspace green, clippy + rustdoc
+`-D warnings`, copy-lint ratchet unchanged (served 4, log 33).
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is
