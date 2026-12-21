@@ -1776,7 +1776,12 @@ pub fn relay_run_view(
             mt.name, mt.relay
         );
     }
-    if cfg.any_mc_slot_relaying() {
+    // A monitor run never forwards, so this banner stays out of its log: the
+    // `[monitor] RX only` line already says what the run does, and a DORMANT
+    // line there misread a monitor run's un-armed advertiser as a missing
+    // identity — the 2026-12-21 fadeface boot printed exactly that over a box
+    // whose relay was configured, stamped and one mode-switch away from air.
+    if !monitor && cfg.any_mc_slot_relaying() {
         // The honest count: egress over the *relaying MeshCore* slots. Summing
         // the whole plan counted the Meshtastic slot's dead-code egress, and a
         // `same_slot = false` one-MeshCore-slot plan read "1 forward target"
@@ -1814,6 +1819,16 @@ pub fn relay_run_view(
                 // here rather than turning every heard frame into a skip line.
                 let why = match cfg.mc_relay.path_hash.as_deref() {
                     None => "no MeshCore identity to stamp with".to_string(),
+                    // "auto" is a valid ask; landing here with it means the
+                    // key behind it never resolved (no identity armed yet, or
+                    // a key file that is not there), not that the value is
+                    // wrong — the old wording blamed the value and read as a
+                    // config error on a perfectly configured fresh box.
+                    Some("auto") => {
+                        "path_hash \"auto\" found no MeshCore identity key to resolve from \
+                         — is a MeshCore identity armed on a slot, and does its key file exist?"
+                            .to_string()
+                    }
                     Some(raw) => format!("path_hash {raw:?} reads as neither hex nor \"auto\""),
                 };
                 println!(
@@ -2101,7 +2116,10 @@ pub fn relay_run_view(
                 }
                 continue;
             }
-            print_restart_intent(&target);
+            // This loop parks the dashboard's mode switch; a scan-stop parks
+            // `Mode` only in the survey loop, so the intent line says
+            // "switching" here, never "scan ending early".
+            print_restart_intent(&target, false);
             restart_target = Some(target);
             break;
         }
@@ -8312,7 +8330,14 @@ pub fn survey_run_stop(cfg: &Config, stop: Stop) -> Result<()> {
 /// operator applying a config file, while a `Survey`/`Mode` pair is a scan
 /// starting or ending, and the operator's repeater is about to stop (or come
 /// back) either way.
-fn print_restart_intent(target: &crate::restart::Target) {
+///
+/// `in_survey` is the loop that parked the request, and the `Mode` arm needs
+/// it because that one variant carries two different events: stopping a scan
+/// early, and the dashboard's mode switch. Telling the operator who clicked
+/// "Switch to relay mode" that their scan is ending would be a lie — the
+/// 2026-12-21 fadeface log printed exactly that, over a mode switch on a box
+/// that was never scanning.
+fn print_restart_intent(target: &crate::restart::Target, in_survey: bool) {
     use crate::restart::Target;
     match target {
         Target::Same => println!("restart requested — stopping cooperatively, then re-exec"),
@@ -8320,10 +8345,19 @@ fn print_restart_intent(target: &crate::restart::Target) {
             "scan requested — stopping cooperatively, then walking the [survey] grid for \
              {secs}s; relaying is off meanwhile, and `{resume}` resumes when the window closes"
         ),
-        Target::Mode(mode) => println!(
-            "scan ending early — stopping cooperatively, then resuming `{mode}` (the window's \
-             deadline is dropped)"
-        ),
+        Target::Mode(mode) => {
+            if in_survey {
+                println!(
+                    "scan ending early — stopping cooperatively, then resuming `{mode}` (the \
+                     window's deadline is dropped)"
+                );
+            } else {
+                println!(
+                    "switching to `{mode}` — stopping cooperatively, then re-execing in the \
+                     new mode"
+                );
+            }
+        }
     }
 }
 
@@ -8513,7 +8547,10 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
                 shared.push_tx("tx-refused", line);
                 continue;
             }
-            print_restart_intent(&target);
+            // The survey loop's `Mode` target is a scan stop (a mode switch is
+            // refused while scanning), so the intent line keeps its
+            // "scan ending early" wording here.
+            print_restart_intent(&target, true);
             restart_target = Some(target);
             break;
         }
