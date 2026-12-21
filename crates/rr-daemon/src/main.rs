@@ -67,8 +67,8 @@ const MODES: [&str; 8] = [
 
 const USAGE: &str = "\
 usage: rustrepeater [mode] [args]
-  run [config.toml]                        relay traffic (default mode)
-  monitor [config.toml]                    RX dump only, no TX
+  run [config.toml]                        relay traffic (transmits)
+  monitor [config.toml]                    RX dump only, no TX (default mode)
   survey [config.toml]                     walk the [survey] grid; RX only, never TX
   tx-test [config.toml]                    transmit one frame, listen for echo
   replay <config.toml> <script.hexl>       offline inject→expect harness
@@ -165,12 +165,16 @@ fn main() -> Result<()> {
             _ => positional.push(a),
         }
     }
-    // A leading mode word is optional ("rustrepeater monitor cfg.toml").
+    // A leading mode word is optional ("rustrepeater monitor cfg.toml"). The
+    // default is **monitor**, not run: this drives a transmitter, and a fresh
+    // deploy that never names a mode should not key it on a frequency the
+    // operator has not confirmed is legal where they are. Relaying is one word
+    // (or one dashboard click) away.
     let mode = positional
         .first()
         .filter(|a| MODES.contains(&a.as_str()))
         .cloned()
-        .unwrap_or_else(|| "run".to_string());
+        .unwrap_or_else(|| "monitor".to_string());
     let rest: Vec<String> = if positional.first().is_some_and(|a| a == &mode) {
         positional[1..].to_vec()
     } else {

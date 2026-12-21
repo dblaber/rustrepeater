@@ -474,8 +474,10 @@ pub struct MqttAir {
     /// `msh/<region>` — firmware's own shape); MeshCore to `rustrepeater/meshcore`.
     pub topic_root: String,
     /// MQTT client identifier. Defaults to `rustrepeater-<radio>-mt` /
-    /// `rustrepeater-<radio>-mc`, because two connections that share an
-    /// identifier disconnect each other in a loop (MQTT-3.1.4-2).
+    /// `rustrepeater-<radio>-mc` **plus a short per-run token** — two boxes that
+    /// never set one would otherwise derive the same name, and two connections
+    /// that share an identifier disconnect each other in a loop (MQTT-3.1.4-2).
+    /// Set this to pin a specific identifier; an explicit value gets no token.
     pub client_id: Option<String>,
 }
 
@@ -484,19 +486,30 @@ impl MqttAir {
     /// engines, one broker, and an identifier each. `suffix` is the airframe's
     /// own (`mt`/`mc`), so the two sessions of one radio never collide.
     pub fn client_id_for(&self, radio: &str, shared_bus: bool, suffix: &str) -> String {
-        let base = self
+        let explicit = self
             .client_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("rustrepeater-{radio}-{suffix}"));
-        if shared_bus
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let base = match explicit {
+            Some(c) => c.to_string(),
+            None => format!("rustrepeater-{radio}-{suffix}"),
+        };
+        let mut id = if shared_bus
             && !base.ends_with(&format!("-{radio}"))
             && !base.ends_with(&format!("-{suffix}-{radio}"))
         {
             format!("{base}-{radio}")
         } else {
             base
+        };
+        // The default id is derived from the radio name, which two deployments
+        // that never set one share; the token keeps their identifiers apart.
+        if explicit.is_none() {
+            id.push('-');
+            id.push_str(unique_token());
         }
+        id
     }
 
     /// `<root>/<radio>` for a fabric, `<root>` for the single-radio run that is
@@ -512,6 +525,27 @@ impl MqttAir {
             root.to_string()
         }
     }
+}
+
+/// A short random token appended to the **default** MQTT client identifier so
+/// two deployments that never set a `client_id` do not collide on one broker.
+///
+/// The default id is derived from the radio name, so every box that leaves it
+/// unset would otherwise answer the same identifier — and MQTT-3.1.4-2 makes the
+/// broker drop one of two connections that share it, in a loop. This token is
+/// drawn once per process (every caller in one run answers the same id, so the
+/// status view and the live session never disagree) and is **not persisted**: a
+/// restart draws a new one, which is harmless for a clean-session publisher and
+/// keeps the id from doubling as a stable fingerprint of the box. An explicit
+/// `client_id` is the operator's to keep unique and is never suffixed.
+fn unique_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        use rand_core::RngCore as _;
+        let mut bytes = [0u8; 3];
+        rand_core::OsRng.fill_bytes(&mut bytes);
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    })
 }
 
 /// A broker an airframe can reach **on its own**: the connection keys that
@@ -6277,10 +6311,11 @@ cr = 5
             solo.mqtt.root_for("up", false, Air::Meshcore, &solo),
             "rustrepeater/meshcore"
         );
-        assert_eq!(
-            solo.mqtt.client_id_for("up", false, Air::Meshcore),
-            "rustrepeater-up-mc",
-            "the airframe suffix keeps the two sessions' identifiers apart"
+        let solo_id = solo.mqtt.client_id_for("up", false, Air::Meshcore);
+        assert!(
+            solo_id.starts_with("rustrepeater-up-mc-"),
+            "the airframe suffix keeps the two sessions' identifiers apart, and \
+             the default now carries a per-run token so two boxes do not collide: {solo_id}"
         );
 
         let mut doc = DOWN.to_string();
@@ -6318,10 +6353,11 @@ url = "mqtt://127.0.0.1:1883"
             down.mqtt.root_for("down", down.fabric, Air::Meshcore, down),
             "rustrepeater/meshcore/down"
         );
-        assert_eq!(
-            down.mqtt.client_id_for("down", down.fabric, Air::Meshcore),
-            "rustrepeater-down-mc-down",
-            "a fabric id carries the airframe suffix and the radio level"
+        let down_id = down.mqtt.client_id_for("down", down.fabric, Air::Meshcore);
+        assert!(
+            down_id.starts_with("rustrepeater-down-mc-down-"),
+            "a fabric id carries the airframe suffix and the radio level, plus \
+             the per-run token: {down_id}"
         );
         assert_ne!(
             up.mqtt.client_id_for("up", up.fabric, Air::Meshcore),

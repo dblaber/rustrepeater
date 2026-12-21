@@ -391,7 +391,10 @@ erasing the other's `online` — and MQTT-3.1.4-2 makes two connections that sha
 client identifier disconnect each other in a loop. The two airframes get distinct
 ids for the same reason one radio does: `rustrepeater-<radio>-mt` and
 `rustrepeater-<radio>-mc`, because two connections that share an identifier
-disconnect each other in a loop. Whether this run is one of *N* publishers comes
+disconnect each other in a loop. The **default** id also carries a short
+per-run token (`rustrepeater-<radio>-mt-<token>`), so two boxes that never set
+a `client_id` do not derive the same name on one broker either; an explicit
+`client_id` is used exactly as written. Whether this run is one of *N* publishers comes
 from `Config::fabric`, not from whether the bridge is enabled: a fabric with
 `[bridge] enabled = false` still runs 2N sessions on one broker, and they cannot
 share an id.

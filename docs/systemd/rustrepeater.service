@@ -4,7 +4,10 @@ After=local-fs.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/rustrepeater run /etc/rustrepeater/config.toml
+# RX-only by default: this drives a transmitter, and a fresh deploy should not
+# key it on a frequency the operator has not confirmed is legal where they are.
+# Change `monitor` to `run` to relay.
+ExecStart=/usr/local/bin/rustrepeater monitor /etc/rustrepeater/config.toml
 Restart=on-failure
 RestartSec=5
 User=rustrepeater

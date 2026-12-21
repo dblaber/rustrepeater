@@ -686,10 +686,11 @@ radio = "down"
                     .root_for(&s.radio.name, s.fabric, crate::config::Air::Meshcore, s),
             );
         }
-        assert_eq!(
-            ids,
-            ["rustrepeater-up-mc-up", "rustrepeater-down-mc-down"],
-            "the airframe suffix and the radio level keep the sessions apart"
+        assert!(
+            ids[0].starts_with("rustrepeater-up-mc-up-")
+                && ids[1].starts_with("rustrepeater-down-mc-down-"),
+            "the airframe suffix and the radio level keep the sessions apart \
+             (plus the per-run token): {ids:?}"
         );
         assert_eq!(
             roots,
@@ -704,11 +705,10 @@ radio = "down"
                 .root_for(&solo.radio.name, false, crate::config::Air::Meshcore, &solo),
             "rustrepeater/meshcore"
         );
-        assert_eq!(
-            solo.mqtt
-                .client_id_for(&solo.radio.name, false, crate::config::Air::Meshcore),
-            "rustrepeater-up-mc"
-        );
+        assert!(solo
+            .mqtt
+            .client_id_for(&solo.radio.name, false, crate::config::Air::Meshcore)
+            .starts_with("rustrepeater-up-mc-"),);
     }
 
     #[test]
@@ -736,7 +736,7 @@ radio = "down"
         assert_ne!(id(&subs[0]), id(&subs[1]), "one id = a disconnect loop");
         assert_ne!(root(&subs[0]), root(&subs[1]), "one topic = one shared lie");
         assert_eq!(root(&subs[1]), "rustrepeater/meshcore/down");
-        assert_eq!(id(&subs[0]), "rustrepeater-up-mc-up");
+        assert!(id(&subs[0]).starts_with("rustrepeater-up-mc-up-"));
     }
 
     #[test]

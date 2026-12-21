@@ -1653,10 +1653,14 @@ mod tests {
             .with_error("[mqtt] password_env = \"RR_MQTT_PASS\" is not in the environment");
         assert!(refused.configured && !refused.connected);
         assert_eq!(refused.broker.as_deref(), Some("broker:1883"));
-        assert_eq!(
-            refused.client_id.as_deref(),
-            Some("rustrepeater-up-mt-up"),
-            "a fabric id carries the radio level too, after the airframe suffix"
+        assert!(
+            refused
+                .client_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("rustrepeater-up-mt-up-")),
+            "a fabric id carries the radio level too, after the airframe suffix \
+             (plus the per-run token): {:?}",
+            refused.client_id
         );
         assert_eq!(refused.topic_root.as_deref(), Some("msh/up"));
         assert_eq!(refused.qos, 1);
@@ -2741,15 +2745,15 @@ cr = 5
             m.root_for("down", true, Air::Meshcore, &solo),
             "rustrepeater/meshcore/down"
         );
-        assert_eq!(
-            m.client_id_for("up", true, Air::Meshcore),
-            "rustrepeater-up-mc-up",
-            "a fabric id carries the airframe suffix and the radio level"
+        assert!(
+            m.client_id_for("up", true, Air::Meshcore)
+                .starts_with("rustrepeater-up-mc-up-"),
+            "a fabric id carries the airframe suffix and the radio level, plus \
+             the per-run token"
         );
-        assert_eq!(
-            m.client_id_for("down", true, Air::Meshcore),
-            "rustrepeater-down-mc-down"
-        );
+        assert!(m
+            .client_id_for("down", true, Air::Meshcore)
+            .starts_with("rustrepeater-down-mc-down-"));
         // The normal deployment — one radio — gets no extra topic level.
         assert_eq!(
             m.root_for("primary", false, Air::Meshcore, &solo),

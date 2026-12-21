@@ -177,7 +177,10 @@ LABEL org.opencontainers.image.title="rustrepeater" \
       org.opencontainers.image.licenses="GPL-3.0-or-later"
 
 # `rustrepeater [mode] [config]` — modes: run | monitor | tx-test | replay |
-# gen-frames | devices, plus --seconds N and --usb <sel>. The default is the
-# relay mode on the mounted config, matching docs/systemd/rustrepeater.service.
+# gen-frames | devices, plus --seconds N and --usb <sel>. The default is
+# **monitor** (RX-only) on the mounted config: this drives a transmitter, and a
+# fresh deploy should not key it on a frequency the operator has not confirmed
+# is legal where they are. Add `command: ["run", "/etc/rustrepeater/config.toml"]`
+# to the service to relay; matches docs/systemd/rustrepeater.service.
 ENTRYPOINT ["/usr/local/bin/rustrepeater"]
-CMD ["run", "/etc/rustrepeater/config.toml"]
+CMD ["monitor", "/etc/rustrepeater/config.toml"]
