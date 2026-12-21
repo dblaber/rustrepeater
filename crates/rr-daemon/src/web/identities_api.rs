@@ -367,6 +367,24 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
         }
     };
 
+    // A write that leaves relaying with no stamp to carry is DORMANT, not
+    // broken — the engine drops every unstamped forward, so nothing storms —
+    // but this route is where an operator most often causes it: removing or
+    // switching off the MeshCore identity `path_hash = "auto"` resolves from.
+    // The answer says so, because the radio will now hear and decode but not
+    // repeat until an identity is armed again.
+    if cfg.any_mc_slot_relaying()
+        && cfg.mc_relay.parsed_path_hash().is_none()
+        && !cfg.mc_advert_armed()
+    {
+        warnings.push(
+            "MeshCore relay is dormant — no MeshCore advert identity is armed to \
+             stamp with, so frames are heard but not repeated. Add or enable one \
+             to arm the relay."
+                .to_string(),
+        );
+    }
+
     if !changed {
         return (
             StatusCode::OK,
@@ -1012,36 +1030,81 @@ listen = "127.0.0.1:0"
         assert!(run.text().contains("mc-two"), "{}", run.text());
     }
 
-    /// Switching off the only armed advert is the one write the relay refuses:
-    /// `path_hash = "auto"` would have nothing left to read, and a forward with no
-    /// stamp is a frame no peer can attribute to us. With a second advert armed,
-    /// the same write is allowed.
+    /// Switching off the only armed advert is allowed and leaves the relay
+    /// **dormant** — it used to be the one write the relay refused, and that
+    /// refusal bricked the remove→replace flow an operator must be able to
+    /// finish. `path_hash = "auto"` has nothing left to read, the engine drops
+    /// every unstamped forward, the file still loads and validates, and the
+    /// answer carries a warning saying the relay went dormant.
     #[tokio::test]
-    async fn the_last_armed_advert_is_the_one_the_relay_protects() {
+    async fn disabling_the_last_advert_goes_dormant_not_refused() {
         let run = Run::new(MC_RELAY);
         let api = run.api();
 
         let (status, v) = post(&api, r#"{"action":"disable","id":"mc-main"}"#).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
-        let err = v["error"].as_str().unwrap_or_default();
-        assert!(err.contains("path_hash"), "names the stamp: {err}");
-        assert_eq!(api.shared.take_restart(), None, "a refusal writes nothing");
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], true, "{v}");
+        let warnings = v["data"]["warnings"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert!(
-            !run.text().contains("enabled = false"),
-            "the advert stays on: {}",
-            run.text()
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("dormant")),
+            "the answer says the relay went dormant: {v}"
         );
+        assert!(run.text().contains("enabled = false"), "the file moved");
 
+        // Dormancy is a state, not an error: the file still loads and validates,
+        // the slot still asks to relay, and no advert is armed to stamp with.
+        let cfg = crate::config::load(&run.path).expect("a dormant relay still loads");
+        assert!(!cfg.mc_advert_armed(), "no advert is armed now");
+        assert!(cfg.any_mc_slot_relaying(), "the slot still asks to relay");
+    }
+
+    /// The operator's own round-trip, on the file whose relay stamp resolves from
+    /// the very identity being replaced: **remove** the MeshCore advert, then
+    /// **generate** its replacement. Both writes must answer — this is the flow
+    /// the old refusal bricked. Remove leaves the relay dormant (safe: the engine
+    /// drops every unstamped forward, and the answer says so); generate arms the
+    /// new identity and the file loads with `mc_advert_armed()` true again, so
+    /// `path_hash = "auto"` has a stamp to read on the next restart.
+    #[tokio::test]
+    async fn removing_and_regenerating_the_relay_stamp_identity_round_trips() {
+        let run = Run::new(MC_RELAY);
+        let api = run.api();
+
+        // Remove the identity the relay's `path_hash = "auto"` resolves from.
+        let (status, v) = post(&api, r#"{"action":"remove","id":"mc-main"}"#).await;
+        assert_eq!(status, StatusCode::OK, "remove must not be refused: {v}");
+        let warnings = v["data"]["warnings"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("dormant")),
+            "the answer says the relay went dormant: {v}"
+        );
+        let cfg = crate::config::load(&run.path).expect("the file still loads");
+        assert!(!cfg.mc_advert_armed(), "nothing is armed to stamp with");
+
+        // Generate its replacement: a new key, a new node id, armed and enabled.
         let (status, v) = post(
             &api,
-            r#"{"action":"add","kind":"mc_advertise","id":"mc-two","name":"bench two"}"#,
+            r#"{"action":"generate","kind":"mc_advertise","name":"bench replaced"}"#,
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{v}");
-
-        let (status, v) = post(&api, r#"{"action":"disable","id":"mc-main"}"#).await;
-        assert_eq!(status, StatusCode::OK, "mc-two stamps now: {v}");
-        assert_eq!(v["data"]["changed"], true, "{v}");
+        assert_eq!(status, StatusCode::OK, "generate must answer: {v}");
+        assert_eq!(v["data"]["entity"]["enabled"], true, "generated on: {v}");
+        let cfg = crate::config::load(&run.path).expect("the file still loads");
+        assert!(cfg.mc_advert_armed(), "the new identity is armed");
+        assert!(
+            cfg.mc_relay.path_hash_is_auto(),
+            "the file still asks for the identity stamp"
+        );
     }
 
     /// The operator's own click, on the deployed bench's file: **Add an identity**
@@ -1112,12 +1175,14 @@ listen = "127.0.0.1:0"
         );
     }
 
-    /// Switching the file's own advert off is allowed while a second one is armed,
-    /// and refused once it is the only thing that could stamp a repeat — the one
-    /// refusal this shape keeps, because an unattributed forward is a storm a peer
-    /// cannot name a source for.
+    /// Switching the file's own advert off is allowed while a second one is
+    /// armed, and removing that second one — leaving nothing to stamp a repeat —
+    /// is allowed too and goes **dormant**. It used to be the one refusal this
+    /// shape kept; that refusal is what blocked an operator from removing the
+    /// identity in order to replace it. A warning names the dormancy, and the
+    /// file still loads and validates.
     #[tokio::test]
-    async fn the_built_in_advert_leaves_only_when_another_one_stays() {
+    async fn removing_the_last_stamping_advert_goes_dormant() {
         let run = Run::new(LEGACY_RELAY);
         let api = run.api();
 
@@ -1128,24 +1193,39 @@ listen = "127.0.0.1:0"
         .await;
         assert_eq!(status, StatusCode::OK);
 
+        // mc-two is armed and the built-in table is still on: switching the
+        // built-in off leaves mc-two stamping, so no dormancy and no warning.
         let (status, v) = post(&api, r#"{"action":"disable","id":"mc_advertise"}"#).await;
         assert_eq!(status, StatusCode::OK, "mc-two stamps now: {v}");
-
-        let (status, v) = post(&api, r#"{"action":"remove","id":"mc-two"}"#).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "nothing would stamp: {v}");
+        let warnings = v["data"]["warnings"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert!(
-            v["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("path_hash"),
-            "the refusal names the stamp: {v}"
+            !warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("dormant")),
+            "mc-two still stamps, so nothing to warn about: {v}"
         );
 
-        let (status, _) = post(&api, r#"{"action":"enable","id":"mc_advertise"}"#).await;
-        assert_eq!(status, StatusCode::OK);
+        // Removing mc-two now leaves nothing to stamp: dormant, not refused.
         let (status, v) = post(&api, r#"{"action":"remove","id":"mc-two"}"#).await;
-        assert_eq!(status, StatusCode::OK, "the built-in one stamps again: {v}");
+        assert_eq!(status, StatusCode::OK, "dormant, not refused: {v}");
+        let warnings = v["data"]["warnings"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("dormant")),
+            "the answer says the relay went dormant: {v}"
+        );
         assert!(!run.text().contains("mc-two"), "removed: {}", run.text());
+
+        // Still a valid config: dormancy loads and validates.
+        let cfg = crate::config::load(&run.path).expect("a dormant relay still loads");
+        assert!(!cfg.mc_advert_armed(), "no advert is armed now");
     }
 
     /// A MeshCore name is what a peer displays. `AdvertDataHelpers::isValidName`
