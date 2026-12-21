@@ -3600,8 +3600,11 @@ there still a pinging problem?").** The evidence, from fadeface's own log:
   nodeinfo. The deployed flood interval is the operator's and untouched
   (`169200 s`). Pinned by `a_local_advert_is_zero_hop_and_on_demand_only` and
   `a_zero_hop_advert_is_parked_as_local`; 772 `rr-daemon` tests and full
-  `tools/ci.sh` green. The witness still owed is the operator's: the app reading
-  `Direct` after one click, then a tracepath over that path.
+  `tools/ci.sh` green. **The chip receipt landed on air** on both deployed boxes the
+  same evening (`mc advert local on demand 3f13b5 … mode=0x20 irq=0x0001`, and the
+  same line for `d045c0`), and a flood on-demand send 14 s later is what moved
+  `next_epoch` — not the local one. The witness still owed is the operator's: the app
+  reading `Direct` after one click, then a tracepath over that path.
 
 ## The operator round of 2026-11-29 (five features)
 
@@ -3919,8 +3922,27 @@ is genuinely absent there).
   `config/` directory and `[state]`/identity keys in a named volume.
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
   omits `docker`); the bench host's is still root-only, so load and recreate there are
-  `ssh root@<bench-host>` work. **Today's build is what the bench runs** — 2026-12-20
-   (evening), the MeshCore unicast-responder round, `072a6e7`:
+  `ssh root@<bench-host>` work. **Today's build is what the bench runs** — 2026-12-21
+   (evening), the on-demand zero-hop advert round, `0a58684`: `rustrepeater:local` =
+   `arm64-20261221k` (dev-host image `e38207eaa137`, fadeface `c44ded38458b`), built
+   with `--build-arg RR_BUILD_COMMIT=0a58684` and no tag arg; the deploy's proof is the
+   running daemon's own answer over the companion socket (`commit: 0a58684`), the
+   served bundle `assets/index-B73X2WV3.js` carrying the string `Send 0-Hop Advert`,
+   the identity trio in the banner unchanged (`[mc_advertise] node 3f13b5 …`,
+   `[nodeinfo] !698b5bcb …`, `mc relay ENABLED … path_hash=3f13b5 … 1 forward
+   target(s)`), `rustrepeater:prev` = the image it replaced (one retag to roll back),
+   and one real zero-hop advert on air (`mc advert local on demand 3f13b5 …
+   mode=0x20 irq=0x0001`, fact 32's receipt) while `identity.mc_advertise.next_epoch`
+   came back as exactly one flood interval past the **flood** send that followed it —
+   the on-air half of "a local advert does not move the schedule". **`pi-directional`
+   was already on the new image before this session's `docker pull` found anything to
+   do** (`ghcr.io/dblaber/rustrepeater:latest` → index `3f178c0165ad`, container
+   started 18:55:37Z, same bundle hash as fadeface), and no timer, unit or cron on that
+   box names the updater — so `docker ps` there, not an assumption, before blaming a
+   skipped deploy step. Its banner trio is `d045c0` / `!5f5c82f3` / `mc relay ENABLED
+   … path_hash=d045c0 … 1 forward target(s)` and its own zero-hop advert aired
+   (`mc advert local on demand d045c0 … irq=0x0001`). The previous record, the MeshCore
+   unicast-responder round `072a6e7` (2026-12-20 evening):
    `rustrepeater:local` =
    `arm64-20261220i` (dev-host image `ff030fb9f0ad`, fadeface `7a160d9fe8d4` — the
    ids differ per host, see below), built with `--build-arg RR_BUILD_COMMIT=072a6e7`
