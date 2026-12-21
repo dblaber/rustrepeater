@@ -209,9 +209,10 @@ services:
       retries: 3
       start_period: 20s
     logging: *logging
-    # RX-only instead of relaying: replace `run` with `monitor` (the mode the
-    # bench uses for unattended captures).
-    # command: ["monitor", "/etc/rustrepeater/config.toml"]
+    # The image defaults to `monitor` (RX-only): this drives a transmitter, and
+    # a fresh deploy should not key it on a frequency the operator has not
+    # confirmed is legal where they are. To relay, use `run` instead:
+    # command: ["run", "/etc/rustrepeater/config.toml"]
 
   # -------------------------------------------------------------------------
   # No hardware: `backend = "sim"` (rustmesh-sim). This profile opens no radio and

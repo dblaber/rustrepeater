@@ -118,7 +118,9 @@ docker compose --profile radio run --rm --entrypoint rmesh rustrepeater probe
 It resets the chip and reads its mode. It transmits nothing.
 
 Then open <http://127.0.0.1:8081> on the Docker host and sign in as `admin`
-with the password from `.env`.
+with the password from `.env`. The run starts in **monitor** (RX-only) by
+default — it will not transmit until you tell it to; flip the sidebar's mode
+control to relay once your slot plan is set for your region.
 
 From another machine, use the host's LAN address instead: `http://<pi-ip>:8081`,
 replacing `<pi-ip>` with your Raspberry Pi's IP. Compose publishes host loopback
