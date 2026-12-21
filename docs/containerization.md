@@ -665,6 +665,16 @@ the cross-built architecture; it now declares the same four as the sibling. And
 the smoke step greps the short commit out of the installed binary, so an image
 that silently loses its stamp fails the pipeline instead of shipping.
 
+**The stamp names the *published* repository's commit, not the dev tree's** —
+which is correct, and not a mismatch to chase. The two trees are generated and
+each has its own history, so an image built from repo B answers `commit:
+fa6980a` while the change that produced it is `3f36cf4` in the checkout that
+generated it. Neither hash is wrong: `fa6980a` resolves on gitlab.com and its
+GitHub mirror, which is the repository an image reader can see, and the dev hash
+resolves nowhere off this machine. Verified against the pushed image itself
+(`grep -ao fa6980a /usr/local/bin/rustrepeater` answers it), and the CI smoke
+step is that same grep — so this is measured, not assumed.
+
 **No dependency-cache layer, on purpose.** A `cargo fetch` layer would need one
 `COPY` line per crate manifest (a glob like `COPY crates/*/Cargo.toml crates/`
 flattens the directory structure and breaks path deps), and a workspace that
