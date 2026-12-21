@@ -21,10 +21,30 @@ checkout of this code: see `docs/publishing.md` in the application repository.
 GITLAB_GROUP = "dblaber"
 GITHUB_USER = "dblaber"
 
-#: The library workspace (repo A), and the tag the application pins it to.
+#: The library workspace (repo A).
 LIBS_URL = f"https://gitlab.com/{GITLAB_GROUP}/rustmesh"
 LIBS_MIRROR = f"https://github.com/{GITHUB_USER}/rustmesh"
-LIBS_TAG = "v0.1.0"
+
+#: Two tags on the library repository, and the difference is the whole design:
+#:
+#:   LIBS_DEV_TAG     — *floating*. `tools/sync-public.sh` force-moves it to the
+#:                     library tree's new head whenever that tree changes, and
+#:                     the application tree generated from `main` pins it, so the
+#:                     published app builds against the newest library. A
+#:                     floating tag is a pointer, not a statement: nothing names
+#:                     it as a release, and `tools/release.sh` never touches it.
+#:   LIBS_RELEASE_TAG — *frozen*. The newest **released** version: an immutable
+#:                     lightweight tag cut by `tools/release.sh X.Y.Z` and never
+#:                     moved afterwards. Reader-facing install lines, the docs
+#:                     and the container image's library pin name this one.
+#:
+#: The split exists because one ref cannot be both: the published `main` needs a
+#: pin that tracks development, and a release needs a pin that does not move
+#: under it. Before the release mechanism there was one floating tag
+#: (`v0.1.0`), which is why `v0.1.0` is now frozen where it stood and the
+#: floating role moved to `dev`.
+LIBS_DEV_TAG = "dev"
+LIBS_RELEASE_TAG = "v0.1.0"
 
 #: The application tree (repo B).
 APP_URL = f"https://gitlab.com/{GITLAB_GROUP}/rustrepeater"

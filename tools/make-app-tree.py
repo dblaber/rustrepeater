@@ -11,7 +11,15 @@ Usage:
                 is the primary this tree resolves from. Pass a `file:///…` URL to
                 test the split against a local clone, or puburl.UNPUBLISHED to
                 generate a tree that claims no URL at all.
-   --tag REF    the tag to pin (default: puburl.LIBS_TAG).
+   --tag REF    the tag to pin (default: puburl.LIBS_DEV_TAG — the *floating*
+                development pin the published `main` tracks). `tools/release.sh`
+                passes a released tag here for the release commit; nothing else
+                should.
+   --release-tag REF
+                the newest *released* tag the README's install lines name
+                (default: puburl.LIBS_RELEASE_TAG). Separate from `--tag`
+                because between releases the tree pins the floating dev tag
+                while a reader should still be pointed at the last release.
 
 The default is the real URL, so the default run **resolves it**: that is what
 makes the output's `Cargo.lock` mean something. If the library repository is not
@@ -38,7 +46,8 @@ import shutil
 import subprocess
 import sys
 
-from puburl import APP_MIRROR, APP_REGISTRY, APP_URL, LIBS_TAG, LIBS_URL, REGISTRY_HOST, UNPUBLISHED
+from puburl import (APP_MIRROR, APP_REGISTRY, APP_URL, LIBS_DEV_TAG, LIBS_RELEASE_TAG,
+                    LIBS_URL, REGISTRY_HOST, UNPUBLISHED)
 # Everything the library repository holds: these directories are what this tree
 # loses, and the two `*-cli`/`*-spike` packages among them are the reason the
 # published Dockerfile has an install path at all.
@@ -158,6 +167,7 @@ def tokens(args) -> dict:
     return {
         "{{LIBS_URL}}": args.git,
         "{{LIBS_TAG}}": args.tag,
+        "{{LIBS_RELEASE_TAG}}": args.release_tag,
         "{{APP_URL}}": APP_URL,
         "{{APP_REGISTRY}}": APP_REGISTRY,
         "{{REGISTRY_HOST}}": REGISTRY_HOST,
@@ -186,7 +196,11 @@ def main() -> int:
     ap.add_argument("dest")
     ap.add_argument("--git", default=LIBS_URL,
                     help=f"the library repository to consume (default {LIBS_URL})")
-    ap.add_argument("--tag", default=LIBS_TAG)
+    ap.add_argument("--tag", default=LIBS_DEV_TAG,
+                    help=f"the tag to pin (default {LIBS_DEV_TAG})")
+    ap.add_argument("--release-tag", default=LIBS_RELEASE_TAG,
+                    help=f"the newest released tag the README's install lines name "
+                         f"(default {LIBS_RELEASE_TAG})")
     ap.add_argument("--self-url", default=APP_URL,
                     help="where *this* tree is published (its Cargo.toml `repository`)")
     ap.add_argument("--self-mirror", default=APP_MIRROR)

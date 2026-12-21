@@ -404,12 +404,14 @@ publishes its own goodbye before it disconnects, so a stopped run reads as
 
 The commands above build the image locally, for your architecture. CI also
 publishes `ghcr.io/dblaber/rustrepeater` as a multi-arch manifest list — amd64,
-arm64 and riscv64 — `latest` from a push to `main`, `v<version>` from a release
-tag. **On an SBC, pulling is the recommended path**: a native build on a
-2 GB-class Pi is slow enough to be painful, and CI publishes within minutes of
-a push to `main`, so `docker pull ghcr.io/dblaber/rustrepeater` (resolving to
-the image for your architecture) is usually the faster and equally current
-one. The container reference — the device grant, the SPI override, the seeds,
+arm64 and riscv64 — under three tags: `master` (the rolling build of `main`,
+published within minutes of every push), `latest` (the newest **release**, moved
+only when a release is certified) and `v<version>` (an immutable release).
+**On an SBC, pulling is the recommended path**: a native build on a
+2 GB-class Pi is slow enough to be painful, and CI publishes within minutes, so
+`docker pull ghcr.io/dblaber/rustrepeater:master` (resolving to the image for
+your architecture) is usually the faster and equally current one — or the same
+pull without `:master` for the last release. The container reference — the device grant, the SPI override, the seeds,
 how each architecture is built, and the GPL §6 duty a published image carries —
 is [`containerization.md`](docs/containerization.md).
 
@@ -471,7 +473,7 @@ GPL-3.0-or-later.
 [https://github.com/dblaber/rustrepeater](https://github.com/dblaber/rustrepeater) is a read-only mirror kept for CI and for
 people who live on GitHub; a push to it is the primary's mirror job, never
 a place to commit. The library half it builds on is [https://gitlab.com/dblaber/rustmesh](https://gitlab.com/dblaber/rustmesh),
-pinned to `v0.1.0`.
+pinned to `dev`.
 
 Everything else it is built from is a **dependency**, taken from the library
 repository: the eight `rustmesh-*` libraries declared in `Cargo.toml`'s
@@ -506,7 +508,9 @@ how the development workspace (every crate a member) runs them. In this tree tho
 two packages are *dependencies*, so `cargo run -p` cannot reach them and neither can
 `cargo build -p`: a dependency's binary is only put on disk by `cargo install`,
 which wants the **package** named, because a `--git` source is searched whole and
-holds two packages with binaries —
+holds two packages with binaries. The install lines name the newest **release**;
+this tree's own dependency pin (`dev`) equals it at a release and tracks
+the floating `dev` tag between releases —
 
 ```sh
 cargo install --git https://gitlab.com/dblaber/rustmesh --tag v0.1.0 rustmesh-cli   --locked
@@ -545,7 +549,7 @@ Two licences, and this tree holds only one of them:
 | | Licence |
 | --- | --- |
 | **This repository** — the repeater daemon in `crates/rr-daemon` and the dashboard in `ui/` | **GPL-3.0-or-later** ([`LICENSE`](LICENSE)) |
-| **The libraries it builds on** — [https://gitlab.com/dblaber/rustmesh](https://gitlab.com/dblaber/rustmesh) at `v0.1.0`: the CH341/SX1262/spidev transports, the radio bring-up layer, the simulated chip, the LoRa airtime math, both protocol codecs, and the `rmesh` and `rspike` binaries | **MIT OR Apache-2.0** ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)) |
+| **The libraries it builds on** — [https://gitlab.com/dblaber/rustmesh](https://gitlab.com/dblaber/rustmesh) at `dev`: the CH341/SX1262/spidev transports, the radio bring-up layer, the simulated chip, the LoRa airtime math, both protocol codecs, and the `rmesh` and `rspike` binaries | **MIT OR Apache-2.0** ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)) |
 
 The line is drawn by provenance, not by tidiness. The relay and rebroadcast
 policy in the daemon — a frame's eligibility to be repeated, the device-role
@@ -569,7 +573,7 @@ their source for behaviour rather than taking their code.
 [`docs/third-party-licenses.md`](docs/third-party-licenses.md) states exactly
 which numbers were read off a GPL project's generated headers and which crate
 each rule ended up in, so you can judge it rather than trust it. The libraries
-carry their own record in [`NOTICE.md`](https://gitlab.com/dblaber/rustmesh/-/blob/v0.1.0/NOTICE.md)
+carry their own record in [`NOTICE.md`](https://gitlab.com/dblaber/rustmesh/-/blob/dev/NOTICE.md)
 in that repository.
 
 That file is also the notice: each reference's licence, what came out of it, the
