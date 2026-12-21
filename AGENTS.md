@@ -3510,6 +3510,57 @@ in-volume to `mc-identity-mc_advertise-2.key.retired-788344`, so the deployed
 build's next generate mints a fresh one; the code fix rides the next image.
 769 `rr-daemon` tests green.
 
+**A MeshCore ping is not a free probe: every node ignores a flooded one by
+design, and until now the log could not say so (2026-12-21 evening, operator:
+"i tried pinging other nodes on same version… and they all get timeout — is
+there still a pinging problem?").** The evidence, from fadeface's own log:
+
+- **Not one frame addressed to fadeface appeared** — no `to=0x78` anywhere in
+  the container's whole lifetime (the old `788344` prefix), and **zero**
+  `reply ->` / `mc request skipped:` lines ever. Its responder was never
+  exercised: whatever was pinged, it was not this node.
+- What the air *did* carry is instructive: the operator's companion
+  (`from=0x48`) flooding `REQ` to `0xa8/0xab/0xac/0x4b` and `TXT` to `0xf3`,
+  plus `ANON_REQ` floods. That is exactly what MeshCore emits when the app
+  holds **no path** for the contact.
+- **The rules that make "all nodes timeout" expected**: a ping is
+  `ANON_REQ`/`BASIC`, and firmware answers the data sub-types **only on
+  `isRouteDirect()`** (`mc:src/simple_repeater/MyMesh.cpp:585-591`); a flooded
+  ANON is opened and dropped by *every* node, stock or ours (our responder
+  mirrors the gate: `mc_requests.rs` "ANON_REQ flood-routed (answered only
+  direct)"). And a status `REQ` is answered by stock repeater firmware **only
+  for a known admin client** (`onPeerDataRecv`'s ACL gate), so a non-admin app
+  gets silence there too.
+- **Path learning is the missing half, and an advert does not provide it**:
+  `populateContactFromAdvert` sets `out_path_len = OUT_PATH_UNKNOWN`, and only
+  a PATH return / reciprocal path (`onContactPathRecv`) stores one
+  (`BaseChatMesh.cpp`). A contact is pinged **before** any such exchange,
+  every ping floods, and every node refuses it — on any version. Adverts
+  alone never make pings direct.
+- Our node is additionally unable to authenticate the operator's status
+  requests: fadeface has heard 15 MeshCore nodes' adverts, **none of them
+  0x48**, so a `REQ` from that node resolves no candidate key
+  (`Store::mc_pubkey_candidates`) and is `NotOurs` — no PATH return can teach
+  that app a path. (ANON pings carry the sender's full pubkey in the clear, so
+  those *can* be opened; the flood gate is what refuses them.)
+- **The instrument fix this round**: `PT_ANON_REQ`'s cleartext pair is
+  `dest_hash(1) || sender_pubkey(32)`, and the log/snoop had no accessor for
+  it (`unicast_hashes` deliberately excludes it). New
+  `Frame::anon_hashes()` returns `(dest_hash, sender_key_prefix)` — on a
+  1-byte mesh the sender's key prefix is exactly the byte `copyHashTo` would
+  write as its src hash (fact 29) — and the `mc ANON_REQ …` line, the snoop
+  row/preview ("an anonymous request to 0x… from 0x…") and the PHY-failure
+  view now name it. Pinned by
+  `an_anon_request_names_its_destination_and_key_prefix`; no air behaviour
+  changed (`unicast_hashes` still refuses ANON, its doc now points at the new
+  accessor). 769 `rr-daemon` + 84 `rustmesh-meshcore` tests green.
+- Two ways to make a *repeater* ping answerable, neither landed yet: implement
+  the login/ANON-password path flow deferred as "no admin for now" (the app
+  then learns a path and its direct pings are answered), or deliberately
+  answer **flooded** `ANON_REQ/BASIC` (a documented deviation, opt-in),
+  replying along the request's supplied reply path or flooded on `0xFF`. The
+  second is the only one available without admin; stock firmware refuses it.
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is

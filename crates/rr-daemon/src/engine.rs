@@ -6537,19 +6537,22 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     .into();
     if pt == rustmesh_meshcore::PT_GRP_TXT {
         sn.channel_hash = f.payload.first().copied();
-    } else if let Some((dest, src)) = f.unicast_hashes() {
+    } else if let Some((dest, src)) = f.unicast_hashes().or_else(|| f.anon_hashes()) {
         // The two addressing bytes of a REQ/RESPONSE/TXT_MSG/PATH, which are in
         // the clear ahead of the MAC+encrypted data (`Mesh::onRecvPacket`,
-        // `mc:src/Mesh.cpp:133-136`). Naming them is the whole of what a
-        // repeater without contacts can say about a peer-to-peer exchange —
-        // audit gap 12 — so they go on the row *and* the log line, because a
-        // capture read from a log has no API to consult.
+        // `mc:src/Mesh.cpp:133-136`), plus ANON_REQ's dest + sender-key prefix
+        // (`:199-201`) — without which a ping is invisible in the log and the
+        // feed. Naming them is the whole of what a repeater without contacts
+        // can say about a peer-to-peer exchange — audit gap 12 — so they go on
+        // the row *and* the log line, because a capture read from a log has no
+        // API to consult.
         sn.mc_dest_hash = Some(dest);
         sn.mc_src_hash = Some(src);
         let verb = match pt {
             rustmesh_meshcore::PT_PATH => "a return path to",
             rustmesh_meshcore::PT_RESPONSE => "a reply to",
             rustmesh_meshcore::PT_TXT_MSG => "a direct text to",
+            rustmesh_meshcore::PT_ANON_REQ => "an anonymous request to",
             _ => "a request to",
         };
         // Short, because this string is a feed row's face; the packet viewer
@@ -6713,6 +6716,7 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     // what a repeater without contacts can say about the exchange (gap 12).
     let addrs = f
         .unicast_hashes()
+        .or_else(|| f.anon_hashes())
         .map(|(d, s)| format!(" to=0x{d:02x} from=0x{s:02x}"))
         .unwrap_or_default();
     emit(
