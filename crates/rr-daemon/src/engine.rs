@@ -2353,9 +2353,13 @@ pub fn relay_run_view(
         // The request names an airframe (`meshcore`, `meshtastic`, or `both`); a
         // table that never armed that airframe is a refusal with the reason, not
         // a dropped request a page cannot see.
-        if let Some(which) = shared.as_ref().and_then(|s| s.take_advert()) {
+        if let Some(request) = shared.as_ref().and_then(|s| s.take_advert()) {
+            let local = request.local;
+            let which = request.which;
             let want_mc = matches!(which.as_str(), "meshcore" | "both" | "any");
-            let want_mt = matches!(which.as_str(), "meshtastic" | "both" | "any");
+            // A zero-hop request is MeshCore-only (route-enforced); never send
+            // the Meshtastic nodeinfo for it even if the body said "both".
+            let want_mt = !local && matches!(which.as_str(), "meshtastic" | "both" | "any");
             // The Meshtastic identity first, because it is the frame a page asks
             // for by the name operators read ("nodeinfo"); the MeshCore advert
             // is the second half of "both", never the only half of a request for
@@ -2439,9 +2443,22 @@ pub fn relay_run_view(
             if want_mc {
                 if let Some((entity, adv)) = advertisers.first_mut() {
                     let (slot, node) = (adv.slot, adv.node_id());
-                    match adv.plan_frame(Instant::now(), unix_now()) {
+                    let planned = if local {
+                        // `advert.zerohop`: a DIRECT-routed advert with an
+                        // empty path. Only the on-demand button asks for it;
+                        // there is no timer (firmware disables the sub-60-minute
+                        // default on a configured node).
+                        adv.plan_local_frame(unix_now())
+                    } else {
+                        adv.plan_frame(Instant::now(), unix_now())
+                    };
+                    match planned {
                         Ok((frame, ts)) => {
-                            let line = format!("  mc advert on demand {node} ts={ts}");
+                            let line = if local {
+                                format!("  mc advert local on demand {node} ts={ts}")
+                            } else {
+                                format!("  mc advert on demand {node} ts={ts}")
+                            };
                             match emit_frame(
                                 cfg, &mut radio, rxen_pin, &mut run, slot, &frame, &line,
                             ) {
@@ -2458,7 +2475,12 @@ pub fn relay_run_view(
                                         run.adv.iter_mut().find(|b| b.id == entity.id)
                                     {
                                         book.last_ts = ts;
-                                        book.next_epoch = adv.next_epoch();
+                                        // The zero-hop form is on demand; it
+                                        // must not move the flood schedule the
+                                        // page reads as `next_epoch`.
+                                        if !local {
+                                            book.next_epoch = adv.next_epoch();
+                                        }
                                         book.sent = adv.sent();
                                     }
                                     if let Some(sh) = shared {

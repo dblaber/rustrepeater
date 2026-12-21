@@ -138,7 +138,13 @@ function useCardWrite(reload: () => void) {
  * the tooltip — when the run could not send it anyway: the table is off, or
  * **no slot carries the identity** (dormant). A dormant identity has no
  * scheduler, so the route would refuse it; offering the click and then a
- * refusal is the dead-button failure this gate exists to prevent. */
+ * refusal is the dead-button failure this gate exists to prevent.
+ *
+ * The MeshCore card also carries **Send 0-Hop Advert**, firmware's
+ * `advert.zerohop`: a one-shot `ROUTE_DIRECT` advert with `path_len = 0`,
+ * which hands a nearby app a Direct contact and therefore a path it can trace.
+ * It is deliberately not scheduled — firmware disables its 2-minute local
+ * timer as soon as the node is configured (`CommonCLI.cpp:160-164`). */
 function SendNow({
   protocol,
   disabled,
@@ -152,20 +158,27 @@ function SendNow({
 }) {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
-  const send = useCallback(async () => {
-    setBusy(true);
-    setMsg(null);
-    try {
-      await postAdvert(protocol);
-      const label = protocol === "meshcore" ? "MeshCore advert" : "Meshtastic nodeinfo";
-      setMsg({ kind: "ok", text: `${label} queued for transmission` });
-      reload();
-    } catch (e) {
-      setMsg({ kind: "err", text: e instanceof ApiError ? e.message : (e as Error).message });
-    } finally {
-      setBusy(false);
-    }
-  }, [protocol, reload]);
+  const send = useCallback(
+    async (local = false) => {
+      setBusy(true);
+      setMsg(null);
+      try {
+        await postAdvert(protocol, local);
+        const label = local
+          ? "0-hop MeshCore advert"
+          : protocol === "meshcore"
+            ? "MeshCore advert"
+            : "Meshtastic nodeinfo";
+        setMsg({ kind: "ok", text: `${label} queued for transmission` });
+        reload();
+      } catch (e) {
+        setMsg({ kind: "err", text: e instanceof ApiError ? e.message : (e as Error).message });
+      } finally {
+        setBusy(false);
+      }
+    },
+    [protocol, reload],
+  );
 
   const label = protocol === "meshcore" ? "MeshCore advert" : "Meshtastic nodeinfo";
   return (
@@ -173,12 +186,27 @@ function SendNow({
       <button
         type="button"
         className="btn sm"
-        onClick={send}
+        onClick={() => send(false)}
         disabled={disabled || busy}
         title={disabled ? why : `Queue the ${label} for the next scan cycle`}
       >
         <Send size={13} /> {busy ? "Sending…" : "Send Broadcast Now"}
       </button>
+      {protocol === "meshcore" ? (
+        <button
+          type="button"
+          className="btn sm ghost"
+          onClick={() => send(true)}
+          disabled={disabled || busy}
+          title={
+            disabled
+              ? why
+              : "Send a zero-hop advert — a nearby app stores a Direct 0-hop contact"
+          }
+        >
+          <Send size={13} /> {busy ? "Sending…" : "Send 0-Hop Advert"}
+        </button>
+      ) : null}
       {msg ? (
         <span className={msg.kind === "ok" ? "idp-send-msg ok" : "idp-send-msg err"}>
           {msg.text}

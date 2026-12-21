@@ -3572,6 +3572,30 @@ there still a pinging problem?").** The evidence, from fadeface's own log:
   boundary), and the sim test injects that shape and asserts one SNR gained
   with the payload byte-identical. 769 `rr-daemon` + 85 `rustmesh-meshcore`
   tests green.
+- **A zero-hop advert is on demand only, and the button for it is on
+  `/identities`** (2026-12-21 evening, operator: "pings are only supposed to be
+  0 hops; tracepaths can be multiple" + "create a button in the UI for sending
+  a 0 hop broadcast on demand"). Firmware's `advert.zerohop` — a `ROUTE_DIRECT`
+  advert with `path_len = 0` — is the frame that makes a nearby app store a
+  `Direct` contact (and so a path it can trace) instead of showing `Flood` /
+  `No Path Info`. It is **not scheduled**, and that is a firmware fact, not a
+  shortcut: the 2-minute default exists only on a factory-fresh node —
+  `CommonCLI::savePrefs` disables `advert.interval` whenever
+  `interval * 2 < 60` (`mc:src/helpers/CommonCLI.cpp:160-164`) and the CLI
+  accepts only 60–240 minutes, so every configured repeater's steady state is
+  `0`. A second timer here would be airtime stock firmware does not spend. So
+  `Advertiser::plan_local_frame(now_epoch)` builds it (`build_zero_hop_frame`
+  over the same signed payload, drawing from the same monotonic `last_ts`, so a
+  local advert cannot make the next flood advert a replay), `POST /api/advert
+  {"protocol":"meshcore","local":true}` parks it, and the MeshCore card's **Send
+  0-Hop Advert** is the click. It never moves the flood schedule (`book.next_epoch`
+  is written only on the flood path) and it is MeshCore-only: `local` with
+  `meshtastic` or `both` is refused by name rather than silently sending a flood
+  nodeinfo. The deployed flood interval is the operator's and untouched
+  (`169200 s`). Pinned by `a_local_advert_is_zero_hop_and_on_demand_only` and
+  `a_zero_hop_advert_is_parked_as_local`; 772 `rr-daemon` tests and full
+  `tools/ci.sh` green. The witness still owed is the operator's: the app reading
+  `Direct` after one click, then a tracepath over that path.
 
 ## The operator round of 2026-11-29 (five features)
 

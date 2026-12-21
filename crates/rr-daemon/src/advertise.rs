@@ -30,6 +30,12 @@ use crate::state::AdvertState;
 /// be Ctrl-C'd should not have already published to the net.
 const FIRST_ADVERT_DELAY: Duration = Duration::from_millis(2_000);
 
+// The zero-hop local advert is **on demand only** (firmware's `advert.zerohop`
+// CLI, `cli_commands.md:80`). Firmware's 2-minute default exists only on a
+// factory-fresh node: `CommonCLI::savePrefs` disables it whenever the interval
+// is under 60 minutes (`CommonCLI.cpp:160-164`), so a configured repeater —
+// which this daemon always is — has `advert.interval = 0`. No timer here.
+
 /// The persisted half of the schedule (see [`crate::state`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Restored {
@@ -277,11 +283,29 @@ impl Advertiser {
     /// The bookkeeping advances before the self-check, deliberately: an advert
     /// that refuses to go out must not turn into a TX retry loop on a live net.
     pub fn plan_frame(&mut self, now: Instant, now_epoch: u64) -> Result<(Vec<u8>, u32)> {
+        let (frame, ts) = self.signed_frame(now_epoch, false)?;
+        self.next_at = now + self.interval;
+        self.next_epoch_at = Some(now_epoch.saturating_add(self.interval.as_secs()));
+        Ok((frame, ts))
+    }
+
+    /// Build the **zero-hop local advert** on demand — firmware's
+    /// `advert.zerohop` (`sendZeroHop`: `ROUTE_DIRECT`, `path_len = 0`;
+    /// `cli_commands.md:80`). It is not scheduled: a configured repeater has
+    /// `advert.interval = 0` in firmware too, because `savePrefs` disables
+    /// anything under 60 minutes. The button that calls this is the operator's
+    /// way to hand a nearby app a `Direct` (0-hop) contact without a timer.
+    pub fn plan_local_frame(&mut self, now_epoch: u64) -> Result<(Vec<u8>, u32)> {
+        self.signed_frame(now_epoch, true)
+    }
+
+    /// Timestamp + signature, shared by the flood and zero-hop forms. A peer
+    /// accepts only a strictly newer advert, so both timers draw from the same
+    /// `last_ts` counter.
+    fn signed_frame(&mut self, now_epoch: u64, zero_hop: bool) -> Result<(Vec<u8>, u32)> {
         use rustmesh_meshcore::relay::{ADVERT_DATA_OFF, ADVERT_SIG_OFF};
         let ts = now_epoch.max(u64::from(self.last_ts) + 1) as u32;
         self.last_ts = ts;
-        self.next_at = now + self.interval;
-        self.next_epoch_at = Some(now_epoch.saturating_add(self.interval.as_secs()));
         self.now_epoch = now_epoch;
 
         let blob = self.keys.advert(ts, &self.data);
@@ -297,10 +321,12 @@ impl Advertiser {
             ),
             "our own advert signature did not verify — not transmitting"
         );
-        Ok((
-            rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_ADVERT, &blob),
-            ts,
-        ))
+        let frame = if zero_hop {
+            rustmesh_meshcore::build_zero_hop_frame(rustmesh_meshcore::PT_ADVERT, &blob)
+        } else {
+            rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_ADVERT, &blob)
+        };
+        Ok((frame, ts))
     }
 
     /// Count a frame that really reached the air. The *schedule* is advanced by
@@ -549,6 +575,47 @@ dwell_ms = 2000
             ),
             "the signature over the bytes we transmit verifies"
         );
+        std::fs::remove_file(&key).ok();
+    }
+
+    #[test]
+    fn a_local_advert_is_zero_hop_and_on_demand_only() {
+        // Firmware's `advert.zerohop`: `sendZeroHop` on the advert payload —
+        // route DIRECT, empty path. It is not scheduled on a configured node:
+        // `savePrefs` disables `advert.interval` below 60 minutes
+        // (`CommonCLI.cpp:160-164`), which is why a configured repeater has
+        // only the flood timer. This is the frame the UI's 0-hop button sends.
+        let key = tmp("zero-hop");
+        let _ = std::fs::remove_file(&key);
+        let cfg = cfg_with(&key, "interval_s = 3600");
+        let mut adv = Advertiser::from_config(&cfg, None).unwrap().unwrap();
+
+        let flood_next = adv.next_at;
+        let (frame, ts) = adv.plan_local_frame(1_795_607_000).unwrap();
+        assert_eq!(
+            frame[0],
+            (rustmesh_meshcore::PT_ADVERT << 2) | rustmesh_meshcore::ROUTE_DIRECT,
+            "a local advert is DIRECT-routed, not a flood"
+        );
+        assert_eq!(frame[1], 0x00, "path_len zero: zero hops");
+        assert_eq!(adv.next_at, flood_next, "the flood timer did not move");
+
+        let f = rustmesh_meshcore::Frame::parse(&frame).expect("parses");
+        assert_eq!(f.payload_type(), rustmesh_meshcore::PT_ADVERT);
+        assert!(f.is_direct() && f.path_hops() == 0);
+        let a = rustmesh_meshcore::relay::parse_advert(f.payload).expect("advert decodes");
+        assert_eq!(a.node_id(), adv.node_id());
+        assert_eq!(a.name.as_deref(), Some("rustrepeater bench"));
+        assert!(identity::verify(
+            &adv.keys.pubkey(),
+            ts,
+            &f.payload[rustmesh_meshcore::relay::ADVERT_DATA_OFF..],
+            &f.payload[rustmesh_meshcore::relay::ADVERT_SIG_OFF
+                ..rustmesh_meshcore::relay::ADVERT_DATA_OFF],
+        ));
+
+        let (_, ts2) = adv.plan_frame(Instant::now(), 1_795_607_000).unwrap();
+        assert_eq!(ts2, ts + 1, "both shapes share one monotonic timestamp");
         std::fs::remove_file(&key).ok();
     }
 

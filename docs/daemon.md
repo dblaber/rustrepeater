@@ -61,6 +61,7 @@ cargo run -p rustmesh-cli -- ctl nodes            # the neighbours table
 cargo run -p rustmesh-cli -- ctl send "hello from the socket"
 cargo run -p rustmesh-cli -- ctl send --protocol meshcore --channel mychannel "hi"
 cargo run -p rustmesh-cli -- ctl advert --protocol both      # one identity frame now
+cargo run -p rustmesh-cli -- ctl advert --protocol meshcore --local   # the zero-hop form
 cargo run -p rustmesh-cli -- ctl scan-start --minutes 20     # stop relaying, survey, come back
 cargo run -p rustmesh-cli -- ctl shutdown
 ```

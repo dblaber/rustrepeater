@@ -1745,15 +1745,17 @@ export async function postIdentityWrite(
  * `POST /api/advert` — send the identity frame now instead of on its timer.
  * A parked request: the scan loop transmits between dwells, so the answer is
  * "queued", not "sent". A monitor/survey run refuses (409) and says so.
+ * `local` asks for firmware's `advert.zerohop`: MeshCore-only, zero-hop.
  */
 export async function postAdvert(
   protocol: "meshcore" | "meshtastic" | "both" = "both",
-): Promise<{ queued: boolean; protocol: string; note: string }> {
+  local = false,
+): Promise<{ queued: boolean; protocol: string; local?: boolean; note: string }> {
   const parsed = await raw("/api/advert", {
     method: "POST",
-    body: JSON.stringify({ protocol }),
+    body: JSON.stringify(local ? { protocol, local: true } : { protocol }),
   });
-  return unwrap(parsed) as { queued: boolean; protocol: string; note: string };
+  return unwrap(parsed) as { queued: boolean; protocol: string; local?: boolean; note: string };
 }
 
 /** The `set` fields of `POST /api/config/position`. */

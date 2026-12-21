@@ -28,6 +28,9 @@ usage: rmesh ctl <cmd> [flags]
     scan-stop              close the scan window now; relaying resumes
     advert                 send the identity frame now, not on its timer
                            [--protocol meshcore|meshtastic|both; default both]
+                           [--local  MeshCore only: the zero-hop advert
+                           (advert.zerohop) — what gives a nearby app a Direct
+                           contact; never moves the flood schedule]
   --port <n>              companion socket port               (default: 7789)
   --minutes <n>           scan-start window, 1-1440 minutes";
 
@@ -163,7 +166,7 @@ fn ask(port: u16, req: &Value) -> Result<Value> {
 pub fn run() -> Result<()> {
     let mut with_value: Vec<&str> = WITH_VALUE.to_vec();
     with_value.extend(crate::args::RADIO_FLAGS);
-    let a = crate::args::parse(&["--table"], &with_value, USAGE)?;
+    let a = crate::args::parse(&["--table", "--local"], &with_value, USAGE)?;
     let port: u16 = a
         .flag("--port")
         .map(|s| s.parse())
@@ -204,11 +207,16 @@ pub fn run() -> Result<()> {
         }
         // The on-demand identity broadcast: the same parked request the
         // dashboard's "Send advert now" posts, so a CLI and a page cannot ask
-        // the loop for two different things.
+        // the loop for two different things. `--local` is the zero-hop form
+        // (`advert.zerohop`); the daemon is the authority on whether the pair of
+        // flags makes sense, so this tool just carries what it was given.
         "advert" => {
             let mut req = json!({"cmd": "advert"});
             if let Some(p) = a.flag("--protocol") {
                 req["protocol"] = json!(p);
+            }
+            if a.has("--local") {
+                req["local"] = json!(true);
             }
             req
         }
