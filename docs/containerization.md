@@ -740,7 +740,7 @@ chmod 0600 config/config.toml
 
 (Plain `docker run`, not `docker compose run`, so step 1 is not a prerequisite
 for step 2. The name matters: the image's `CMD` is
-`monitor /etc/rustrepeater/config.toml` and `./config` is mounted at
+`/etc/rustrepeater/config.toml` and `./config` is mounted at
 `/etc/rustrepeater`, so this file must be `config.toml` — any other name leaves
 the container with no config and an exit at once.)
 
@@ -804,12 +804,16 @@ the compose file grants `/dev/null`: the container starts, the daemon prints
 `no CH341 adapter matched 0x1a86:0x5512` and exits. That inert default is on
 purpose — the alternative was a grant covering every USB device on the host.
 
-The default command is `monitor` (RX-only), matching `docs/systemd/rustrepeater.service`:
-this drives a transmitter, and a fresh deploy should not key it on a frequency the
-operator has not confirmed is legal where they are. `monitor` really is RX-only (the
-header prints `[monitor]` and every slot's `tx` stays 0), which is how you prove it
-to yourself. To relay, set `command: ["run", "/etc/rustrepeater/config.toml"]` on the
-service.
+The default command names no mode: the daemon starts in **monitor** (RX-only)
+until the operator confirms relaying from the dashboard, and remembers that
+choice in its `[state]` file — every restart after the confirmation resumes
+relaying, until it is flipped back. That is the confirm-once gate: this drives
+a transmitter, and a fresh deploy should not key it on a frequency the operator
+has not confirmed is legal where they are. `monitor` really is RX-only (the
+header prints `[monitor]` and every slot's `tx` stays 0), which is how you prove
+it to yourself. To pin a box to one mode regardless of the memory — a configured
+relay, say — set `command: ["run", "/etc/rustrepeater/config.toml"]` on the
+service, as `docs/systemd/rustrepeater.service` shows.
 
 ### 5. Check it
 

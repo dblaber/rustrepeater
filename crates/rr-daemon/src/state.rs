@@ -50,6 +50,15 @@ pub struct StateFile {
     /// file the rest of the loop's books ride.
     #[serde(default)]
     pub survey: Option<Vec<crate::server::SurveyRow>>,
+    /// The mode the last **mode-changing restart** ran as (`run` / `monitor`).
+    /// A container's command names no mode, so a restart recalls this and
+    /// resumes the operator's confirmed choice instead of the fresh-box default;
+    /// the dashboard's mode switch is what writes it (see `main::remember_mode`).
+    /// Absent = nothing confirmed yet = monitor. Only the two standing modes are
+    /// ever written or recalled, so a corrupt or hand-edited file cannot boot a
+    /// box into `survey` or `tx-test`.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// What `[mc_advertise]` has to remember between runs.
@@ -226,6 +235,7 @@ mod tests {
                 last_epoch: Some(1_795_590_000),
             }),
             survey: None,
+            mode: Some("run".into()),
             identities: vec![crate::state::IdentityState {
                 id: "bench".into(),
                 kind: "nodeinfo".into(),
@@ -317,9 +327,13 @@ mod tests {
         assert_eq!(id.next_epoch, 1_795_603_600);
         assert_eq!(id.sent, 2);
         assert_eq!(id.last_epoch, Some(1_795_592_800));
+        // The remembered mode rides the same file: a restart whose command
+        // names no mode recalls it and resumes the operator's confirmed choice.
+        assert_eq!(back.mode.as_deref(), Some("run"));
         // corrupt file → fresh state, no panic
         std::fs::write(&path, "{not json").unwrap();
         assert!(load(&path).seen.is_empty());
+        assert!(load(&path).mode.is_none());
         std::fs::remove_file(&path).ok();
     }
 
@@ -369,6 +383,7 @@ mod tests {
                 nodeinfo: None,
                 position: None,
                 survey: None,
+                mode: None,
                 identities: vec![],
                 store: crate::neighbours::StoreState {
                     nodes: vec![crate::neighbours::NodeRow::new(

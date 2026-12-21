@@ -177,10 +177,12 @@ LABEL org.opencontainers.image.title="rustrepeater" \
       org.opencontainers.image.licenses="GPL-3.0-or-later"
 
 # `rustrepeater [mode] [config]` — modes: run | monitor | tx-test | replay |
-# gen-frames | devices, plus --seconds N and --usb <sel>. The default is
-# **monitor** (RX-only) on the mounted config: this drives a transmitter, and a
-# fresh deploy should not key it on a frequency the operator has not confirmed
-# is legal where they are. Add `command: ["run", "/etc/rustrepeater/config.toml"]`
-# to the service to relay; matches docs/systemd/rustrepeater.service.
+# gen-frames | devices, plus --seconds N and --usb <sel>. No mode word is
+# given: the daemon starts in **monitor** (RX-only) until the operator confirms
+# relaying from the dashboard, and remembers that choice in `[state]` —
+# restarts and recreates resume it until it is flipped back. To pin a box to
+# one mode regardless of the memory (a configured relay, say), put
+# `command: ["run", "/etc/rustrepeater/config.toml"]` on the service, as
+# docs/systemd/rustrepeater.service shows.
 ENTRYPOINT ["/usr/local/bin/rustrepeater"]
-CMD ["monitor", "/etc/rustrepeater/config.toml"]
+CMD ["/etc/rustrepeater/config.toml"]
