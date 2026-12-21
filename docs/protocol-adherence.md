@@ -55,9 +55,11 @@ wanted). Gap `24`, the ACK half, landed with this round behind
 answers nothing new). Every row below carries its own status; *landed* means the
 code and the grade named in that row exist and pass (`cargo test --workspace`),
 with the commit named. Three grades have a half still un-run, and say so in the
-row: gap 4's and gap 15's *sim* shapes and gap 3's *live* witness — and gap 24's
-**on-air witness** is owed the same way as 26's and 32's, because a node never
-answers a request it never hears (AGENTS fact 21). P0 and P1 are closed; the
+row: gap 4's and gap 15's *sim* shapes and gap 3's *live* witness. **Gap 24's
+on-air witness landed 2026-12-21**, with gaps 28 and 30's beside it — a node never
+answers a request it never hears (AGENTS fact 21), so all three waited on the
+operator's app to originate one; see the *Witnessed on air* note under
+[Responding to requests](#responding-to-requests-gaps-24-26-27-28-29-32). P0 and P1 are closed; the
 decode-coverage block is closed too (10 landed `246e6a2`). Every relay-policy gap
 is closed, and 30 — the missing broadcast clause — turned out to be the reason the
 two trace gaps could never be *observed* on air even after 27 and 28 landed their
@@ -421,6 +423,22 @@ The other half every one of these needed — a TX path for a frame the scan loop
 did not schedule — landed with 29 and is shared by all of them: a reply is
 parked on the duty-budgeted `TxQueue` at `Priority::Direct` and leaves between
 dwells, on the air it arrived on, so the scan loop still owns the radio.
+
+**Witnessed on air, 2026-12-21** (gaps 24, 28 and 30). None of these could be
+witnessed by the bench alone: a node never repeats or answers its own frames
+(AGENTS facts 21, 29), so each needed the operator's app to originate one. Three
+frames from that session, on the two deployed boxes:
+
+| what | the evidence |
+| --- | --- |
+| **30** — a unicast is relayed | `rx from=A20A12D0 to=F67F8F28 id=DFBB80D2 hop=4/7` — unicast, carrying a traceroute — then `relay queued slot=meshtastic-1 hop=4->3 … trace route=3->4 snr=6.00 dB`. The same packet on the second box at `hop=3->2 … route=4->5`. The old `is_broadcast()` clause skipped exactly this frame. |
+| **24** — the ACK | a trace addressed to fadeface drew `trace reply -> 05EF4E9D request_id=09EB77A1` **and** `ack -> 05EF4E9D id=09EB77A1`, both leaving as `on air … prio=Direct … mode=0x20 irq=0x0001` half a second apart; the peer answered with `portnum=5 acknowledgement` rows. Two ACKs of one packet is firmware's behaviour, not a bug (`ReliableRouter.cpp:110-112`). |
+| **28** — the TRACE relay, positionally | `mc TRACE direct hops=0 … len=12` heard, `mc trace TRACE -> slot meshcore-2 len=13 hops=1` queued — **one byte longer**, our stamp appended, fact 20's shape — and `on air … TRACE len=13 … irq=0x0001`. |
+
+**Not yet witnessed: a trace that terminates at us** (28's destination arm, and
+the `mc trace ends here` record this round adds). No such frame has been heard;
+the arm is graded by test only, and a `None` from `trace_hops()` stays firmware's
+`incomplete`, never a destination.
 
 ### 24 — Meshtastic ACK / NAK — **landed** (opt-in)
 
