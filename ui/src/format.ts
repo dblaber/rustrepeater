@@ -7,13 +7,21 @@ export function protocolLabel(protocol: string | null | undefined): string {
   return protocol ?? "unknown";
 }
 
+/** The UI keeps commit IDs readable without discarding the full API value. */
+export function shortHash(hash: string | null | undefined): string | null {
+  const value = hash?.trim();
+  return value ? value.slice(0, 7) : null;
+}
+
 /**
  * One line naming a daemon's build: the release tag when the built commit is
- * tagged, the package version otherwise, and the commit itself when the build
- * recorded one. Nulls are dropped, never printed — an empty clause would read
- * as a fact ("undefined · a181fee") this codebase does not have. The library
- * stamp (`libs`, the published rustmesh tree the lock pinned) rides at the end
- * when the daemon reported one; a dev workspace's null drops the clause.
+ * tagged, the package version otherwise, and a seven-character commit hash
+ * whenever the build recorded one. The library stamp (`libs`, the published
+ * rustmesh tree the lock pinned) rides at the end with its own hash, even when
+ * it also has a release tag. Nulls are dropped, never printed — an empty clause
+ * would read as a fact ("undefined · a181fee") this codebase does not have. A
+ * dev workspace's null library drops only that clause; the full values stay on
+ * the API for diagnostics.
  */
 export function buildLine(b: {
   version?: string | null;
@@ -22,12 +30,19 @@ export function buildLine(b: {
   libs?: { name?: string | null; tag?: string | null; commit?: string | null } | null;
 }): string {
   const head = b.tag || b.version || "";
-  const parts = [head, b.commit].filter(Boolean);
-  if (b.libs) {
-    const lib = [b.libs.name || "rustmesh", b.libs.tag || b.libs.commit].filter(Boolean).join(" ");
-    if (lib) parts.push(lib);
-  }
-  return parts.join(" · ");
+  const commit = shortHash(b.commit);
+  const daemon = [head, commit ? `(${commit})` : null].filter(Boolean).join(" ");
+  if (!b.libs) return daemon;
+
+  const libCommit = shortHash(b.libs.commit);
+  const lib = [
+    b.libs.name || "rustmesh",
+    b.libs.tag,
+    libCommit ? `(${libCommit})` : null,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return [daemon, lib].filter(Boolean).join(" · ");
 }
 
 export function freqMHz(hz: number): string {
