@@ -38,8 +38,8 @@ if [ -d ui ]; then
         echo "      and the bundle tests would skip. Install node, do not skip this." >&2
         exit 1
     else
-        say "dashboard: npm ci · check:tokens · build"
-        (cd ui && npm ci && npm run check:tokens && npm run build)
+        say "dashboard: npm ci · check:tokens · check:build-line · build"
+        (cd ui && npm ci && npm run check:tokens && npm run check:build-line && npm run build)
         # A daemon install is one binary with no node toolchain, so an empty
         # bundle would ship a placeholder page and still pass every Rust test.
         test -s ui/dist/index.html

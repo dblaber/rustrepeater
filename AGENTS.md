@@ -3310,8 +3310,9 @@ each amending or extending one above.
   `Cargo.lock`'s git-source line (`?tag=…#sha`) of the first `rustmesh-*` package 
   and stamps it next to the daemon's own commit; a dev workspace (path deps) has 
   no such line and answers `libs: null`. It is served on `/api/status`, the JSON 
-  index and both WS `hello` frames, and `format.ts::buildLine` appends it — the 
-  sidebar's version line now names both trees the binary is built from.
+  index and both WS `hello` frames. `format.ts::buildLine` shows both trees'
+  seven-character commit hashes beside their versions/tags, including a library
+  tag and hash together; the API keeps the full values for diagnostics.
 - **The packet viewer's Interpretation block stacks.** A field whose value is a 
   nested list sat in the two-column grid's 66% value column, so a short key 
   (`address`, `structure`) left a wide gap and double-indented the contents — 
