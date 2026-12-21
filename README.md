@@ -50,6 +50,14 @@ failing probe means.
 
 ## Getting started
 
+> **Know and abide by the radio laws of your country or region before you
+> transmit.** This program drives a radio transmitter. The example configs and
+> presets here describe the **US** band plan — they are starting points, not
+> compliance. Which frequencies, power levels and duty cycles you may use, and
+> whether you need a licence at all, are decided by the regulator of the country
+> you operate in. Knowing and following those rules is your responsibility, not
+> this project's; the full statement is in [`docs/legal.md`](docs/legal.md).
+
 You need a Linux machine and a supported radio: a MeshToad V3, another CH341 +
 SX1262 board, or a compatible SPI SX1262 hat, with its antenna attached. Docker
 is needed for the container workflow below; SPI configuration is documented in
