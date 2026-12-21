@@ -3270,6 +3270,22 @@ each amending or extending one above.
    for a client that missed it. `a_deep_path_flood_is_relayed_because_firmware_has_no_hop_threshold`
    grades a 16-stamp copy byte-for-byte and was verified to FAIL with 3 restored.
    **The deployed container needs the new image (or `max_hops = 64`) to benefit.**
+   Applied the same evening: `max_hops = 64` written into fadeface's live
+   `[mc_relay]` (backup kept beside it), container restarted — the new run
+   forwarded `hops=19`/`17`/`14` floods with `stamp=788344` and **zero**
+   `max_hops` skips, and a forced on-demand advert was **witnessed
+   re-forwarded by neighbor `d7`** (`mc tx-witness ADVERT hops=1 path=d7`).
+   Two protocol facts from the same round, answering the operator's
+   route-display and ping questions: (a) a client resolves a path stamp only
+   from our **advert** — the identity key was new that day and the advert
+   cadence is ~47 h, so no client knew us; forcing one is the fix, and
+   `Send Broadcast Now` is the UI lever; (b) a MeshCore **ping is answered
+   only when direct-routed**: the app floods it when the contact has no
+   stored path (`BaseChatMesh::sendAnonReq`: `OUT_PATH_UNKNOWN` →
+   `sendFloodScoped`) and firmware answers ANON sub-types only on
+   `isRouteDirect` (`MyMesh.cpp:584-590`) — so a flood-routed ping (the
+   operator's arrived at `hops=11`) is correctly ignored by us and by every
+   stock repeater; our responder skips it with the same reason string.
 - **The MQTT credential chain never refuses** (operator instruction): 
   `resolve_chain` is env-if-set-and-non-empty → stored `password` → `None`, and 
   both startup bails (unset variable with nothing stored; empty-string variable) 
