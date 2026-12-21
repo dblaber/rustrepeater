@@ -847,10 +847,15 @@ but a slot carries **ONE** entity (2026-12-14, the operator's decision): the
 `/slots` picker is a single select, and `Config::validate` and the draft check
 refuse a second value by name (`slot "x" carries 2 identities (…) — a slot
 carries one`) — egress resolves by kind and the editor cannot show two; the
-picker still **moves** an id off its first carrier, and a draft holding a
-removed id shows as `<id> — no longer offered` with a refusal that names the
-fix (`… it was removed or renamed; pick another for this slot, or add it again
-on /identities`). `/slots` is therefore the only place an assignment is
+picker still **moves** an id off its first carrier, and the select is a
+**prompt until a choice** (2026-12-20 night, operator ask: no "none" value,
+no dead entry): a stored draft carrying an id the daemon no longer offers for
+that slot's airframe is **healed on load** — to the file's own assignment for
+the slot when that is offered, to unassigned otherwise — and a carried id an
+open page stopped offering shows the prompt while the draft keeps it, so the
+write's refusal (`… it was removed or renamed; pick another for this slot, or
+add it again on /identities`) still names the fix. `/slots` is therefore the
+only place an assignment is
 edited, and a removed slot simply drops its identities.
 The identity is then **dormant, not invalid**: no dangling `[mc_advertise]
 slot = …` refusal, no "Not applied". Old files keep their table-owned `slot`

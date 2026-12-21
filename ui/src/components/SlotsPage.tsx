@@ -96,6 +96,29 @@ function seedIdentities(draft: SlotDraft, slots: SlotView[]): SlotDraft {
   return { ...draft, identities: view ? view.identities : [] };
 }
 
+/** Heal a **stored** draft's carried identity against what the daemon offers
+ * now (operator ask, 2026-12-20 night: the picker must be blank until a choice, and
+ * a dead "no longer available" entry must not linger). A stored draft is this
+ * browser's memory of an edit, and the file may have moved underneath it — an
+ * identity removed, disabled or re-homed since the draft was stored. When the
+ * carried id is no longer offered for this slot's airframe, fall back to what
+ * the file carries for the same slot when that is offered, and to unassigned
+ * otherwise. File drafts are the file itself and are never healed: a value
+ * the file carries stays visible to the write that owns it. */
+function healIdentity(
+  draft: SlotDraft,
+  fileDrafts: SlotDraft[],
+  options: IdentityOption[],
+): SlotDraft {
+  const carried = draft.identities?.[0];
+  if (!carried) return draft;
+  const offers = (id: string) =>
+    options.some((o) => o.value === id && o.protocol === draft.protocol);
+  if (offers(carried)) return draft;
+  const fromFile = fileDrafts.find((f) => f.name === draft.name)?.identities?.[0];
+  return { ...draft, identities: fromFile && offers(fromFile) ? [fromFile] : [] };
+}
+
 /** The save body: every slot names the identity entities it carries. `[]` is
  * meaningful — it says this slot carries none — so it is not omitted. */
 function outgoingDrafts(drafts: SlotDraft[]): SlotDraft[] {
@@ -283,7 +306,7 @@ export function SlotsPage() {
         // page: the file's rows answer instead.
       }
       const stored = loadStoredDrafts();
-      const seed = (draft: SlotDraft) => seedIdentities(draft, d.slots);
+      const seed = (draft: SlotDraft) => healIdentity(seedIdentities(draft, d.slots), fromFile, d.identity_options ?? []);
       let next = stored && stored.length > 0 ? stored.map(seed) : fromFile;
       if (seeded && seeded.length > 0) {
         for (const s of seeded) next = foldIn(next, seed(s));
@@ -878,14 +901,13 @@ function SlotCard({
   // its adverts, a Meshtastic slot its nodeinfos (and the position). The list
   // itself comes from the daemon.
   const offered = identityOptions.filter((o) => o.protocol === draft.protocol);
-  // The carried value this slot cannot offer: either the daemon no longer knows
-  // it (the identity was removed or renamed on /identities) or it rides another
-  // airframe than this slot's protocol. Either way it stays visible — and
-  // replaceable — instead of vanishing: the draft that carries it is exactly
-  // the one a write refuses.
+  // The carried value this slot's airframe can actually offer right now. A
+  // carried id it does not offer — a draft older than the file, or an entity
+  // removed, disabled or re-homed under an open page — shows the prompt
+  // instead of a dead entry: the draft keeps the value and the next pick
+  // replaces it (stored drafts are healed on load, see `healIdentity`).
   const carried = assigned.length > 0 ? assigned[0] : "";
-  const carriedKnown = carried !== "" && identityOptions.some((o) => o.value === carried);
-  const carriedForeign = carried !== "" && !offered.some((o) => o.value === carried);
+  const carriedOffered = carried !== "" && offered.some((o) => o.value === carried);
   const matched = presetMatch(presets, draft);
   // The region filter is per slot and starts on the region the slot's own preset
   // belongs to. It is view state, never a slot key: a filter written into the
@@ -969,7 +991,7 @@ function SlotCard({
             that dead-ends. */}
         <select
           className="input sm"
-          value={carried}
+          value={carriedOffered ? carried : ""}
           onChange={(e) => {
             if (e.target.value === CREATE_IDENTITY) {
               onCreateIdentity();
@@ -979,22 +1001,18 @@ function SlotCard({
           }}
           title={`The identity assigned to this ${draft.protocol === "meshcore" ? "MeshCore" : "Meshtastic"} slot — choosing another replaces it`}
         >
-          <option value="">none — no identity assigned</option>
+          {/* The prompt, not a "none" value: the field stays blank until a
+              choice is made (operator ask, 2026-12-20 night — a slot's
+              identity is required in practice, and "none" read as a
+              pre-selected answer). A carried id this airframe does not offer
+              shows this prompt too; the draft keeps the value until the next
+              pick replaces it. */}
+          <option value="">Select identity…</option>
           {offered.map((o) => (
             <option key={o.value} value={o.value}>
               {o.label}
             </option>
           ))}
-          {carriedForeign ? (
-            <option
-              value={carried}
-              title={carriedKnown
-                ? "This identity belongs to the other protocol"
-                : "This identity was removed or renamed; pick another, or add it again on /identities"}
-            >
-              {carried} — {carriedKnown ? "other protocol" : "no longer available"}
-            </option>
-          ) : null}
           <option value={CREATE_IDENTITY}>Create identity…</option>
         </select>
         {assigned.length > 1 ? (
@@ -1026,13 +1044,16 @@ function SlotCard({
             value={draft.protocol}
             onChange={(e) => {
               const protocol = e.target.value;
-              // A slot carries ONE identity: drop the carried one when its
-              // airframe no longer matches; leave a value this daemon does not
-              // publish (older response) alone — the picker shows it as foreign.
+              // A slot carries ONE identity: drop the carried one when the
+              // new protocol cannot offer it — foreign or unknown alike,
+              // because the picker shows the prompt for it and keeping a
+              // value this slot could never carry would make the next Apply
+              // a refusal about something the page already hid.
               const carriedNow = (draft.identities ?? [])[0];
-              const o = identityOptions.find((x) => x.value === carriedNow);
-              const drop = carriedNow !== undefined && o !== undefined && o.protocol !== protocol;
-              onChange(drop ? { protocol, identities: [] } : { protocol });
+              const offers =
+                carriedNow !== undefined &&
+                identityOptions.some((x) => x.value === carriedNow && x.protocol === protocol);
+              onChange(carriedNow !== undefined && !offers ? { protocol, identities: [] } : { protocol });
             }}
           >
             <option value="meshtastic">Meshtastic</option>
