@@ -894,7 +894,12 @@ identity (`[mc_advertise]` or an enabled `[[identities]]` row) — and the answe
 says so in `warnings`. With the keys absent no write is needed: a missing hash
 already reads as `"auto"` and resolves from the armed identity. A typed value is
 never overwritten (a malformed one still refuses, with the file's bytes intact),
-and with no armed identity the validation refusal stands. Inside the region a key
+and with no armed identity the validation refusal stands. Separately, a candidate
+that arms MeshCore relaying on a slot with **no egress** — `same_slot = false`
+over a one-MeshCore-slot plan, the shape where a forward has nowhere to leave —
+answers a `warnings` line naming the slot and `same_slot`; the route states the
+fact and does not rewrite the direction decision (the same fact
+`POST /api/config/mc_relay` states for its own writes). Inside the region a key
 whose value did not move keeps the text the file used for it, so `freq_hz = 906_875_000` and `sync_word = 0x1424` come
 back unchanged and the diff lists only what was actually edited. The blocks
 themselves are rebuilt from the canonical key set, so a comment sitting *between*

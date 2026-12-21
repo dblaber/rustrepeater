@@ -1151,29 +1151,27 @@ function SlotCard({
 
       {draft.protocol === "meshcore" ? (
         // The relay switch lives on the slot (operator ask, 2026-12-20): the
-        // air it repeats on decides, not the plan-wide table. "default" writes
-        // no key — the slot then inherits `[mc_relay] enabled`, which is also
-        // how a hand-set switch goes back to following the table.
+        // air it repeats on decides, not the plan-wide table. The menu is
+        // on/off only (operator ask, 2026-12-20: "it should only be off or on")
+        // — it shows the state this slot resolves to (its own key when it names
+        // one, else the plan-wide default) and picking writes the key
+        // explicitly. A draft never picked stays keyless in the file and keeps
+        // inheriting; the file's tri-state itself stays hand-edit territory.
         <div className="fgrid fgrid-2" style={{ marginTop: 12 }}>
           <label className="field">
             MeshCore relay
             <select
               className="input"
-              value={draft.relay === undefined ? "" : draft.relay ? "on" : "off"}
-              onChange={(e) =>
-                onChange({ relay: e.target.value === "" ? undefined : e.target.value === "on" })
-              }
-              title="Whether frames heard on this air are forwarded. The default is the plan-wide [mc_relay] enabled switch."
+              value={draft.relay === undefined ? (mcRelayDefault ? "on" : "off") : draft.relay ? "on" : "off"}
+              onChange={(e) => onChange({ relay: e.target.value === "on" })}
+              title="Frames heard on this air are forwarded. Picking writes this slot's relay key; until then the slot follows the plan-wide default."
             >
-              <option value="">
-                {`default — ${mcRelayDefault ? "on" : "off"} ([mc_relay] enabled)`}
-              </option>
               <option value="on">on — forward what this slot hears</option>
               <option value="off">off — hear and count, never repeat</option>
             </select>
             <span className="muted-note">
               {draft.relay === undefined
-                ? `Inherits the plan-wide switch (${mcRelayDefault ? "on" : "off"}).`
+                ? `Following the plan-wide switch (${mcRelayDefault ? "on" : "off"}) until you pick.`
                 : draft.relay
                   ? "This slot forwards, whatever the plan-wide switch says."
                   : "This slot stays receive-only, whatever the plan-wide switch says."}

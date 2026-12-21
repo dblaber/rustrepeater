@@ -3350,7 +3350,8 @@ same reasoning: toggling **off** on a table-less file now writes the explicit
 condition deliberately does **not** include `relay_enabled()` — that would fire
 on every file — `any_mc_slot_relaying()` already says "relaying with MC air
 present". The served view answers `enabled: null` for the absent key, and the
-three UI readers treat null as on: `/slots`' inherited-default option, the
+three UI readers treat null as on: `/slots`' relay select (which resolved the
+default before the 2026-12-20 on/off-only menu below), the
 Overview's relay Fact (whose note distinguishes "resolves from the identity"
 from "dormant — no identity"), and /config's Troubleshooting line, which now
 says *dormant — generate one on Identities* instead of the old "forwards are
@@ -3373,6 +3374,34 @@ pi-directional box needs the new image (or an identity + one config write) to
 benefit: its file parses against both old and new code, and under the new one
 its armed `mc_advertise-2` row resolves the stamp at startup and the relay
 arms itself.
+
+**The pi-directional follow-up ("still not working") was `same_slot = false`,
+and the two UI gaps it exposed are fixed the same night (2026-12-20, operator
+pasted the box's full config).** Its `[mc_relay]` still carried the old seed
+shape — `enabled = false`, **`same_slot = false`** — over a plan with exactly
+one MeshCore slot, so `mc_egress_slots` answered `[]` for the only air that
+could carry a forward: relay armed, stamp resolved, **nowhere to leave**. That
+is the shape the banner already names (`0 forward target(s) — needs a second
+meshcore slot or [mc_relay] same_slot = true`), and the config fix is one line
+(`same_slot = true`) plus the new image (the file sets no `max_hops`, and an
+older default of 3 skips this net's 6–19-hop floods even with egress fixed).
+Two UI facts the round also settled, both operator asks:
+**(1) The `/slots` MeshCore relay menu is on/off only** — "it should only be
+off or on". It now shows the state the slot *resolves to* (its own key when it
+names one, else the plan-wide default) and picking writes the key explicitly;
+a draft never picked stays keyless in the file and keeps inheriting, so the
+tri-state survives for hand-edits and seeds while the menu stops offering
+"inheritance" as a third toggle the operator read as a state.
+**(2) `POST /api/config/slots` answers the zero-egress fact.** A candidate that
+arms MeshCore relaying on a slot whose `mc_egress_slots(i)` is empty gets a
+`warnings` line naming the slot and `same_slot` — the `mc_relay` route always
+stated this for its own writes, but the slot route (the one the operator
+actually used) stayed silent, which is what turned a one-line config fix into
+a round trip. The route states the fact; it does not rewrite `same_slot`,
+which is the operator's direction decision. Pinned by
+`arming_relay_over_a_one_slot_plan_warns_when_same_slot_leaves_no_egress`,
+whose contrast half (the default `same_slot`, the single-radio shape) asserts
+silence.
 
 ## The operator round of 2026-11-29 (five features)
 

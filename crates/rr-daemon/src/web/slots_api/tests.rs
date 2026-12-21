@@ -1658,3 +1658,63 @@ async fn the_relay_stamp_repair_never_overwrites_and_never_invents() {
         "a refusal writes nothing"
     );
 }
+
+/// The zero-egress fact, in the answer. A plan that arms MeshCore relaying
+/// with `same_slot = false` over a one-MeshCore-slot plan has nowhere for the
+/// forward to leave — armed but mute — and the slot write that armed it never
+/// touches the table's key, so the warning belongs on this route (the operator
+/// round of 2026-12-20 toggled the slot switch on exactly this shape and got a
+/// clean write with no mention of the blocker). The same plan with the default
+/// `same_slot` says nothing.
+#[tokio::test]
+async fn arming_relay_over_a_one_slot_plan_warns_when_same_slot_leaves_no_egress() {
+    let base = format!(
+        "{BASE}\n[mc_relay]\nenabled = false\nsame_slot = false\n[[identities]]\nid = \
+         \"mc-main\"\nkind = \"mc_advertise\"\nenabled = true\nname = \"egress bench\"\n"
+    );
+    let run = Run::new(&base);
+    let api = run.api();
+    let mut drafts = base_drafts();
+    drafts[1].relay = Some(true); // meshcore-us opts in
+    let (status, v) = call(
+        api,
+        Method::POST,
+        "/api/config/slots",
+        &body(serde_json::to_value(&drafts).unwrap(), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let warnings = v["data"]["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|w| {
+            let s = w.as_str().unwrap();
+            s.contains("same_slot = false leaves no egress") && s.contains("meshcore-us")
+        }),
+        "the write names the zero-egress plan and the slot: {warnings:?}"
+    );
+
+    // The contrast: the same file with the default `same_slot` arms the same
+    // relay and stays quiet — the egress is the ingress slot itself.
+    let base2 = format!(
+        "{BASE}\n[mc_relay]\nenabled = false\n[[identities]]\nid = \"mc-main\"\nkind = \
+         \"mc_advertise\"\nenabled = true\nname = \"egress bench\"\n"
+    );
+    let run2 = Run::new(&base2);
+    let mut drafts2 = base_drafts();
+    drafts2[1].relay = Some(true);
+    let (status2, v2) = call(
+        run2.api(),
+        Method::POST,
+        "/api/config/slots",
+        &body(serde_json::to_value(&drafts2).unwrap(), None),
+    )
+    .await;
+    assert_eq!(status2, StatusCode::OK, "{v2}");
+    let warnings2 = v2["data"]["warnings"].as_array().expect("warnings");
+    assert!(
+        !warnings2
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("no egress")),
+        "the single-radio shape (same_slot on) says nothing: {warnings2:?}"
+    );
+}
