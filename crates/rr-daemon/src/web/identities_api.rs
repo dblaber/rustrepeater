@@ -369,18 +369,21 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
 
     // A write that leaves relaying with no stamp to carry is DORMANT, not
     // broken — the engine drops every unstamped forward, so nothing storms —
-    // but this route is where an operator most often causes it: removing or
-    // switching off the MeshCore identity `path_hash = "auto"` resolves from.
-    // The answer says so, because the radio will now hear and decode but not
-    // repeat until an identity is armed again.
-    if cfg.any_mc_slot_relaying()
-        && cfg.mc_relay.parsed_path_hash().is_none()
-        && !cfg.mc_advert_armed()
-    {
+    // but this route is where an operator most often causes it: removing,
+    // switching off, or generating-but-leaving-unassigned the MeshCore
+    // identity `path_hash = "auto"` resolves from. The stamp needs an enabled
+    // advert a slot CARRIES (a declared row must not borrow the first slot of
+    // its kind), so the answer says so: the radio hears and decodes but does
+    // not repeat until one is armed and assigned on a slot.
+    let stamp_carried = cfg
+        .identity_entities()
+        .iter()
+        .any(|e| e.kind == "mc_advertise" && e.enabled && cfg.identity_egress_id(&e.id).is_some());
+    if cfg.any_mc_slot_relaying() && cfg.mc_relay.path_hash_is_auto() && !stamp_carried {
         warnings.push(
-            "MeshCore relay is dormant — no MeshCore advert identity is armed to \
-             stamp with, so frames are heard but not repeated. Add or enable one \
-             to arm the relay."
+            "MeshCore relay is dormant — no MeshCore advert identity is armed on \
+             a slot to stamp with, so frames are heard, not repeated. Add or \
+             assign one to arm it."
                 .to_string(),
         );
     }
@@ -703,6 +706,11 @@ listen = "127.0.0.1:0"
     /// here, so this file refused to load at all — and because every identity
     /// write revalidates the whole file, the operator's add and remove both
     /// answered the relay's refusal instead of doing what was asked.
+    ///
+    /// The slot **carries** the row (`identities = ["mc-main"]`), because that
+    /// is what makes the claim true: a declared entity no slot references is
+    /// dormant — it "must not borrow the first slot of its kind" — and a
+    /// dormant advert provides no stamp for `auto` to read.
     const MC_RELAY: &str = r#"[device]
 name = "mc relay bench"
 
@@ -718,6 +726,7 @@ freq_hz = 910525000
 sf = 7
 bw_khz = 62
 cr = 5
+identities = ["mc-main"]
 
 [state]
 path = "__DIR__/state.json"
@@ -1099,6 +1108,19 @@ listen = "127.0.0.1:0"
         .await;
         assert_eq!(status, StatusCode::OK, "generate must answer: {v}");
         assert_eq!(v["data"]["entity"]["enabled"], true, "generated on: {v}");
+        // The generated row is enabled but NOT carried by a slot yet, so the
+        // relay is still dormant — the answer says so, and the /slots
+        // assignment (the wizard's next click) is what arms it.
+        let warnings = v["data"]["warnings"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("dormant")),
+            "generated but unassigned is still dormant: {v}"
+        );
         let cfg = crate::config::load(&run.path).expect("the file still loads");
         assert!(cfg.mc_advert_armed(), "the new identity is armed");
         assert!(
@@ -1175,28 +1197,24 @@ listen = "127.0.0.1:0"
         );
     }
 
-    /// Switching the file's own advert off is allowed while a second one is
-    /// armed, and removing that second one — leaving nothing to stamp a repeat —
-    /// is allowed too and goes **dormant**. It used to be the one refusal this
-    /// shape kept; that refusal is what blocked an operator from removing the
-    /// identity in order to replace it. A warning names the dormancy, and the
-    /// file still loads and validates.
+    /// The legacy table stamps while it is on, and adding a declared row beside
+    /// it warns nothing. Switching the built-in table off leaves the declared
+    /// row enabled but **unassigned** — a declared row must be carried by a slot
+    /// to stamp, and must not borrow the first slot of its kind — so the relay
+    /// goes dormant and the answer says so. Removing that row too keeps it
+    /// dormant. Neither is a refusal: that is the remove→replace flow the old
+    /// bail bricked.
     #[tokio::test]
     async fn removing_the_last_stamping_advert_goes_dormant() {
         let run = Run::new(LEGACY_RELAY);
         let api = run.api();
 
-        let (status, _) = post(
+        let (status, v) = post(
             &api,
             r#"{"action":"add","kind":"mc_advertise","id":"mc-two","name":"bench two"}"#,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-
-        // mc-two is armed and the built-in table is still on: switching the
-        // built-in off leaves mc-two stamping, so no dormancy and no warning.
-        let (status, v) = post(&api, r#"{"action":"disable","id":"mc_advertise"}"#).await;
-        assert_eq!(status, StatusCode::OK, "mc-two stamps now: {v}");
         let warnings = v["data"]["warnings"]
             .as_array()
             .cloned()
@@ -1205,10 +1223,26 @@ listen = "127.0.0.1:0"
             !warnings
                 .iter()
                 .any(|w| w.as_str().unwrap_or("").contains("dormant")),
-            "mc-two still stamps, so nothing to warn about: {v}"
+            "the built-in table still stamps, so an additive write warns nothing: {v}"
         );
 
-        // Removing mc-two now leaves nothing to stamp: dormant, not refused.
+        // Disabling the built-in table leaves mc-two enabled but unassigned, so
+        // the relay loses its stamp: dormant, and the answer says so. The
+        // /slots assignment is what arms it.
+        let (status, v) = post(&api, r#"{"action":"disable","id":"mc_advertise"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let warnings = v["data"]["warnings"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("dormant")),
+            "mc-two is unassigned, so the relay is dormant: {v}"
+        );
+
+        // Removing mc-two now leaves nothing enabled at all: dormant, not refused.
         let (status, v) = post(&api, r#"{"action":"remove","id":"mc-two"}"#).await;
         assert_eq!(status, StatusCode::OK, "dormant, not refused: {v}");
         let warnings = v["data"]["warnings"]

@@ -1789,15 +1789,21 @@ pub struct McRelay {
     /// - **Key absent (the default): relaying is ON.** A slot that names no
     ///   `relay` inherits this, and the run arms the relay whenever a stamp can
     ///   resolve — explicit `path_hash` bytes, or `"auto"` *or the key absent*
-    ///   with a MeshCore identity armed (`Config::mc_advert_armed`, the same
-    ///   question [`Config::validate`] asks). With no identity yet the relay is
-    ///   **dormant**: the daemon starts as usual and one banner line says so,
-    ///   so the `/identities` wizard can create the identity — and that write's
-    ///   own restart arms the relay. This is the shape every stock MeshCore
-    ///   repeater has: a node that repeats by default, attributable by its own
-    ///   stamp.
-    /// - `true`: armed; the stamp must resolve or [`Config::validate`] refuses,
-    ///   because a copy without our hash reads as a fresh zero-hop flood.
+    ///   with a MeshCore identity to read from: one enabled **and carried by a
+    ///   slot** (a declared row no slot references is dormant — it "must not
+    ///   borrow the first slot of its kind"). With nothing to read from the
+    ///   relay is **dormant**: the daemon starts as usual and one banner line
+    ///   says so, so the `/identities` wizard can create the identity — and
+    ///   that write's own restart arms the relay. This is the shape every stock
+    ///   MeshCore repeater has: a node that repeats by default, attributable by
+    ///   its own stamp.
+    /// - `true`: armed the same way — the stamp resolves from explicit bytes,
+    ///   or from an identity when `path_hash` says `"auto"`. `"auto"` with
+    ///   nothing to read from is **dormant** rather than a refusal (the engine
+    ///   will not air a copy without a stamp), while an absent or malformed
+    ///   `path_hash` is still refused: that is a decision the file has not
+    ///   made, not a state to wait out. A copy without our hash reads as a
+    ///   fresh zero-hop flood, which is why a stamp is required at all.
     /// - `false`: off; a slot can still opt in with its own `relay = true`.
     pub enabled: Option<bool>,
     /// Optional tightening: refuse to forward once a frame's flood path already
@@ -3594,11 +3600,15 @@ impl Config {
     ///
     /// `[mc_relay] path_hash = "auto"` reads our stamp off whichever advert the
     /// engine arms first, so **both** spellings resolve it. A check that looked
-    /// only at the legacy table refused to start (and refused every identity
-    /// write, because every one of them revalidates the whole file) on a file
-    /// whose MeshCore identity is a declared entity — a file that works on air.
-    /// This is also the identity's key *prefix*, which does not depend on which
-    /// slot carries it, so a dormant advert still provides the stamp.
+    /// only at the legacy table would have called a file whose MeshCore identity
+    /// is a declared entity unarmed — a file that works on air.
+    ///
+    /// Armed is a coarser question than *stamping*: the engine arms an
+    /// advertiser only for an entity a slot **carries**, so an enabled row no
+    /// slot references leaves the relay dormant until it is assigned — the
+    /// identities route's dormancy warning says exactly that. The stamp
+    /// repairs use this check for "is there an identity to derive from", which
+    /// is the right granularity for that question.
     pub fn mc_advert_armed(&self) -> bool {
         self.identity_entities()
             .iter()

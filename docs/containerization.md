@@ -773,12 +773,12 @@ deliberately not what you might expect:
   behaviour a repeater exists for, and the seed states it the way a single-radio
   repeater actually runs: `path_hash = "auto"` (the stamp is this node's own
   identity prefix) and `same_slot = true` (a forward leaves by the air it
-  arrived on). Until an identity exists the relay is **dormant** — the run
-  starts, hears and decodes, repeats nothing, and the startup banner says so —
-  and generating the identity on `/identities` is what arms it, because that
-  write restarts the run. No key is minted by the seed itself: the dormant
-  state follows the same "the operator chooses when to be a node" rule the
-  advert table follows.
+  arrived on). Until a MeshCore identity exists **and is carried by a slot** the
+  relay is **dormant** — the run starts, hears and decodes, repeats nothing, and
+  the startup banner says so — and generating the identity on `/identities` and
+  assigning it to a MeshCore slot are what arm it, because those writes restart
+  the run. No key is minted by the seed itself: the dormant state follows the
+  same "the operator chooses when to be a node" rule the advert table follows.
 * **`[mqtt] enabled = false`.** The seed's broker url is a placeholder, and its
   topic roots and default client ids are shared by every deployment that ships
   them — two deployments connecting under one identifier disconnect each other

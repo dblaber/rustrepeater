@@ -1808,33 +1808,31 @@ pub fn relay_run_view(
                 );
             }
             None => {
-                // Relaying is asked for (the default — the keys are absent)
-                // but no stamp resolves. After `Config::validate` that means
-                // one of two shapes: the on-by-default state of a box whose
-                // MeshCore identity does not exist yet — the common case, and
-                // refusing it would be chicken-and-egg with the /identities
-                // wizard that creates the key, whose write's own restart arms
-                // the relay — or a `path_hash` that is neither hex nor "auto".
-                // Either way the run starts, forwards nothing, and says so
-                // here rather than turning every heard frame into a skip line.
+                // Relaying is asked for — by default (the keys are absent) or
+                // explicitly — but no stamp resolves. After `Config::validate`
+                // that means the identity `auto` reads from is not there to be
+                // read: none enabled, or none a slot carries (a declared row
+                // must be assigned to stamp — it must not borrow the first
+                // slot of its kind) — or a `path_hash` that is neither hex nor
+                // "auto". Either way the run starts, forwards nothing, and
+                // says so here rather than turning every heard frame into a
+                // skip line.
                 let why = match cfg.mc_relay.path_hash.as_deref() {
                     None => "no MeshCore identity to stamp with".to_string(),
                     // "auto" is a valid ask; landing here with it means the
-                    // key behind it never resolved (no identity armed yet, or
-                    // a key file that is not there), not that the value is
-                    // wrong — the old wording blamed the value and read as a
-                    // config error on a perfectly configured fresh box.
-                    Some("auto") => {
-                        "path_hash \"auto\" found no MeshCore identity key to resolve from \
-                         — is a MeshCore identity armed on a slot, and does its key file exist?"
-                            .to_string()
-                    }
+                    // identity behind it never resolved — none enabled, or one
+                    // no slot carries — not that the value is wrong. A key
+                    // file that is missing is created on the spot, so it is
+                    // never the cause.
+                    Some("auto") => "path_hash \"auto\" found no MeshCore identity to stamp with \
+                         — is one enabled, and carried by a MeshCore slot?"
+                        .to_string(),
                     Some(raw) => format!("path_hash {raw:?} reads as neither hex nor \"auto\""),
                 };
                 println!(
-                    "mc relay DORMANT (on by default): {why} — frames are heard and \
-                     decoded, never repeated; generate an identity on /identities and \
-                     this run restarts with the relay armed"
+                    "mc relay DORMANT: {why} — frames are heard and \
+                     decoded, never repeated; arm a MeshCore identity on \
+                     /identities and carry it on a slot to re-arm the relay"
                 );
             }
         }
@@ -6919,10 +6917,10 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         // that hears it sees a fresh zero-path flood. Refuse — silently: after
         // `Config::validate` this arm is only reachable by a **dormant** run —
         // relaying asked for (by default *or* explicitly) with no stamp to
-        // resolve, because no MeshCore identity is armed for `auto` to read or
-        // its key file is missing — which the startup banner already declared,
-        // so a busy air would otherwise turn every heard flood into a refusal
-        // line for a relay that was never armed.
+        // resolve, because no MeshCore identity is both enabled and carried by
+        // a slot for `auto` to read from — which the startup banner already
+        // declared, so a busy air would otherwise turn every heard flood into
+        // a refusal line for a relay that was never armed.
         return;
     };
     // Upstream's switch on payload type comes before any routing decision:
