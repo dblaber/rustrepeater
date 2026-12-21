@@ -17,6 +17,13 @@
 //! invalid existing key refuses with the daemon's own reason and neither file
 //! moves; the seed itself never crosses any answer.
 //!
+//! An auto-named row never lands on an orphaned seed: ids whose derived key
+//! file already exists are skipped, so remove→generate mints a **fresh**
+//! identity instead of re-adopting the removed row's (fadeface, 2026-12-21 —
+//! the regenerate answered with the same 0x78-colliding node the remove was
+//! meant to escape). And an answer that says `created: false` carries a
+//! warning: the identity was reused, not new, with the remedy named.
+//!
 //! The rules mirror [`super::advert_api`]: the file on disk is the base, the
 //! candidate goes through [`super::config_api::check`], the write is the single
 //! `write_toml` path, a refusal carries `new_toml` + `diff`, and no secret ever
@@ -221,6 +228,18 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
         {
             doc["identities"] = Item::ArrayOfTables(ArrayOfTables::new());
         }
+        // The seed derivation the route must know before the row exists, read
+        // from the document being written (`cfg` is parsed after this branch):
+        // an auto-named id whose derived key file is already on disk would have
+        // `generate` adopt that orphan — handing back the identity the operator
+        // just removed (fadeface, 2026-12-21: the regenerate answered with the
+        // same 0x78-colliding node the remove was meant to escape).
+        let state_path: Option<String> = doc
+            .get("state")
+            .and_then(|s| s.as_table())
+            .and_then(|t| t.get("path"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         let arr = doc["identities"]
             .as_array_of_tables_mut()
             .expect("ensured above");
@@ -241,7 +260,35 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
                 }
                 i.to_string()
             }
-            None => format!("{kind}-{}", arr.len() + 1),
+            None => {
+                // An auto-named id must not land on a seed that already exists:
+                // a removed row leaves its key behind (a key outlives its row),
+                // and `generate` adopts an existing seed — which once handed the
+                // operator the very identity they removed. Skip ids already in
+                // the array and ids whose derived seed file is on disk; an
+                // explicit `key` names the seed itself, so there is nothing to
+                // skip and the adoption warning below is the honest answer.
+                let base = arr.len() + 1;
+                let mut n = base;
+                loop {
+                    let candidate = format!("{kind}-{n}");
+                    let row_taken = arr
+                        .iter()
+                        .any(|t| t.get("id").and_then(|v| v.as_str()) == Some(candidate.as_str()));
+                    let seed_taken = req.key.is_none()
+                        && crate::config::derived_key_path(kind, &candidate, state_path.as_deref())
+                            .is_some_and(|p| p.exists());
+                    if !row_taken && !seed_taken {
+                        break candidate;
+                    }
+                    n += 1;
+                    if n > base + 63 {
+                        // Exhausted: hand back the candidate and let the 409 or
+                        // the adoption warning say which door it walked into.
+                        break candidate;
+                    }
+                }
+            }
         };
         if arr
             .iter()
@@ -472,6 +519,27 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
                 )
             }
         };
+        // A generated row that adopted a seed did not mint a new identity —
+        // say so where the operator will read it. The auto-named scan above
+        // keeps the common flow off this arm; an explicit `id` or `key`
+        // landing on an existing seed is the deliberate case, and the answer
+        // must never read as "here is your new identity" while it carries the
+        // seed's old node id.
+        if identity.get("created").and_then(|v| v.as_bool()) == Some(false) {
+            let key_at = identity
+                .get("key_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("the key file");
+            let node = identity
+                .get("node_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("that node");
+            warnings.push(format!(
+                "generate reused the existing key at {key_at} — node {node} is the \
+                 seed's, not new; delete that file, or name another key, and generate \
+                 again to mint a fresh identity"
+            ));
+        }
     }
 
     let previous = (!base.is_empty()).then_some(base.as_str());
@@ -1534,6 +1602,73 @@ listen = "127.0.0.1:0"
             !run.dir.join("mc-identity-mc-a.key").exists()
                 && !run.dir.join("mc-identity-mc-b.key").exists(),
             "the named key is the one used, not a default beside it"
+        );
+        let warns = d["warnings"].as_array().expect("warnings");
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("reused the existing key")),
+            "adoption must be said out loud, not only `created: false`: {v}"
+        );
+    }
+
+    /// Remove→generate mints a **fresh** identity, not the seed the removed
+    /// row left behind (fadeface, 2026-12-21): the row goes and its key file
+    /// stays (a key outlives its row), so the auto-named id scan must skip the
+    /// orphaned seed — otherwise the regenerate adopts the very node the
+    /// operator removed, same id, same colliding first byte.
+    #[tokio::test]
+    async fn generate_after_remove_mints_a_fresh_identity_over_an_orphaned_seed() {
+        let run = Run::new(BASE);
+        let api = run.api();
+
+        let (status, v) = post(
+            &api,
+            r#"{"action":"generate","kind":"mc_advertise","name":"gen bench"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["identity"]["created"], true, "{v}");
+        assert_eq!(d["entity"]["id"], "mc_advertise-1", "{v}");
+        let first_node = d["identity"]["node_id"].as_str().unwrap().to_string();
+        let first_key = d["identity"]["key_path"].as_str().unwrap().to_string();
+
+        // Remove: the row goes, the seed stays behind.
+        let (status, v) = post(&api, r#"{"action":"remove","id":"mc_advertise-1"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(
+            std::path::Path::new(&first_key).exists(),
+            "remove must not delete the seed: {v}"
+        );
+
+        // Generate again: the orphaned `mc_advertise-1` seed must be skipped.
+        let (status, v) = post(
+            &api,
+            r#"{"action":"generate","kind":"mc_advertise","name":"gen bench two"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(
+            d["identity"]["created"], true,
+            "a fresh seed, not the adopted orphan: {v}"
+        );
+        assert_ne!(
+            d["identity"]["node_id"].as_str().unwrap(),
+            first_node,
+            "a regenerated identity is a different node"
+        );
+        assert_ne!(
+            d["identity"]["key_path"].as_str().unwrap(),
+            first_key,
+            "the new row gets its own seed file"
+        );
+        assert_eq!(d["entity"]["id"], "mc_advertise-2", "{v}");
+        let warns = d["warnings"].as_array().expect("warnings");
+        assert!(
+            !warns.iter().any(|w| w.as_str().unwrap().contains("reused")),
+            "nothing was reused, so nothing warns of reuse: {v}"
         );
     }
 

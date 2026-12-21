@@ -3479,6 +3479,37 @@ fixture's slot now **carries** `mc-main`, so the fixture matches what its own
 doc claims. 768 `rr-daemon` tests green, workspace green, clippy + rustdoc
 `-D warnings`, copy-lint ratchet unchanged (served 4, log 33).
 
+**The recreate silently adopted the old seed, and the fix is that a new
+identity never lands on an orphaned key (2026-12-21, same day, operator:
+"deleting identity worked, recreating did not fix ping issue, and it is still
+saying there are two even after removing. is it not even using new identity??").**
+It was not using a new identity — there was none. The remove deleted the row
+but left the seed on disk (a key outlives its row — correct in isolation). The
+auto-naming allocator (`{kind}-{arr.len()+1}`) handed the regenerate the
+**same id** (`mc_advertise-2`, with only `nodeinfo-1` left in the array), the
+derived key path hit the Dec-20 file, and `generate` **adopted** it: same node
+`788344`, same colliding `0x78` byte. The air corroborated it — 20 s after the
+recreate, `mc advert on demand 788344 … irq=0x0001` + `tx-witness ADVERT …
+path=b4`: the operator's "Send Broadcast Now" had re-broadcast the old
+identity, which is why the app still showed two `78` nodes. The answer carried
+`created: false`, but nothing made that loud. The fix, both layers: an
+auto-named id **skips** ids whose derived seed file exists (the shared
+derivation is `config::derived_key_path`, which `IdentityEntity::key_path` now
+calls too), so remove→generate always mints a fresh seed; and a generate that
+adopted (`created: false` — the explicit `id`/`key` case) answers a **warning**
+naming the path, the reused node and the remedy.
+`generate_reuses_an_existing_key_and_says_so` keeps the explicit-key adoption
+and now asserts the warning;
+`generate_after_remove_mints_a_fresh_identity_over_an_orphaned_seed` pins the
+operator's exact flow (generate → remove → generate ⇒ `created: true`, a
+different node, its own key file). The `web-api.md` bullet still describing the
+pre-dormancy 400 ("The stamp is the one refusal this shape keeps") was
+corrected in the same pass — it contradicted the route's own dormancy text.
+Unblocking fadeface was operational, not code: its orphaned seed was retired
+in-volume to `mc-identity-mc_advertise-2.key.retired-788344`, so the deployed
+build's next generate mints a fresh one; the code fix rides the next image.
+769 `rr-daemon` tests green.
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is
