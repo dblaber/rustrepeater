@@ -645,11 +645,14 @@ certification. One run does, in order:
    move `latest` onto it*;
 5. **creates the GitHub release page** on the mirror (best effort — a failure
    is a loud note, not a failed release). The page's text is the committed
-   `docs/releases/vX.Y.Z.md` when that file exists — the release's own notes,
-   written for a reader (what it is, what changed, how to install it), not for
-   the mechanism — and falls back to a generic user-facing template when the
-   file is absent. The page names the library tag and commit the image
-   corresponds to: GPL-3.0's §6 means a distributed container image
+   `docs/releases/vX.Y.Z.md` — the release's own notes, written for a reader
+   (what it is, what changed, how to install it), not for the mechanism. The
+   **primary's own page** is created separately, by the tag job in the
+   published `.gitlab-ci.yml` (`glab`, authenticated with `CI_JOB_TOKEN`,
+   `description:` read from that same notes file), which is why `release.sh`
+   now **refuses** a version with no `docs/releases/vX.Y.Z.md`. Between them,
+   a certified tag fills both hosts, and the page names the library tag the
+   source of the image: GPL-3.0's §6 means a distributed container image
    carries the obligation to keep its source reachable and named;
 6. **points the docs at it** — `puburl.py`'s `LIBS_RELEASE_TAG` moves, so the
    next sync's README install lines name the new release.
