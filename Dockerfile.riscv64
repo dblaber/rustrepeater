@@ -117,7 +117,7 @@ WORKDIR /src
 # and tools/build-bins.sh reads them for its `cargo install --git` branch.
 # They stay empty in the development workspace.
 ARG LIBS_URL=https://gitlab.com/dblaber/rustmesh
-ARG LIBS_TAG=v0.1.0
+ARG LIBS_TAG=dev
 ARG LIBS_BRANCH=
 ENV LIBS_URL=${LIBS_URL} LIBS_TAG=${LIBS_TAG} LIBS_BRANCH=${LIBS_BRANCH}
 

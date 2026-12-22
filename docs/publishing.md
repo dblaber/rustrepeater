@@ -644,8 +644,12 @@ certification. One run does, in order:
    mirror's container jobs publish `ghcr.io/dblaber/rustrepeater:vX.Y.Z` *and
    move `latest` onto it*;
 5. **creates the GitHub release page** on the mirror (best effort — a failure
-   is a loud note, not a failed release), naming the library tag and commit the
-   image corresponds to: GPL-3.0's §6 means a distributed container image
+   is a loud note, not a failed release). The page's text is the committed
+   `docs/releases/vX.Y.Z.md` when that file exists — the release's own notes,
+   written for a reader (what it is, what changed, how to install it), not for
+   the mechanism — and falls back to a generic user-facing template when the
+   file is absent. The page names the library tag and commit the image
+   corresponds to: GPL-3.0's §6 means a distributed container image
    carries the obligation to keep its source reachable and named;
 6. **points the docs at it** — `puburl.py`'s `LIBS_RELEASE_TAG` moves, so the
    next sync's README install lines name the new release.
