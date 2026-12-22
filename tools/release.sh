@@ -435,27 +435,49 @@ fi
 
 # ---------------------------------------------------------------- 8. the release page
 
+# The page is written for a reader, not for the mechanism. A committed
+# docs/releases/$TAG.md carries the release's own notes; the template below
+# is the fallback for a tag without one, and names what a stranger needs
+# rather than the SHAs this run verified.
 if [ "$DRY" -eq 1 ]; then
-    say "github: a real run creates the release page on $APP_MIRROR_PATH after the mirror carries the tag"
+    say "github: a real run creates the release page on $APP_MIRROR_PATH after the mirror carries the tag (notes from docs/releases/$TAG.md when it is committed)"
 elif command -v gh >/dev/null 2>&1; then
-    NOTES=$(cat <<EOF
-Release $TAG.
+    NOTES_FILE="docs/releases/$TAG.md"
+    if [ -f "$NOTES_FILE" ]; then
+        say "github: release notes from $NOTES_FILE"
+        if gh release create "$TAG" --repo "$APP_MIRROR_PATH" --title "$TAG" \
+                --notes-file "$NOTES_FILE" >/dev/null 2>&1; then
+            say "github: release page created on $APP_MIRROR_PATH"
+        else
+            say "note: gh release create failed (is the tag on GitHub yet?) — create it by hand:"
+            say "note:   gh release create $TAG --repo $APP_MIRROR_PATH --title $TAG --notes-file $NOTES_FILE"
+        fi
+    else
+        say "note: no $NOTES_FILE — the page uses the generic template; write notes for the next release"
+        NOTES=$(cat <<EOF
+**$TAG** is a release of rustrepeater, the Meshtastic + MeshCore LoRa
+repeater daemon for Linux.
 
-- Library: $LIBS_URL at \`$TAG\` ($(printf '%.7s' "$A_HEAD"))
-- Application: this repository at \`$TAG\`, generated from the development workspace at $(printf '%.7s' "$HEAD_SHA")
-- Container image: \`ghcr.io/dblaber/rustrepeater:$TAG\` and \`ghcr.io/dblaber/rustrepeater:latest\` (multi-arch amd64/arm64/riscv64 — the mirror's container jobs build them; give them a few minutes)
+- Container image: ghcr.io/dblaber/rustrepeater:$TAG (and \`latest\`, the
+  newest release) — multi-arch amd64/arm64/riscv64.
+- Install the tools without a clone:
+      cargo install --git $LIBS_URL --tag $TAG --bin rmesh rustmesh-cli
+      cargo install --git $LIBS_URL --tag $TAG --bin rspike rustmesh-spike
+- Read before running a real radio: README.md, docs/containerization.md,
+  docs/low-level-radio.md.
+- Licence: GPL-3.0-or-later (the library crates are MIT OR Apache-2.0).
 
-Verify with no credential:
-
-    cargo install --git $LIBS_URL --tag $TAG --bin rmesh rustmesh-cli
-    docker buildx imagetools inspect ghcr.io/dblaber/rustrepeater:$TAG
+Verified before publishing: the multi-arch image is a manifest list, and
+\`cargo install\` resolves the tag without a login.
 EOF
 )
-    if gh release create "$TAG" --repo "$APP_MIRROR_PATH" --title "$TAG" --notes "$NOTES" >/dev/null 2>&1; then
-        say "github: release page created on $APP_MIRROR_PATH"
-    else
-        say "note: gh release create failed (is the tag on GitHub yet?) — create it by hand:"
-        say "note:   gh release create $TAG --repo $APP_MIRROR_PATH --title $TAG"
+        if gh release create "$TAG" --repo "$APP_MIRROR_PATH" --title "$TAG" \
+                --notes "$NOTES" >/dev/null 2>&1; then
+            say "github: release page created on $APP_MIRROR_PATH"
+        else
+            say "note: gh release create failed (is the tag on GitHub yet?) — create it by hand:"
+            say "note:   gh release create $TAG --repo $APP_MIRROR_PATH --title $TAG"
+        fi
     fi
 else
     say "github: skipped — gh is not installed"
