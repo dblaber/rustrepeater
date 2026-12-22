@@ -13,10 +13,20 @@ default:
 
 workflow:
   rules:
+    # Tag pipelines exist for one thing only: the release job at the bottom of
+    # this file, which creates the primary's own release page for a v* tag.
+    # Branch and merge-request pipelines keep the source gates.
+    - if: $CI_COMMIT_TAG
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH
 
 daemon:
+  # Tag pipelines carry the release job below and nothing else: the source
+  # gates already ran on the branch that was tagged.
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: always
   # The node image rather than the rust one, because the dashboard has to be
   # built *before* `cargo test`: crates/rr-daemon/build.rs embeds `ui/dist` into
   # the binary and the tests that grade that bundle — the install document and
@@ -63,3 +73,20 @@ daemon:
   # The container build is graded on the GitHub mirror (a Docker executor or a
   # dind service is not configured for this runner) and locally through
   # `tools/build-bins.sh`.
+
+# v* tag pushes create the primary's own release page beside the tag. The
+# GitHub mirror's page is created by tools/release.sh (`gh`); this is GitLab's
+# own, so both hosts carry one. Notes are the tag's committed
+# docs/releases/<tag>.md — tools/release.sh refuses a release without that
+# file — and `glab`, authenticated with the job's CI_JOB_TOKEN, reads it.
+gitlab-release:
+  stage: deploy
+  image: registry.gitlab.com/gitlab-org/cli:latest
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/
+  script:
+    - echo "creating GitLab release $CI_COMMIT_TAG"
+  release:
+    tag_name: "$CI_COMMIT_TAG"
+    name: "Release $CI_COMMIT_TAG"
+    description: "./docs/releases/$CI_COMMIT_TAG.md"

@@ -129,6 +129,13 @@ AHEAD=$(git rev-list --count origin/main..HEAD)
 HEAD_SHA=$(git rev-parse HEAD)
 SUBJECT=$(git log -1 --format=%s)
 
+# Both release pages are generated from the same notes file: gh uses it for
+# the GitHub mirror, and the tag job in the published .gitlab-ci.yml hands it
+# to glab for the primary's own page. A release without one would get a stub
+# on GitHub and a failed job on GitLab, so refuse before any ref is touched.
+[ -f "docs/releases/$TAG.md" ] \
+    || die "no docs/releases/$TAG.md — write the release notes first (the GitLab tag job builds its release page from this file)"
+
 # ---------------------------------------------------------------- URLs (one source)
 
 py() { python3 -c "import sys; sys.path.insert(0, 'tools'); import puburl; print($1)"; }
