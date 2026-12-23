@@ -918,12 +918,12 @@ dependencies = [
 [[package]]
 name = "rustmesh-airtime"
 version = "0.2.0"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
 
 [[package]]
 name = "rustmesh-ch341"
 version = "0.2.0"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
 dependencies = [
  "rusb",
  "thiserror",
@@ -932,7 +932,7 @@ dependencies = [
 [[package]]
 name = "rustmesh-meshcore"
 version = "0.2.0"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
 dependencies = [
  "aes",
  "base64",
@@ -947,7 +947,7 @@ dependencies = [
 [[package]]
 name = "rustmesh-meshtastic"
 version = "0.2.0"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
 dependencies = [
  "aes",
  "base64",
@@ -964,7 +964,7 @@ dependencies = [
 [[package]]
 name = "rustmesh-radio"
 version = "0.2.0"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
 dependencies = [
  "anyhow",
  "rustmesh-airtime",
@@ -977,7 +977,7 @@ dependencies = [
 [[package]]
 name = "rustmesh-sim"
 version = "0.2.0"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
 dependencies = [
  "rustmesh-airtime",
  "rustmesh-sx1262",
@@ -986,7 +986,7 @@ dependencies = [
 [[package]]
 name = "rustmesh-spidev"
 version = "0.2.0"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
 dependencies = [
  "anyhow",
  "gpio-cdev",
@@ -997,7 +997,7 @@ dependencies = [
 [[package]]
 name = "rustmesh-sx1262"
 version = "0.2.0"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.2.0#973089277659f48e1660ae8247f5f7675c76bc74"
 dependencies = [
  "rustmesh-airtime",
  "thiserror",

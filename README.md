@@ -266,7 +266,7 @@ failing read means.
 
 ## CLI tools — for scripts and one-shot radio work
 
-The [`rustmesh`](https://gitlab.com/dblaber/rustmesh) repository — primary on
+The [`rustmesh`](https://gitlab.com/corruptedstack/rustmesh) repository — primary on
 GitLab, with a [GitHub mirror](https://github.com/dblaber/rustmesh) — is the
 permissive library and tool repository: it contains the `rustmesh-*` radio and
 protocol crates, `rmesh` (`rustmesh-cli`) and `rspike` (`rustmesh-spike`). This
@@ -274,8 +274,8 @@ repository is the GPL daemon and dashboard; the tools are independent and can be
 used in scripts.
 
 ```sh
-cargo install --git https://gitlab.com/dblaber/rustmesh --tag v0.1.0 rustmesh-cli
-cargo install --git https://gitlab.com/dblaber/rustmesh --tag v0.1.0 rustmesh-spike
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.1.0 rustmesh-cli
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.1.0 rustmesh-spike
 ```
 
 `rmesh` initialises the radio, does one thing, and exits — no daemon or config
@@ -444,7 +444,7 @@ the commit it was read at — is
 
 | Project | What |
 |---|---|
-| [`rustmesh`](https://gitlab.com/dblaber/rustmesh) | the permissive library and CLI repository: the `rustmesh-*` crates, `rmesh` and `rspike` |
+| [`rustmesh`](https://gitlab.com/corruptedstack/rustmesh) | the permissive library and CLI repository: the `rustmesh-*` crates, `rmesh` and `rspike` |
 | [Meshtastic firmware](https://github.com/meshtastic/firmware) | the protocol this repeats: every relay decision, rebroadcast window and packet field is cited to its source, gap by gap, in [`protocol-adherence.md`](docs/protocol-adherence.md) |
 | [MeshCore](https://github.com/meshcore-dev/meshcore) | the second protocol: frame layout, the group-channel rule and the advert timestamp rule |
 | [openhop_repeater](https://github.com/openhop-dev/openhop_repeater) | a Python repeater for the same hardware and an independent implementation of both protocols; its driver is this project's byte-level ground truth (`tools/openhop-lab/`), and its checked-in 868 MHz radio settings are stale for a US bench |
@@ -470,11 +470,11 @@ GPL-3.0-or-later.
 
 ## Where this repository lives
 
-[https://gitlab.com/dblaber/rustrepeater](https://gitlab.com/dblaber/rustrepeater) is the **primary** — the URL `Cargo.toml`'s
+[https://gitlab.com/corruptedstack/rustrepeater](https://gitlab.com/corruptedstack/rustrepeater) is the **primary** — the URL `Cargo.toml`'s
 `repository` names and the one to file issues against.
 [https://github.com/dblaber/rustrepeater](https://github.com/dblaber/rustrepeater) is a read-only mirror kept for CI and for
 people who live on GitHub; a push to it is the primary's mirror job, never
-a place to commit. The library half it builds on is [https://gitlab.com/dblaber/rustmesh](https://gitlab.com/dblaber/rustmesh),
+a place to commit. The library half it builds on is [https://gitlab.com/corruptedstack/rustmesh](https://gitlab.com/corruptedstack/rustmesh),
 pinned to its `main` branch.
 
 Everything else it is built from is a **dependency**, taken from the library
@@ -515,8 +515,8 @@ this tree's own dependency pin follows the library's `main` branch between
 releases and is re-pinned to the release tag when a release is cut —
 
 ```sh
-cargo install --git https://gitlab.com/dblaber/rustmesh --tag v0.1.1 rustmesh-cli   --locked
-cargo install --git https://gitlab.com/dblaber/rustmesh --tag v0.1.1 rustmesh-spike --locked
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.1.1 rustmesh-cli   --locked
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.1.1 rustmesh-spike --locked
 rmesh devices
 rspike
 ```
@@ -551,7 +551,7 @@ Two licences, and this tree holds only one of them:
 | | Licence |
 | --- | --- |
 | **This repository** — the repeater daemon in `crates/rr-daemon` and the dashboard in `ui/` | **GPL-3.0-or-later** ([`LICENSE`](LICENSE)) |
-| **The libraries it builds on** — [https://gitlab.com/dblaber/rustmesh](https://gitlab.com/dblaber/rustmesh) at `main`: the CH341/SX1262/spidev transports, the radio bring-up layer, the simulated chip, the LoRa airtime math, both protocol codecs, and the `rmesh` and `rspike` binaries | **MIT OR Apache-2.0** ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)) |
+| **The libraries it builds on** — [https://gitlab.com/corruptedstack/rustmesh](https://gitlab.com/corruptedstack/rustmesh) at `main`: the CH341/SX1262/spidev transports, the radio bring-up layer, the simulated chip, the LoRa airtime math, both protocol codecs, and the `rmesh` and `rspike` binaries | **MIT OR Apache-2.0** ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)) |
 
 The line is drawn by provenance, not by tidiness. The relay and rebroadcast
 policy in the daemon — a frame's eligibility to be repeated, the device-role
@@ -575,7 +575,7 @@ their source for behaviour rather than taking their code.
 [`docs/third-party-licenses.md`](docs/third-party-licenses.md) states exactly
 which numbers were read off a GPL project's generated headers and which crate
 each rule ended up in, so you can judge it rather than trust it. The libraries
-carry their own record in [`NOTICE.md`](https://gitlab.com/dblaber/rustmesh/-/blob/main/NOTICE.md)
+carry their own record in [`NOTICE.md`](https://gitlab.com/corruptedstack/rustmesh/-/blob/main/NOTICE.md)
 in that repository.
 
 That file is also the notice: each reference's licence, what came out of it, the
