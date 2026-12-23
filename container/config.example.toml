@@ -183,6 +183,9 @@ key = "/var/lib/rustrepeater/mt-identity.key"
 path_hash = "auto"
 same_slot = true
 contention = true
+# path_hash_size = 3  # bytes per flood-path entry in floods this node
+# originates (adverts, /tx texts); 1..=3, default 3. Relaying other nodes'
+# floods keeps their originator's size.
 
 # The companion socket binds 127.0.0.1 inside the container, so it is reachable
 # with `docker compose exec rustrepeater rmesh ctl --port 7790 status`, not

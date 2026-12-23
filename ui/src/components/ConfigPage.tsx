@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, ChevronDown, ChevronUp } from "lucide-react";
-import { get, post, postRelayScan, ApiError, type ChannelRow, type IdentityEntity, type McAdvertiseView, type NodeInfoView, type PositionFileView, type ReloadAnswer, type Status } from "../api";
+import { get, post, postMcPathSize, postRelayScan, ApiError, type ChannelRow, type IdentityEntity, type McAdvertiseView, type NodeInfoView, type PositionFileView, type ReloadAnswer, type Status } from "../api";
 import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
 import { useRoute } from "../router";
@@ -50,6 +50,14 @@ interface EffectivePlan {
     contention: boolean;
     max_hops: number;
     path_hash: string | null;
+    /** Bytes per flood-path entry this node declares when it originates a
+     * flood (adverts, `/tx` texts). Absent on a daemon older than the
+     * field: the row stays read-only. */
+    path_hash_size?: number;
+    /** The sizes `POST /api/config/mc_path_size` accepts, as the daemon
+     * serves them — the picker lists what the daemon takes, not a page's
+     * own copy. Absent on a daemon older than the field. */
+    path_hash_size_choices?: Array<{ size: number; note: string }> | null;
     /** Gap 11: the scopes this node will forward, as hex pairs. Empty is a
      * real answer — no scoped flood is relayed — so it prints "none". */
     transport_codes: string[];
@@ -174,7 +182,11 @@ export function ConfigPage() {
    * which is closed by default — and a closed `Section` renders nothing, so a
    * confirmation drawn there is a confirmation nobody sees. */
   const [scanResult, setScanResult] = useState<WriteOutcomeProps | null>(null);
-  const [busy, setBusy] = useState<"validate" | "apply" | "scan" | null>(null);
+  /** The path-size write's own box, rendered next to the row it belongs
+   * to — same reason as `scanResult`: a confirmation drawn in the closed
+   * Advanced disclosure is a confirmation nobody sees. */
+  const [pathResult, setPathResult] = useState<WriteOutcomeProps | null>(null);
+  const [busy, setBusy] = useState<"validate" | "apply" | "scan" | "path" | null>(null);
   /** What the operator touches stays open; the set-once facts and the paste box
    * fold into one Advanced disclosure (operator ask, 2026-12-11). */
   const [open, setOpen] = useState<Record<string, boolean>>({ plan: true, web: true, slots: true, bus: true, trouble: true, advanced: false });
@@ -230,6 +242,25 @@ export function ConfigPage() {
       void refresh();
     } catch (e) {
       setScanResult({ kind: "err", title: "Refused", line: e instanceof ApiError ? e.message : (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** The flood-path hash size this node declares on its own originations
+   * (adverts, `/tx` texts) — one key, `[mc_relay] path_hash_size`. The
+   * buttons are drawn from the daemon's own `path_hash_size_choices`, so
+   * the page offers only what the route accepts. Relaying other nodes'
+   * floods is unaffected: those keep the size their originator declared. */
+  const runPathWrite = async (size: number) => {
+    setBusy("path");
+    setPathResult(null);
+    try {
+      const res = await postMcPathSize({ path_hash_size: size as 1 | 2 | 3 });
+      setPathResult(writeOutcome(res, () => void refresh()));
+      void refresh();
+    } catch (e) {
+      setPathResult({ kind: "err", title: "Refused", line: e instanceof ApiError ? e.message : (e as Error).message });
     } finally {
       setBusy(null);
     }
@@ -535,6 +566,36 @@ export function ConfigPage() {
           }
           mono
         />
+        <Row
+          k="Path size"
+          v={
+            <>
+              {eff.mc_relay.path_hash_size === undefined
+                ? "unknown"
+                : `${eff.mc_relay.path_hash_size} byte${eff.mc_relay.path_hash_size === 1 ? "" : "s"} per hop on floods this node originates`}
+              {" "}· relays keep the sender's size{" "}
+              {eff.mc_relay.path_hash_size_choices?.length ? (
+                <span role="group" aria-label="flood-path hash size">
+                  {eff.mc_relay.path_hash_size_choices.map((c) => (
+                    <button
+                      key={c.size}
+                      type="button"
+                      className={`btn sm${eff.mc_relay.path_hash_size === c.size ? " on" : ""}`}
+                      aria-pressed={eff.mc_relay.path_hash_size === c.size}
+                      disabled={busy === "path"}
+                      title={c.note}
+                      onClick={() => void runPathWrite(c.size)}
+                    >
+                      {c.size} byte{c.size === 1 ? "" : "s"}
+                    </button>
+                  ))}
+                </span>
+              ) : null}
+            </>
+          }
+          mono
+        />
+        {pathResult ? <WriteOutcome {...pathResult} /> : null}
         {/* All three scheduled broadcasts in one row, plus where they are
             actually written. These are the values this section always reports —
             the plan the run started with — and the cadences are now editable, so

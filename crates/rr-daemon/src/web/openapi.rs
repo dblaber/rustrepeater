@@ -972,6 +972,39 @@ pub fn doc(claims: &[Credential]) -> Value {
             }}}),
         ),
         (
+            "/api/config/mc_path_size",
+            json!({"post": {
+            "summary": "Choose the flood-path hash size this node declares when it originates a MeshCore flood",
+            "description": "`[mc_relay] path_hash_size` is the originator's choice — the companion's `hash_mode` + 1. A fresh flood writes the size in its `path_len` byte with zero entries, and every relay behind it preserves the declaration and stamps that many bytes (`Mesh::routeRecvPacket` reads `getPathHashSize()` off the frame). It governs only what this node originates — adverts and `/tx` group texts; relaying a heard flood always keeps the size its originator declared. The default is 3 bytes, the least ambiguous size firmware accepts (1..=3): three bytes names a relay by three pubkey bytes instead of one, at two extra bytes of air per hop and a 21-hop ceiling instead of 63 under `MAX_PATH_SIZE`. This route moves **one key**, `path_hash_size`, and nothing else: `enabled`, `path_hash`, `same_slot` and `transport_codes` stay exactly as the file states them. An absent `[mc_relay]` table is created, because the default the file inherits (3) must still be able to name a different one. The base is the file on disk (not `api.running_text`), a file that no longer parses is refused before any value rule, a candidate `Config::validate` refuses is a 400 that still carries `new_toml` and `diff`, and a no-op write moves no byte and keeps no backup. The write goes through the one write path and answers `restart_required` and `restarting`: unless staged with `restart: false` the write parks the cooperative reload, and until the loop is off and back on this run keeps originating exactly as it did. Not gated by `[web] key_edits`: the body carries no credential, and `new_toml`/`diff` are scrubbed.",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "required": ["path_hash_size"],
+                "additionalProperties": false,
+                "properties": {
+                    "restart": {"type": "boolean", "default": true, "description": "Absent means: reload the run with what was just written. `false` writes the file and leaves the run alone, for a caller staging several writes behind one reload."},
+                    "path_hash_size": {"type": "integer", "enum": [1, 2, 3], "description": "Bytes per flood-path entry this node declares when it originates a flood. Unknown values are refused, not ignored; the same numbers the file takes."}
+                }
+            }}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "path_hash_size": {"type": "integer", "enum": [1, 2, 3], "description": "Echoed, so a client that sent no action can see what the file now says."},
+                    "written": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The config path, or null when nothing moved."},
+                    "backup": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The `.bak` the one write path kept; null with no write."},
+                    "changed": {"type": "boolean", "description": "False when the saved configuration already matches: no write, no backup, no diff line."},
+                    "restart_required": {"type": "boolean", "examples": [true], "description": "The scan loop arms this on its next start; a no-op is false unless the file was already ahead of the run."},
+                    "restarting": {"type": "boolean", "description": "Whether a reload is parked because of this write — the same cooperative exit a shutdown takes, same PID, re-exec on the file it just wrote. `false` is three different facts: nothing changed, the caller passed `restart: false`, or this is a `[[radios]]` fabric run."},
+                    "matches_running": {"type": "boolean", "description": "Whether the file still says what the live run armed with. False is a pending restart."},
+                    "mc_relay": {"type": "object", "description": "The `[mc_relay]` table as the file now holds it — the same shape `GET /api/config` serves."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "What the write carried besides the key, or a tightened file mode from the write path."},
+                    "note": {"type": "string", "description": "What happened next, in one line: a write is armed on restart; a no-op needs none."},
+                    "new_toml": {"type": "string", "description": "The candidate with every secret the document holds removed."},
+                    "diff": {"type": "string", "description": "Unified diff against the file on disk, scrubbed the same way."}
+                }})),
+                "400": {"description": "The body is not `{\"path_hash_size\": 1|2|3}`, or the candidate `Config::validate` refuses. The answer carries `new_toml` and `diff` anyway and leaves the file untouched.", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "This run has no config file to write, or the file on disk no longer parses — answered before any value rule", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
+        (
             "/api/config/relay",
             json!({"post": {
             "summary": "Choose the receive mechanism: CAD probing (the default) or time-sliced dwell",
@@ -1608,6 +1641,8 @@ pub fn doc(claims: &[Credential]) -> Value {
                             "contention": {"type": "boolean"},
                             "max_hops": {"type": "integer"},
                             "path_hash": {"type": ["string", "null"], "description": "Our stamp, or `auto` when derived from a MeshCore identity. `null` (the key absent) reads as `auto` while relaying is on by default — an explicit `enabled = true` still wants the key spelled."},
+                            "path_hash_size": {"type": "integer", "enum": [1, 2, 3], "description": "Bytes per flood-path entry this node declares when it originates a flood (adverts, `/tx` texts). Relaying a heard flood always keeps the ingress frame's size. `POST /api/config/mc_path_size` writes it."},
+                            "path_hash_size_choices": {"type": "array", "items": {"type": "object"}, "description": "The sizes `POST /api/config/mc_path_size` accepts, as `{size, note}` rows — the page lists what the daemon takes instead of keeping its own copy."},
                             "transport_codes": {
                                 "type": "array",
                                 "items": {"type": "string"},

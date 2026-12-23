@@ -1026,6 +1026,33 @@ it and answers the clause naming what is staged — `restart to enable the MeshC
 relay`, or `restart to stop the MeshCore relay` — and until the loop is off and
 back on it keeps relaying exactly as it did.
 
+### Flood-path hash size — `POST /api/config/mc_path_size`
+
+```sh
+curl -s -X POST localhost:8080/api/config/mc_path_size -H 'content-type: application/json' \
+     -d '{"path_hash_size":3}'   # 1, 2 or 3
+```
+
+`[mc_relay] path_hash_size` is the originator's choice (the companion's
+`hash_mode` + 1): a fresh flood declares the size in its `path_len` byte with
+zero entries, and every relay behind it preserves the declaration and stamps
+that many bytes. It governs only what this node originates — adverts and
+`/tx` group texts; relaying a heard flood always keeps the size its
+originator declared. The default is 3 bytes, the least ambiguous size
+firmware accepts; 1 is shipped firmware's default.
+
+The body moves **only** `path_hash_size`; an unknown value is a 400 naming
+the three sizes, and an absent `[mc_relay]` table is created. Base,
+refusals and flags are the other config writers' rules: the file on disk is
+the base, a file that no longer parses is refused before any value rule, the
+candidate goes through `Config::validate`, and a no-op write moves no byte
+and answers `the file already says path_hash_size = 3`. A write answers
+`restart_required` plus `restarting`, and by default parks the reload that
+arms the new size. The effective view serves `mc_relay.path_hash_size` plus
+`path_hash_size_choices` — the sizes this route takes, as `{size, note}`
+rows — so the page lists what the daemon accepts instead of keeping its own
+copy of three numbers.
+
 ### Receive mechanism — `POST /api/config/relay`
 
 ```sh

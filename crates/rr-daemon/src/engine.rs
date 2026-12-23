@@ -7890,7 +7890,16 @@ pub(crate) fn mc_socket_frame(
          name",
     )?;
     let payload = rustmesh_meshcore::channel::build_group_txt(&secret, sender, text, now);
-    let frame = rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_GRP_TXT, &payload);
+    // This send is an origination, so it declares the configured hash size
+    // with zero entries; relays behind us preserve it and stamp that many
+    // bytes each. (Relaying a heard flood is the opposite: the ingress
+    // frame's size decides, never this key.)
+    let frame = rustmesh_meshcore::build_flood_frame_sized(
+        rustmesh_meshcore::PT_GRP_TXT,
+        &payload,
+        cfg.mc_relay.path_hash_size,
+    )
+    .context("[mc_relay] path_hash_size is outside 1..=3")?;
     // The hash rides the log line because it is the fact a peer reads:
     // `0x11` says this left on the public channel, whatever the row was
     // called here. The sender name rides beside it for the same reason —
@@ -10792,6 +10801,30 @@ cr = 5
             msg.text, "corruptedstack rr Directional: test",
             "peers see the identity's name, not a software label"
         );
+        // An origination declares the configured hash size with zero
+        // entries: the fixture names no `[mc_relay]`, so the default 3.
+        assert_eq!(frame[1], 0x80, "zero entries, 3-byte hash size");
+        let parsed = rustmesh_meshcore::Frame::parse(&frame).expect("parses");
+        assert_eq!(parsed.path_hash_size, 3);
+        assert_eq!(parsed.path_hops(), 0);
+        let one: Config = toml::from_str(
+            r#"[radio]
+backend = "ch341"
+[slot]
+name = "mc-a"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[mc_relay]
+path_hash_size = 1
+"#,
+        )
+        .expect("parses");
+        let (_, frame1) = mc_socket_frame(&one, None, "test", 1_700_000_000, Some("bench"))
+            .expect("an armed identity sends");
+        assert_eq!(frame1[1], 0x00, "configured 1-byte: size bits clear");
 
         // Without an identity: refused, naming the remedy — never a label.
         let err = mc_socket_frame(&cfg, None, "test", 1_700_000_000, None)
