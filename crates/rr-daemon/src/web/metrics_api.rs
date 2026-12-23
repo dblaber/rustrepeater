@@ -20,7 +20,8 @@
 //!   because no engine counter tracks it, and `neighbours` is a gauge, not a
 //!   delta: it is how many nodes were known at the end of the minute.
 //! - Each per-slot row also carries the channel-condition columns
-//!   (`noise_dbm`, `median_gap_ms`, `busy_pct`, and under a CAD run the
+//!   (`noise_dbm`, `median_gap_ms`, `busy_pct`, `channel_util_pct`,
+//!   `channel_util_lower_bound`, `tx_util_pct`, and under a CAD run the
 //!   `cad_false_hits` / `cad_false_pre` / `cad_late` counter sums) from the
 //!   rings `GET /api/noise` reads. Those rings are ~15 minutes of per-second
 //!   rows against this endpoint's 12 hours of buckets, so minutes older than
@@ -114,8 +115,9 @@ pub async fn metrics(State(api): State<Arc<Api>>, Query(q): Query<MetricsQ>) -> 
         "condition": {
             "oldest_epoch": api.shared.condition_oldest_epoch(),
             "caveats": [
-                "noise_dbm, median_gap_ms and busy_pct come from the shorter history GET /api/noise reads (about 15 minutes): null means the daemon has not measured that minute, not a 0 dBm floor",
+                "noise_dbm, median_gap_ms, busy_pct, channel_util_pct and tx_util_pct come from the shorter history GET /api/noise reads (about 15 minutes): null means the daemon has not measured that minute, not a 0 dBm floor or an idle channel",
                 "busy_pct is a LOWER BOUND with dwell because a frame that starts during another slot's receive window is not counted. With cad, it is the probe hit rate",
+                "channel_util_pct is heard-frame airtime plus this radio's TX airtime over the minute; it is a LOWER BOUND with dwell (see channel_util_lower_bound) and the probe hit rate with cad. tx_util_pct is only this radio's TX airtime",
                 "noise_dbm is a median of GetRssiInst reads taken in RX with no frame pending. If those reads fail or are rejected, no noise-floor column is shown",
                 "cad_false_hits, cad_false_pre and cad_late are per-minute sums, not gauges, and are null when the minute has no CAD observations; cad_late counts CAD commands that did not confirm, so they are excluded from both percentage denominators"
             ],
@@ -264,6 +266,44 @@ mod tests {
         assert_eq!(last["slots"][0]["rx"], 18, "30 − 12 on this slot");
         assert_eq!(last["slots"][0]["tx"], 5);
         assert_eq!(d["slot_order"].as_array().unwrap(), &vec!["longfast-us"]);
+    }
+
+    #[tokio::test]
+    async fn the_condition_columns_carry_channel_and_tx_utilization() {
+        // Meshtastic's chutil has a per-minute trend here for the same reason
+        // every other counter does: the chart and the total are the same
+        // measurement, not a second model. One TX of 100 ms is 0.17 % of the
+        // minute; the same number is the channel-utilization numerator because
+        // nothing else was heard, and a single measured second is a floor.
+        let api = shared();
+        api.shared.set_slots(vec![slot("longfast-us", 0, 0)]);
+        // Move the condition ring's oldest row into the previous minute, so
+        // the current minute is not skipped by `oldest_epoch`.
+        api.shared.note_frame(
+            0,
+            crate::server::Stamp {
+                epoch: unix_now() - 70,
+                at: Instant::now() - Duration::from_secs(70),
+            },
+            None,
+            0,
+        );
+        api.shared.note_tx(0, 100);
+
+        let v = read(&api, "/api/metrics?minutes=5").await;
+        let s = &v["data"]["series"].as_array().unwrap().last().unwrap()["slots"][0];
+        assert_eq!(s["channel_util_pct"], 0.17);
+        assert_eq!(s["tx_util_pct"], 0.17);
+        assert_eq!(s["channel_util_lower_bound"], true);
+        assert!(
+            v["data"]["condition"]["caveats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str().unwrap_or_default().contains("channel_util_pct")),
+            "the metrics caveat has to name the new column: {}",
+            v["data"]["condition"]["caveats"]
+        );
     }
 
     #[tokio::test]

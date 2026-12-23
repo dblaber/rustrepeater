@@ -1048,8 +1048,23 @@ export interface MetricBucket {
   hdr?: number;
   duty_ms: number;
   neighbours: number;
-  /** Per-slot RX/TX, in plan order (`slot_order`), so a stacked chart cannot shuffle. */
-  slots: Array<{ name: string; rx: number; tx: number }>;
+  /** Per-slot RX/TX, in plan order (`slot_order`), so a stacked chart cannot
+   * shuffle. The condition columns are `null` when the daemon's condition ring
+   * does not reach back that far; a missing value is not zero. */
+  slots: Array<{
+    name: string;
+    rx: number;
+    tx: number;
+    noise_dbm?: number | null;
+    median_gap_ms?: number | null;
+    busy_pct?: number | null;
+    channel_util_pct?: number | null;
+    channel_util_lower_bound?: boolean | null;
+    tx_util_pct?: number | null;
+    cad_false_hits?: number | null;
+    cad_false_pre?: number | null;
+    cad_late?: number | null;
+  }>;
 }
 
 export interface MetricsData {
@@ -2045,6 +2060,17 @@ export interface UsageRow {
   basis: string;
   busy_pct?: number;
   occupied_ms: number;
+  /** This radio's own TX airtime on the slot in the window. Absent on a
+   * daemon older than this field. */
+  tx_ms?: number;
+  /** Meshtastic-style window occupancy: received + transmitted airtime / the
+   * window. In a dwell plan it is a lower bound when `lower_bound` is true;
+   * under the `cad` basis it is the probe hit rate instead. */
+  channel_util_pct?: number;
+  /** This radio's own TX airtime / the window. */
+  tx_util_pct?: number;
+  /** True when `channel_util_pct` is a floor. */
+  lower_bound?: boolean;
   listened_ms: number;
   cad_probes?: number;
   cad_busy?: number;

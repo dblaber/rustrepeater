@@ -348,6 +348,10 @@ without inventing a second scale. Do not rescale one of them.
   "basis": "heard_frames",        // heard_frames | cad
   "busy_pct": 0.56,               // absent when nothing was watched; 2 decimals
   "occupied_ms": 38_480,          // Σ heard-frame airtime
+  "tx_ms": 12_000,                // our own TX airtime in the window
+  "channel_util_pct": 5.2,        // (heard + TX) / window; CAD = probe rate
+  "tx_util_pct": 1.6,             // our TX / window
+  "lower_bound": false,           // channel_util_pct is a floor when true
   "listened_ms": 740_000,         // time this slot was being watched
   "cad_probes": null,             // cad basis only
   "cad_busy": null,               // cad basis only
@@ -376,19 +380,29 @@ without inventing a second scale. Do not rescale one of them.
 * `occupied_ms` uses `plan[slot].frame_airtime_ms(len)` — the same number the
   duty budget charges — so "how busy was the air" and "what did this cost"
   cannot drift apart.
+* `channel_util_pct` is `(occupied_ms + tx_ms) / the window` for a dwell plan:
+  Meshtastic's channel-utilization arithmetic, per slot. It is a **lower bound**
+  when `lower_bound` is true; a CAD plan reports the probe rate instead, and its
+  caveat says so. `tx_util_pct` is only our own TX airtime / the window.
+* Do not label `busy_pct` "channel utilisation" under a dwell plan; call it
+  "RX busy" or "heard-frame airtime / listening time". The Meshtastic-comparable
+  number is `channel_util_pct`, and its own `lower_bound` flag is part of it.
 
-## 7. `/api/metrics` gained three columns
+## 7. `/api/metrics` gained the condition columns
 
 Each `series[].slots[]` row now also carries:
 
 ```jsonc
 { "name": "longfast-us", "rx": 12, "tx": 0,
-  "noise_dbm": -95, "median_gap_ms": 8003, "busy_pct": 0.56 }
+  "noise_dbm": -95, "median_gap_ms": 8003, "busy_pct": 0.56,
+  "channel_util_pct": 5.2, "channel_util_lower_bound": true, "tx_util_pct": 1.6 }
 ```
 
 A minute the rings reach but that held no frames carries `median_gap_ms: null`
 and `busy_pct: 0.0` beside a real `noise_dbm` — the floor was measured, nothing
-arrived. That is the honest row, not a row of zeros.
+arrived. That is the honest row, not a row of zeros. `channel_util_pct` and
+`tx_util_pct` are `null` for minutes the condition ring does not reach, and
+`channel_util_lower_bound` is a floor flag, not a percentage.
 
 and the response gained a `condition` block:
 
@@ -409,8 +423,10 @@ still guarded by a test.
 * Do not label `thermal_floor_dbm` a measurement, and do not compute a "noise
   figure" client-side from `margin_db`. That number is not measured here.
 * Do not fall back to `0` for an absent `busy_pct` or `floor_dbm`.
-* Do not describe `busy_pct` under a dwell plan as "channel utilisation". It is
-  a lower bound on it, and the daemon says which.
+* Do not describe `busy_pct` under a dwell plan as "channel utilisation" — the
+  Meshtastic-comparable field is `channel_util_pct`, and it is a lower bound
+  while `lower_bound` is true. A CAD run's `channel_util_pct` is a probe rate,
+  not an airtime sum.
 * Do not cache `scan_mode` across a restart: a config change from `dwell` to
   `cad` changes what two of the three blocks mean.
 
