@@ -170,22 +170,56 @@ tui_menu() { # tui_menu <title> <initial-index> <option>... -> prints the index
             j) sel=$(( (sel + 1) % n )) ;;
             k) sel=$(( (sel + n - 1) % n )) ;;
             q) return 1 ;;
-            '') printf '%s\n' "$sel"; return 0 ;;  # Enter
+            ''|$'\r')
+                # Enter. Swallow the LF half of a CR+LF Enter right here,
+                # before the next screen exists — a following line prompt
+                # must never see it as an empty answer. One attempt only:
+                # a real keystroke typed ahead is not ours to discard.
+                IFS= read -rsn1 -t 0.05 _ || true
+                printf '%s\n' "$sel"; return 0 ;;
         esac
     done
 }
 
+tui_line() { # read one line byte by byte; prints it, no trailing newline
+    # Byte-by-byte on purpose: mixing the menu's single-byte raw reads with
+    # a line read lets a CR+LF Enter's second half leak into the next
+    # prompt as an empty answer, skipping it entirely (the menu swallows
+    # it on Enter; this read never has to guess).
+    local ch line=""
+    while IFS= read -n1 ch; do
+        case "$ch" in
+            $'\r'|'') printf '%s' "$line"; return 0 ;;  # Enter (LF arrives as empty)
+            $'\x7f'|$'\x08') line=${line%?} ;;
+            *) line+="$ch" ;;
+        esac
+    done
+    printf '%s' "$line"
+}
+
+tui_hidden() { # like tui_line, but with echo off (passwords)
+    local ch line=""
+    while IFS= read -rsn1 ch; do
+        case "$ch" in
+            $'\r'|'') printf '%s' "$line"; return 0 ;;
+            $'\x7f'|$'\x08') line=${line%?} ;;
+            *) line+="$ch" ;;
+        esac
+    done
+    printf '%s' "$line"
+}
+
 tui_text() { # tui_text <prompt> <default> -> prints the value (default on empty)
-    local ans=""
     printf '\033[H\033[2J\n  %s [%s] ' "$1" "$2" >&2
-    IFS= read -r ans || ans=""
+    local ans
+    ans=$(tui_line)
     printf '%s\n' "${ans:-$2}"
 }
 
 tui_yesno() { # tui_yesno <question> <default y|n> -> 0 for yes, 1 for no
-    local ans=""
     printf '\033[H\033[2J\n  %s  [%s] ' "$1" "$([ "$2" = y ] && echo 'Y/n' || echo 'y/N')"
-    IFS= read -r ans || ans=""
+    local ans
+    ans=$(tui_line)
     case "${ans,,}" in
         y|yes) return 0 ;;
         n|no) return 1 ;;
@@ -246,9 +280,9 @@ tui_run() {
         local pw1 pw2 tries=0
         while [ $tries -lt 2 ]; do
             printf '\033[H\033[2J\n  Password (hidden): '
-            IFS= read -rs pw1 || pw1=""; printf '\n'
+            pw1=$(tui_hidden); printf '\n'
             printf '  Again, to confirm: '
-            IFS= read -rs pw2 || pw2=""; printf '\n'
+            pw2=$(tui_hidden); printf '\n'
             if [ -n "$pw1" ] && [ "$pw1" = "$pw2" ]; then PASSWORD=$pw1; break; fi
             tries=$((tries + 1))
             [ $tries -lt 2 ] && printf '\033[H\033[2J\n  The two entries did not match — try again.\n' && sleep 1
