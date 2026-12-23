@@ -48,7 +48,124 @@ and the `rmesh` or `rspike` output.
 [`hardware.md`](docs/hardware.md) has permissions, the pin map, and what a
 failing probe means.
 
+## Quick start
+
+One command detects the machine and the radio, seeds a config, generates an
+admin password, and starts the dashboard in **monitor** mode — receive-only,
+nothing transmits until you flip the mode in the dashboard. Docker is used
+when Docker + Compose are present, otherwise a native build; a CH341 USB
+adapter is used when one is plugged in, else an SPI hat, else a simulated
+air (no RF) so the dashboard still works with no hardware at all.
+
+> **Know and abide by the radio laws of your country or region before you
+> transmit.** The seed plan is the US band plan — a starting point, not
+> compliance. See [`docs/legal.md`](docs/legal.md).
+
+```sh
+git clone https://gitlab.com/corruptedstack/rustrepeater.git
+cd rustrepeater
+./scripts/quickstart.sh
+```
+
+No clone first? The script clones the repository itself into
+`./rustrepeater` and runs from there:
+
+```sh
+curl -fsSL https://gitlab.com/corruptedstack/rustrepeater/-/raw/main/scripts/quickstart.sh | bash
+```
+
+Either way, the last thing it prints is the sign-in:
+
+```text
+ Dashboard : http://127.0.0.1:8081/
+ User      : admin
+ Password  : <generated — save it now>
+ Method    : docker / usb
+```
+
+Sign in at that URL (user `admin`, the printed password). Then, in order:
+
+1. **`/channels`** — add your channel key(s). The published default keys are
+   armed for RX out of the box, so the public channel decodes first.
+2. **`/slots`** — check the scan plan for your region (US presets ship by
+   default).
+3. Leave it in **monitor** until you have seen the frames you expect, then
+   flip the sidebar mode to relay.
+
+What the script does, and what it refuses to do:
+
+- Seeds `config/config.toml` from the tested seed and adapts it: USB
+  auto-detect (one adapter), an SPI pin map for RAK6421 slot 1 or 2
+  (`--spi-slot`, with the `en_pins` front-end enables), or the sim seed.
+- Generates the admin password and stores it in `.env` (Docker) or as an
+  Argon2id hash in the config (native). Re-running **reuses** an existing
+  password — it never rotates one silently. `--password` sets one yourself.
+- Starts in monitor mode, waits until `/api/status` answers, and prints the
+  URL and password. It never adds a channel key, never enables relaying,
+  identity broadcasts or MQTT, and never writes a secret into a tracked file
+  (`config/` and `.env` are gitignored).
+- After a USB replug, re-run it: bus numbers move on every replug, and the
+  script re-resolves the device node and recreates the container.
+
+Useful flags (run `./scripts/quickstart.sh --help` for all):
+
+```sh
+./scripts/quickstart.sh --method docker --radio usb     # force the path
+./scripts/quickstart.sh --method native --radio spi --spi-slot 1
+./scripts/quickstart.sh --radio sim                     # no hardware, no RF
+./scripts/quickstart.sh --bind 0.0.0.0                  # LAN access (cleartext!)
+./scripts/quickstart.sh --port 9000 --no-start          # config only, don't start
+./scripts/quickstart.sh --dry-run                       # print the plan, write nothing
+```
+
+`--bind 0.0.0.0` publishes the dashboard to the LAN: the password
+authenticates, it does not encrypt. Prefer `ssh -L 8081:127.0.0.1:8081 <host>`
+for remote access. SPI TX through a switched front end (RAK13302) is
+uncalibrated — monitor first and check conducted power before relaying
+([`hardware.md`](docs/hardware.md#spi-boards)).
+
+## Paste this to your agent
+
+Copy the block below into an AI coding agent (Claude Code, OpenCode, …) and
+it will set rustrepeater up on the machine it is running on:
+
+```text
+Set up rustrepeater (a Linux LoRa repeater for Meshtastic + MeshCore) on this machine.
+
+1. Check the OS is Linux. If it is not, stop and say so.
+2. Clone https://gitlab.com/corruptedstack/rustrepeater.git if there is no
+   checkout here yet. Do not use a stale copy from elsewhere.
+3. Run ./scripts/quickstart.sh from the checkout, non-interactively. Prefer
+   Docker if `docker compose version` works; otherwise native. Detect the
+   radio yourself: a 1a86:5512 USB adapter means --radio usb, a
+   /dev/spidev* node means --radio spi, neither means --radio sim (no RF).
+   Never guess SPI pins: use the RAK6421 slot 1 map unless the user confirms
+   slot 2. Pass --password only if the user gave one; otherwise let the
+   script generate one.
+4. Verify it actually came up: fetch /api/status with the printed admin
+   password (curl -u admin:<password> http://127.0.0.1:8081/api/status)
+   and confirm it answers 200, and that an unauthenticated request answers
+   401. If the dashboard does not answer, read the logs and fix the cause —
+   do not claim success.
+5. Report back: the dashboard URL, user admin, the password, the method
+   (docker/native) and radio (usb/spi/sim) used, and how to stop it
+   (docker compose --profile radio down, or kill $(cat rustrepeater.pid)).
+   Tell the user to save the password — it is printed once and stored only
+   in .env or as a hash in config/config.toml.
+6. Do NOT enable relaying, add channel keys, identities or MQTT, or set
+   --bind 0.0.0.0 unless the user explicitly asks. The daemon must stay in
+   monitor (RX-only) mode. Only add a channel key if the user provides it,
+   and never invent one. Warn the user that the seed plan is the US band
+   plan and that they must check their own regulator's rules before
+   transmitting.
+7. If a USB replug happens later, re-run ./scripts/quickstart.sh — it
+   re-resolves the device node.
+```
+
 ## Getting started
+
+The manual path, for when you want to see each step. The
+[Quick start](#quick-start) above does all of this in one command.
 
 > **Know and abide by the radio laws of your country or region before you
 > transmit.** This program drives a radio transmitter. The example configs and
