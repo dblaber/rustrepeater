@@ -684,8 +684,12 @@ Single-radio multi-preset quality landed 2026-11-27:
   2–3 times including hop-decremented repeater copies. Offline: `rustmesh-sim` now
   models both CAD exits and treats an injected frame or a peer mid-TX as
   detection (`cad_is_not_modelled_yet` is gone), the engine has a sim CAD-scan
-  test, and `examples/config.cad-scan.toml` is the template. Default stays
-  `scan = "dwell"`; CAD is opt-in per config.
+  test, and `examples/config.cad-scan.toml` is the template. **CAD is the
+  default receive mechanism since 2026-12-22** (operator ask: work like yayrf
+  out of the box — yayrf has no dwell mode at all); `scan = "dwell"` is the
+  explicit opt-in for time-sliced RX, and `POST /api/config/relay` writes the
+  key from the dashboard. A single-slot plan is unaffected either way: one air
+  needs no switching, so the radio is received on it continuously.
   **LBT on TX matches yayrf's `TxScheduler` (fact 36)**, opt-in as
   `[relay] lbt = true`: one CAD on the egress slot before a queued relay,
   busy defers the item (120/240/360/480 ms retries) and forces it after
@@ -1971,8 +1975,9 @@ All in PLAN.md §1.3; highlights that bite hardest:
        and an injected frame or a peer mid-TX is detection. The
        scanner path (`[relay] scan = "cad"`) is covered by an engine
        sim test, so the offline suite means something.
-     - **The scanner is on air**: `[relay] scan = "cad"` (opt-in;
-       default stays `"dwell"`) reads `CadStart::Current` + 2 symbols
+     - **The scanner is on air**: `[relay] scan = "cad"` (opt-in then;
+       **the default since 2026-12-22**, operator ask: work like yayrf out
+       of the box) reads `CadStart::Current` + 2 symbols
        on SF11 and 2 on SF7, RXEN high, exit `0x00` then `set_rx()`.
        On a two-slot monitor run the banner printed
        `scan cad: symbols [2, 2] cycle 54 ms … fits` and both dmb

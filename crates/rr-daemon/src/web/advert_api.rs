@@ -1995,7 +1995,7 @@ cr = 5
         assert_eq!(d["restart_required"], json!(true), "{d}");
         assert!(run.text().contains("[mc_advertise]"), "the write landed");
         assert_eq!(
-            api.shared.take_restart(),
+            crate::web::config_api::take_parked_restart(&api.shared).await,
             Some(crate::restart::Target::Same),
             "the loop is what reloads, and it was asked"
         );

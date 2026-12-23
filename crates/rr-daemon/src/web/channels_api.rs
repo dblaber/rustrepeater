@@ -3478,7 +3478,7 @@ key = "/var/lib/rustrepeater/mc-identity.key"
         assert_eq!(v["data"]["restarting"], true, "{v}");
         assert_eq!(v["data"]["note"], "restarting", "{v}");
         assert_eq!(
-            api.shared.take_restart(),
+            crate::web::config_api::take_parked_restart(&api.shared).await,
             Some(crate::restart::Target::Same),
             "the cooperative reload is parked, not merely offered"
         );

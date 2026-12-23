@@ -129,8 +129,15 @@ backend = "sim"
 medium = "smoke"
 node = 4
 
+# Dwell, explicitly: this script's reload phase grades the *derived dwell* banner
+# line and its force-stop phase needs a 4 s dwell to still be unspent when the
+# second signal arrives. The default receive mechanism is CAD now, so the pin is
+# deliberate, not a leftover.
 # Derived dwells (SF11/250 and SF7/62.5k), so no slot is blind at 128 B and the
 # coverage table says so.
+[relay]
+scan = "dwell"
+
 [slot]
 name = "longfast-us"
 protocol = "meshtastic"

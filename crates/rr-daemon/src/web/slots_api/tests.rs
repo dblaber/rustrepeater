@@ -767,7 +767,7 @@ async fn post_answers_the_candidate_and_the_diff_and_writes_it() {
     assert_eq!(v["data"]["restarting"], true, "{v}");
     assert_eq!(v["data"]["note"], "restarting", "{v}");
     assert_eq!(
-        api.shared.take_restart(),
+        crate::web::config_api::take_parked_restart(&api.shared).await,
         Some(crate::restart::Target::Same),
         "the loop is what reloads, and this write asked it"
     );

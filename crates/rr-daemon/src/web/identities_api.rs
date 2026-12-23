@@ -954,7 +954,7 @@ listen = "127.0.0.1:0"
         );
         assert_ne!(written, before);
         assert_eq!(
-            api.shared.take_restart(),
+            crate::web::config_api::take_parked_restart(&api.shared).await,
             Some(crate::restart::Target::Same),
             "the loop is what reloads, and it was asked"
         );
@@ -1032,7 +1032,7 @@ listen = "127.0.0.1:0"
             "a remove disables the legacy table: {written}"
         );
         assert_eq!(
-            api.shared.take_restart(),
+            crate::web::config_api::take_parked_restart(&api.shared).await,
             Some(crate::restart::Target::Same)
         );
     }
@@ -1552,7 +1552,7 @@ listen = "127.0.0.1:0"
         assert_eq!(d["restarting"], true, "{d}");
         assert_eq!(d["note"], "restarting", "{d}");
         assert_eq!(
-            api.shared.take_restart(),
+            crate::web::config_api::take_parked_restart(&api.shared).await,
             Some(crate::restart::Target::Same)
         );
     }

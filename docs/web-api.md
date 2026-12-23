@@ -1026,6 +1026,43 @@ it and answers the clause naming what is staged — `restart to enable the MeshC
 relay`, or `restart to stop the MeshCore relay` — and until the loop is off and
 back on it keeps relaying exactly as it did.
 
+### Receive mechanism — `POST /api/config/relay`
+
+```sh
+curl -s -X POST localhost:8080/api/config/relay -H 'content-type: application/json' \
+     -d '{"scan":"cad"}'   # or {"scan":"dwell"}
+```
+
+`[relay] scan` decides **how** a multi-slot plan listens, and it moved default
+on 2026-12-22: `"cad"` is now the default — yayrf's shape, and the reason a
+multi-slot plan hears most of what airs. Every slot gets a short CAD probe per
+cycle and RX is armed only on a detection; the planner sizes the probes so the
+whole cycle fits inside the shortest preamble, and the answer carries that plan
+(`cad`: symbols, cycle, shortest preamble, `fits`, the banner's own `report`).
+`"dwell"` is the older mechanism, kept as an explicit opt-in: it time-slices
+continuous RX across the plan, whose coverage is `dwell − airtime` over the
+whole cycle — structurally blind for most of each cycle. **A single-slot plan is
+unaffected by either**: one air needs no switching, so the radio is simply
+received on it continuously.
+
+The body moves **only** `scan`; `role`, `lbt`, `rx_timeout_s`, `wake_slot` and
+the slot plan (including a slot's `dwell_ms`) stay as the file states them, and
+an unknown value is a 400 naming both mechanisms. An absent `[relay]` table is
+created — the default the file inherits is `"cad"` now, and a file that never
+named the key must still be able to name it. A CAD plan whose cycle does not fit
+the shortest preamble is answered as a `warnings` line, not a refusal: it is a
+legal plan, and the operator may be probing one air they know is quiet.
+
+Base, refusals and flags are the other config writers' rules: the file on disk
+is the base, a file that no longer parses is refused before any value rule, the
+candidate goes through `Config::validate`, and a no-op write moves no byte and
+answers `the file already says scan = "cad"`. A write answers `restart_required`
+plus `restarting`, and by default parks the reload that arms the new mechanism
+with no second click; `"restart": false` stages it. The effective view serves
+`scan` plus `scan_choices` — the mechanisms this route takes, as `{name, note}`
+rows — so the page lists what the daemon accepts instead of keeping its own copy
+of two strings.
+
 ### Radio presets
 
 ```sh
