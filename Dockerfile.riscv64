@@ -115,7 +115,7 @@ WORKDIR /src
 # URL and pin the root Cargo.toml resolves the `rustmesh-*` crates from, and
 # tools/build-bins.sh reads them for its `cargo install --git` branch.
 ARG LIBS_URL=https://gitlab.com/corruptedstack/rustmesh
-ARG LIBS_TAG=v0.2.0
+ARG LIBS_TAG=v0.3.0
 ARG LIBS_BRANCH=
 ENV LIBS_URL=${LIBS_URL} LIBS_TAG=${LIBS_TAG} LIBS_BRANCH=${LIBS_BRANCH}
 

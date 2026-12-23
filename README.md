@@ -274,8 +274,8 @@ repository is the GPL daemon and dashboard; the tools are independent and can be
 used in scripts.
 
 ```sh
-cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.1.0 rustmesh-cli
-cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.1.0 rustmesh-spike
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.3.0 rustmesh-cli
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.3.0 rustmesh-spike
 ```
 
 `rmesh` initialises the radio, does one thing, and exits — no daemon or config
@@ -515,8 +515,8 @@ this tree's own dependency pin follows the library's `main` branch between
 releases and is re-pinned to the release tag when a release is cut —
 
 ```sh
-cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.1.1 rustmesh-cli   --locked
-cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.1.1 rustmesh-spike --locked
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.3.0 rustmesh-cli   --locked
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.3.0 rustmesh-spike --locked
 rmesh devices
 rspike
 ```
