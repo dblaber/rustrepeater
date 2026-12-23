@@ -118,7 +118,7 @@ WORKDIR /src
 # They stay empty in the development workspace.
 ARG LIBS_URL=https://gitlab.com/dblaber/rustmesh
 ARG LIBS_TAG=
-ARG LIBS_BRANCH=mc-path-size
+ARG LIBS_BRANCH=main
 ENV LIBS_URL=${LIBS_URL} LIBS_TAG=${LIBS_TAG} LIBS_BRANCH=${LIBS_BRANCH}
 
 # The build identity, exactly as the sibling Dockerfile declares it: the commit

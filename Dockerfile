@@ -66,7 +66,7 @@ WORKDIR /src
 # reach a dependency's binary. Passing them on the command line overrides.
 ARG LIBS_URL=https://gitlab.com/dblaber/rustmesh
 ARG LIBS_TAG=
-ARG LIBS_BRANCH=mc-path-size
+ARG LIBS_BRANCH=main
 ENV LIBS_URL=${LIBS_URL} LIBS_TAG=${LIBS_TAG} LIBS_BRANCH=${LIBS_BRANCH}
 
 # Build identity stamped into the binary (crates/rr-daemon/build.rs): the
