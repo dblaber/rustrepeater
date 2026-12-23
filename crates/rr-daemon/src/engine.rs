@@ -2302,7 +2302,7 @@ pub fn relay_run_view(
             // A direct send is its own transmit: whatever LBT episode was
             // pending ends with it, as yayrf's `on_tx_done` resets the timer.
             lbt_busy_since = None;
-            let line = tx_from_socket(cfg, &mut radio, rxen_pin, &req, &mut run);
+            let line = tx_from_socket(cfg, &mut radio, rxen_pin, &req, &mut run, shared);
             match &line {
                 Ok((l, slot)) => {
                     idx = *slot;
@@ -2378,6 +2378,7 @@ pub fn relay_run_view(
                                 ni.slot,
                                 &planned.frame,
                                 &line,
+                                shared,
                             ) {
                                 Ok((l, s)) => {
                                     idx = s;
@@ -2460,7 +2461,7 @@ pub fn relay_run_view(
                                 format!("  mc advert on demand {node} ts={ts}")
                             };
                             match emit_frame(
-                                cfg, &mut radio, rxen_pin, &mut run, slot, &frame, &line,
+                                cfg, &mut radio, rxen_pin, &mut run, slot, &frame, &line, shared,
                             ) {
                                 Ok((l, s)) => {
                                     idx = s;
@@ -2551,7 +2552,9 @@ pub fn relay_run_view(
                     // identity only — an advert's airtime (~0.7 s at SF7/62.5k) is
                     // what gets charged to the slot's duty budget.
                     let line = format!("  mc advert node={node} ts={ts}");
-                    match emit_frame(cfg, &mut radio, rxen_pin, &mut run, slot, &frame, &line) {
+                    match emit_frame(
+                        cfg, &mut radio, rxen_pin, &mut run, slot, &frame, &line, shared,
+                    ) {
                         Ok((l, s)) => {
                             idx = s;
                             if wake_mode && s == wake_idx {
@@ -2655,6 +2658,7 @@ pub fn relay_run_view(
                         slot,
                         &plan.frame,
                         &line,
+                        shared,
                     ) {
                         Ok((l, s)) => {
                             idx = s;
@@ -2754,6 +2758,7 @@ pub fn relay_run_view(
                         slot,
                         &planned.frame,
                         &line,
+                        shared,
                     ) {
                         Ok((l, s)) => {
                             idx = s;
@@ -3047,9 +3052,13 @@ pub fn relay_run_view(
                             extend_wake(&mut wake_active_until, cfg.relay.wake_timeout_s);
                         }
                         run.stats.relayed += 1;
+                        let airtime_ms = item.airtime.as_millis() as u64;
                         let c = &mut run.counts[idx];
                         c.tx += 1;
-                        c.tx_ms += item.airtime.as_millis() as u64;
+                        c.tx_ms += airtime_ms;
+                        if let Some(s) = shared {
+                            s.note_tx(idx, airtime_ms);
+                        }
                         // The moment the frame is really on air, which is NOT the moment
                         // we decided to repeat it (`mc fwd`) nor the moment a local send was
                         // asked for: a queued item waits for the dwell and the TX queue.
@@ -7615,6 +7624,7 @@ fn emit(sink: Option<&server::Shared>, kind: &str, line: String) {
 /// own frame reads as new traffic — and with `[mc_relay]` armed it would be
 /// forwarded a second time, because the copy carries the *other* repeater's hash
 /// and the path guard cannot see that we are its origin.
+#[allow(clippy::too_many_arguments)] // config, radio, pins, run, slot, frame, line, sink
 fn emit_frame(
     cfg: &Config,
     radio: &mut rustmesh_radio::Radio,
@@ -7623,6 +7633,7 @@ fn emit_frame(
     slot_idx: usize,
     frame: &[u8],
     line: &str,
+    sink: Option<&server::Shared>,
 ) -> Result<(String, usize)> {
     let slot = cfg.scan_plan()[slot_idx];
     // Which air decides whether the seen-mark applies — derived, not passed, so
@@ -7645,9 +7656,13 @@ fn emit_frame(
         .set_lora_params(&slot_params(slot))
         .context("tx params")?;
     let rep = tx_frame(radio, cfg.radio.pins.irq, rxen, frame, airtime)?;
+    let airtime_ms = airtime.as_millis() as u64;
     let c = &mut run.counts[slot_idx];
     c.tx += 1;
-    c.tx_ms += airtime.as_millis() as u64;
+    c.tx_ms += airtime_ms;
+    if let Some(s) = sink {
+        s.note_tx(slot_idx, airtime_ms);
+    }
     if meshcore {
         if let Some(f) = rustmesh_meshcore::Frame::parse(frame) {
             run.mc_seen.check_and_record(f.dedup_hash(), unix_now());
@@ -7822,6 +7837,7 @@ fn tx_from_socket(
     rxen: u8,
     req: &server::TxRequest,
     run: &mut Run,
+    sink: Option<&server::Shared>,
 ) -> Result<(String, usize)> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -7849,7 +7865,7 @@ fn tx_from_socket(
         }
         other => anyhow::bail!("tx_from_socket: unknown protocol {other:?}"),
     };
-    emit_frame(cfg, radio, rxen, run, slot_idx, &frame, &line)
+    emit_frame(cfg, radio, rxen, run, slot_idx, &frame, &line, sink)
 }
 
 /// The MeshCore half of [`tx_from_socket`]: the frame and the line that

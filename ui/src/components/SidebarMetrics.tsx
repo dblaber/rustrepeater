@@ -4,9 +4,11 @@
  * It polls `/api/status` (5 s) and `/api/noise` (10 s) — the same two endpoints
  * the pages read — and prints the numbers in the columns convention: a term and
  * a value per row, no sentences. RX/TX are the engine's since-start counters;
- * the per-row floor/gap/use come from the scan loop's own condition rings, one
- * row per slot, so "is this air busy *right now*" is answerable without opening
- * /metrics. Everything absent renders as an em dash, never 0.
+ * the per-row floor/gap/channel-utilization come from the scan loop's own
+ * condition rings, one row per slot, so "is this air busy *right now*" is
+ * answerable without opening /metrics. Everything absent renders as an em dash,
+ * never 0; a utilization floor prints the `≥` the daemon's own `lower_bound`
+ * flag justifies.
  *
  * Space is the constraint: this sits under a nav that already scrolls, so the
  * six counters are one line of `term value` pairs (not six rows), the per-slot
@@ -75,11 +77,14 @@ export function SidebarMetrics() {
       {noise.data && noise.data.slots.length > 0 ? (
         <table
           className="side-metrics-table"
-          title="per slot, last 5 min: noise floor (dBm) / median frame gap / channel use"
+          title="per slot, last 5 min: noise floor (dBm) / median frame gap / channel utilization"
         >
           <tbody>
             {noise.data.slots.map((row) => {
-              const busy = typeof row.usage.busy_pct === "number" ? `${row.usage.busy_pct.toFixed(0)}%` : "—";
+              const util =
+                typeof row.usage.channel_util_pct === "number"
+                  ? `${row.usage.lower_bound ? "≥" : ""}${row.usage.channel_util_pct.toFixed(0)}%`
+                  : "—";
               const gap = typeof row.cadence.median_gap_ms === "number" ? ms(row.cadence.median_gap_ms) : "—";
               const floor = typeof row.noise.floor_dbm === "number" ? `${row.noise.floor_dbm}` : "—";
               return (
@@ -87,7 +92,7 @@ export function SidebarMetrics() {
                   <th scope="row">{row.slot}</th>
                   <td className={typeof row.noise.floor_dbm === "number" ? "" : "na"}>{floor}</td>
                   <td className={typeof row.cadence.median_gap_ms === "number" ? "" : "na"}>{gap}</td>
-                  <td className={typeof row.usage.busy_pct === "number" ? "" : "na"}>{busy}</td>
+                  <td className={typeof row.usage.channel_util_pct === "number" ? "" : "na"}>{util}</td>
                 </tr>
               );
             })}

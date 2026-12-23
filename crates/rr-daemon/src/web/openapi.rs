@@ -376,8 +376,8 @@ pub fn doc(claims: &[Credential]) -> Value {
         (
             "/api/noise",
             json!({"get": {
-            "summary": "Background noise floor, packet cadence and channel usage per slot",
-            "description": "Three numbers that are not packet RSSI, measured by the scan loop and read here — no endpoint goes and measures on demand, because the loop owns the radio. Each block states how it was measured: `noise.source` is `rssi_inst` (a `GetRssiInst` read of the idle air, the only one of the three that is a direct measurement), `heard_frames` (a distribution derived from frames that arrived, and therefore an upper bound on the floor) or `unavailable`; `usage.basis` is `heard_frames` or `cad`. An unmeasured value is **absent**, never 0 dBm, and every row carries `caveats` naming what its numbers cannot say — chiefly that a `dwell` plan time-slices the radio, so the cadence distribution is partly our own scan cycle and `busy_pct` is a lower bound. `thermal_floor_dbm` is arithmetic (`-174 dBm/Hz + 10*log10(bw_hz)`) and excludes the receiver's noise figure; no noise figure is published anywhere, because none is measured.",
+            "summary": "Background noise floor, packet cadence and channel utilization per slot",
+            "description": "Three numbers that are not packet RSSI, measured by the scan loop and read here — no endpoint goes and measures on demand, because the loop owns the radio. Each block states how it was measured: `noise.source` is `rssi_inst` (a `GetRssiInst` read of the idle air, the only one of the three that is a direct measurement), `heard_frames` (a distribution derived from frames that arrived, and therefore an upper bound on the floor) or `unavailable`; `usage.basis` is `heard_frames` or `cad`. `usage.channel_util_pct` follows Meshtastic's channel-utilization arithmetic (heard airtime + our TX airtime over the window), while `usage.busy_pct` is heard airtime / listening time; under `cad` both are the probe hit rate. An unmeasured value is **absent**, never 0 dBm, and every row carries `caveats` naming what its numbers cannot say — chiefly that a `dwell` plan time-slices the radio, so the cadence distribution is partly our own scan cycle and `channel_util_pct`/`busy_pct` are lower bounds. `thermal_floor_dbm` is arithmetic (`-174 dBm/Hz + 10*log10(bw_hz)`) and excludes the receiver's noise figure; no noise figure is published anywhere, because none is measured.",
             "parameters": [
                 {"name": "window_s", "in": "query", "schema": {"type": "integer", "default": 300, "maximum": 900}, "description": "Window in seconds; clamped to what the rings hold, and `window_s` in the answer says what was used"}
             ],
@@ -1184,7 +1184,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "neighbours": {"type": "integer", "description": "Gauge: nodes known at the end of the minute"},
                     "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotMinute"},
                         "description": "Per-slot RX/TX in plan order, plus the channel-condition columns from `/api/noise` where the condition rings reach back that far"},
-                    "condition": {"type": "object", "description": "What the per-slot `noise_dbm` / `median_gap_ms` / `busy_pct` columns can and cannot answer: the rings behind them are ~15 minutes of per-second rows against this endpoint's 12 hours of buckets, so older minutes carry `null` — a `null` is the daemon saying it does not know, not that the floor was 0 dBm or the air was idle.", "properties": {
+                    "condition": {"type": "object", "description": "What the per-slot `noise_dbm` / `median_gap_ms` / `busy_pct` / `channel_util_pct` / `tx_util_pct` columns can and cannot answer: the rings behind them are ~15 minutes of per-second rows against this endpoint's 12 hours of buckets, so older minutes carry `null` — a `null` is the daemon saying it does not know, not that the floor was 0 dBm or the air was idle.", "properties": {
                         "oldest_epoch": {"type": ["integer", "null"]},
                         "caveats": {"type": "array", "items": {"type": "string"}}
                     }}
@@ -1201,6 +1201,9 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "noise_dbm": {"type": ["integer", "null"], "description": "Median `GetRssiInst` floor in that minute"},
                     "median_gap_ms": {"type": ["integer", "null"], "description": "Median gap between frames this slot heard"},
                     "busy_pct": {"type": ["number", "null"], "description": "Air busy fraction on the same basis as `/api/noise`'s `usage.busy_pct`; a lower bound under a dwell scan"},
+                    "channel_util_pct": {"type": ["number", "null"], "description": "Meshtastic-style window occupancy for the minute: heard-frame airtime plus this radio's TX airtime over the minute, or the CAD probe fraction under a CAD plan. `null` when the minute was not measured."},
+                    "channel_util_lower_bound": {"type": ["boolean", "null"], "description": "Whether `channel_util_pct` is a floor (the slot watched or transmitted for less than the minute). `false` for a CAD probe fraction; `null` when the value is absent."},
+                    "tx_util_pct": {"type": ["number", "null"], "description": "This radio's own TX airtime / the minute. Meshtastic's `airUtilTX` is the same arithmetic over one hour."},
                     "cad_false_hits": {"type": ["integer", "null"], "description": "Minute sum of CAD detections whose probe window closed with no header"},
                     "cad_false_pre": {"type": ["integer", "null"], "description": "Minute sum of those false hits whose PREAMBLE_DETECTED bit was latched"},
                     "cad_late": {"type": ["integer", "null"], "description": "Minute sum of CAD commands that never produced CAD_DONE within budget — not probes, and no verdict about the air"}
@@ -1252,11 +1255,15 @@ pub fn doc(claims: &[Credential]) -> Value {
             },
             "UsageBlock": {
                 "type": "object",
-                "description": "How much of the time we were watching the air was busy. `basis` decides what the denominator is, and under a dwell scan the answer is a **lower bound**. Under a `cad` basis the false-alarm columns grade the probes: `cad_false_hits` are detections whose probe window closed with no header, `cad_false_pre` the subset whose `PREAMBLE_DETECTED` bit was latched, and `cad_late` the CAD commands that never confirmed — not probes, and excluded from both fractions' denominators. All four are absent when the window holds no probes: absence is not 0.",
+                "description": "How much of the window was busy: `busy_pct` is heard airtime / listening time, while `channel_util_pct` follows Meshtastic's arithmetic — heard-frame airtime plus this radio's TX airtime over the requested window. Under a `cad` basis both the `busy_pct` and `channel_util_pct` numbers are the probe hit rate, not an airtime sum. The false-alarm columns grade the probes: `cad_false_hits` are detections whose probe window closed with no header, `cad_false_pre` the subset whose `PREAMBLE_DETECTED` bit was latched, and `cad_late` the CAD commands that never confirmed — not probes, and excluded from both fractions' denominators. Absent values are unmeasured, never 0.",
                 "properties": {
                     "basis": {"type": "string", "enum": ["heard_frames", "cad"]},
-                    "busy_pct": {"type": ["number", "null"], "description": "Absent when nothing was watched in the window — 0 % and \"unmeasured\" are different answers"},
+                    "busy_pct": {"type": ["number", "null"], "description": "Heard airtime / listening time (or the CAD probe fraction). Absent when nothing was watched in the window — 0 % and \"unmeasured\" are different answers"},
                     "occupied_ms": {"type": "integer", "description": "Sum of heard-frame airtimes (the same airtime the duty budget charges)"},
+                    "tx_ms": {"type": "integer", "description": "This radio's own TX airtime on this slot in the window"},
+                    "channel_util_pct": {"type": ["number", "null"], "description": "Meshtastic-style window occupancy: (heard airtime + this radio's TX airtime) / the window. Under `heard_frames` it is a lower bound when `lower_bound` is true; under `cad` it is the probe hit rate."},
+                    "tx_util_pct": {"type": ["number", "null"], "description": "This radio's own TX airtime / the window. Meshtastic's `airUtilTX` is the same arithmetic over one hour."},
+                    "lower_bound": {"type": "boolean", "description": "True when `channel_util_pct` is a floor because the slot was not watched or transmitting for the whole window"},
                     "listened_ms": {"type": "integer", "description": "Time this slot was being watched: RX-armed under a dwell scan, CAD-probing under a CAD one"},
                     "cad_probes": {"type": ["integer", "null"], "description": "`cad` basis only"},
                     "cad_busy": {"type": ["integer", "null"], "description": "`cad` basis only: probes that found a preamble"},
@@ -1266,7 +1273,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "false_pct": {"type": ["number", "null"], "description": "`cad_false_hits / cad_probes * 100`, to two decimals; the caveat names the denominator"},
                     "caveats": {"type": "array", "items": {"type": "string"}}
                 },
-                "required": ["basis", "occupied_ms", "listened_ms", "caveats"]
+                "required": ["basis", "occupied_ms", "tx_ms", "lower_bound", "listened_ms", "caveats"]
             },
             "Identity": {
                 "type": "object",

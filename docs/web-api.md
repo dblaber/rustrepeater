@@ -2026,7 +2026,7 @@ arrived"; this answers "how loud is the air". Both live on the same 4 dB /
 second scale.
 
 ```sh
-curl -s localhost:8080/api/noise | jq '.data.slots[] | {slot, source: .noise.source, floor: .noise.floor_dbm, margin: .noise.margin_db, busy: .usage.busy_pct}'
+curl -s localhost:8080/api/noise | jq '.data.slots[] | {slot, source: .noise.source, floor: .noise.floor_dbm, margin: .noise.margin_db, busy: .usage.busy_pct, channel_util: .usage.channel_util_pct, tx_util: .usage.tx_util_pct}'
 curl -s 'localhost:8080/api/noise?window_s=900' | jq '.data | {window_s, scan_mode}'
 ```
 
@@ -2083,19 +2083,32 @@ our own scan cycle. Under `scan = "cad"` the caveat says what fraction of the wi
 the slot was probed instead, which is what lets those gaps be read as close to the
 true inter-arrival time.
 
-**`usage` — how busy.** `basis` says which of two measurements answered.
-`heard_frames` is `occupied_ms / listened_ms` — the airtime of frames that actually
-completed in RX over the time this slot watched; `cad` is the fraction of CAD
-probes that found a preamble, with `cad_probes`/`cad_busy` as denominator and
-numerator, and both absent under a dwell plan because a dwell scan issues no
-probes. They are separate measurements printed as separate fields, never one
-number's numerator dressed up as the other's. `busy_pct` is a **lower bound** under
-`dwell` — a frame that starts while another slot is being dwelt on is never
-counted — and under `cad` it means "how often the air was carrying something when we
-looked", where a detection is a preamble, not a completed frame. Neither is a
-channel-occupancy measurement in the regulatory sense, and no field here claims to
-be one. `busy_pct` is **absent** when nothing was watched: "0 % busy" and "we did
-not look" are different answers, and only one of them is a fact about the air.
+**`usage` — how busy, and the Meshtastic-style window occupancy.** `basis`
+says which of two measurements answered. `heard_frames` is
+`occupied_ms / listened_ms` — the airtime of frames that actually completed in RX
+over the time this slot watched; `cad` is the fraction of CAD probes that found a
+preamble, with `cad_probes`/`cad_busy` as denominator and numerator, and both
+absent under a dwell plan because a dwell scan issues no probes. They are separate
+measurements printed as separate fields, never one number's numerator dressed up
+as the other's. `busy_pct` is a **lower bound** under `dwell` — a frame that starts
+while another slot is being dwelt on is never counted — and under `cad` it means
+"how often the air was carrying something when we looked", where a detection is a
+preamble, not a completed frame.
+
+`channel_util_pct` is the same question Meshtastic's `channel_utilization`
+answers, computed per slot: `(heard-frame airtime + this radio's own TX airtime) /
+the requested window`, where `tx_ms` is the transmit half and `tx_util_pct` is
+only that half. Under `heard_frames` it is a **lower bound** when
+`lower_bound: true`, because time spent on another slot is unseen; a run whose
+slot was watched or transmitting for the whole window answers a complete figure.
+Under `cad` it is the probe hit rate instead of an airtime sum, and the caveat
+says so — a probe is a preamble, and sampling can miss a frame shorter than the
+probe cycle. `tx_util_pct` is Meshtastic's `airUtilTX` arithmetic over the
+requested window; Meshtastic itself uses one hour. Neither is a regulatory
+occupancy measurement, and no field here claims to be one. `busy_pct`,
+`channel_util_pct` and `tx_util_pct` are **absent** when nothing was watched or
+measured: "0 %" and "we did not look" are different answers, and only one of them
+is a fact about the air.
 
 ## Survey run — `GET /api/scan`
 
@@ -2291,22 +2304,24 @@ appeared twice in the same column.
 | Field | Meaning |
 | --- | --- |
 | `window` | `minutes` (buckets returned), `from`/`to`, `retained_minutes` (what the ring holds) and `capacity_minutes` — a young run and a quiet hour look different here |
-| `series[]` | the buckets: `minute` (unix minutes), `frames`, `mt`, `mc`, `crc` (total PHY failures), `hdr` (header-only subset), `decoded`, `tx`, `relayed`, `dup`, `drop`, `errors`, `duty_ms`, `neighbours`, and `slots[]` (`{name, rx, tx}`) |
+| `series[]` | the buckets: `minute` (unix minutes), `frames`, `mt`, `mc`, `crc` (total PHY failures), `hdr` (header-only subset), `decoded`, `tx`, `relayed`, `dup`, `drop`, `errors`, `duty_ms`, `neighbours`, and `slots[]` (`{name, rx, tx, noise_dbm, median_gap_ms, busy_pct, channel_util_pct, channel_util_lower_bound, tx_util_pct, …}`) |
 | `summary` | the same fields summed over the window, plus `peak_frames_per_minute` and `active_minutes` |
 | `slots` | the per-slot rows `/api/status` serves, each with its passive RSSI/SNR histogram |
 | `totals` | the since-start counters, so an hour of chart sits next to the whole run |
-| `condition` | how far back the per-slot `noise_dbm` / `median_gap_ms` / `busy_pct` columns reach (`oldest_epoch`) and what each of the three can and cannot claim — see below |
+| `condition` | how far back the per-slot `noise_dbm` / `median_gap_ms` / `busy_pct` / `channel_util_pct` / `tx_util_pct` columns reach (`oldest_epoch`) and what each can and cannot claim — see below |
 | `duty`, `slot_order` | TX airtime used/budget, and the plan order the per-slot series is stored in (a renamed or reordered plan cannot shuffle a stack between refreshes) |
 
-Each bucket's `slots[]` row carries three condition columns beside `rx`/`tx`,
+Each bucket's `slots[]` row carries the condition columns beside `rx`/`tx`,
 from the same rings `GET /api/noise` reads (below). They are the same numbers, not
 a second measurement, and they do **not** reach as far back as the buckets do: the
 condition rings hold ~15 minutes of per-second rows against this endpoint's 12
 hours of minutes, so a minute older than `condition.oldest_epoch` answers `null`.
 That is the daemon saying it does not know, which is why the columns are `null` and
-not `0` — a chart that drew 0 dBm or 0 % busy for the first eleven hours of a
-twelve-hour window would be inventing a quiet, clean channel out of a ring that had
-not started yet.
+not `0` — a chart that drew 0 dBm, 0 % busy or 0 % channel utilization for the
+first eleven hours of a twelve-hour window would be inventing a quiet, clean
+channel out of a ring that had not started yet. `channel_util_pct` is the
+Meshtastic-style window occupancy (heard airtime + our TX airtime / the minute) and `tx_util_pct` its transmit half; `channel_util_lower_bound`
+marks a dwell-scan floor, and is `false` for the CAD probe fraction.
 
 `decoded` is the one event-driven counter (there is no engine counter for
 decrypts, so it is incremented where the decrypt happens) and `neighbours` is a

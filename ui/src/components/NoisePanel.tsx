@@ -1,6 +1,6 @@
 /**
- * Channel condition: the noise floor, the cadence and the channel usage of each
- * slot, as the scan loop measured them.
+ * Channel condition: the noise floor, the cadence and the channel utilization of
+ * each slot, as the scan loop measured them.
  *
  * Two surfaces share this module, and they answer different questions:
  *
@@ -301,33 +301,45 @@ function CadenceBlock({ row }: { row: CadenceRow }) {
 
 function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
   const cad = row.basis === "cad";
-  const basisLabel = cad ? "CAD probes" : row.basis === "heard_frames" ? "frame airtime ÷ listening time" : row.basis;
+  const basisLabel = cad ? "probe rate" : "RX + TX ÷ window";
   const basisTone = cad ? "teal" : row.basis === "heard_frames" ? "amber" : "dim";
   const basisWhy = cad
-    ? "CAD detections on this slot over the probes made"
-    : row.basis === "heard_frames"
-      ? "frame airtime over listening time — a lower bound"
-      : "this page does not know this measurement basis";
+    ? "CAD detections on this slot over the probes made — a sampled estimate, not an airtime sum"
+    : "heard-frame airtime + this radio's TX airtime over the window; a lower bound while the plan scans";
+  const util = row.channel_util_pct;
+  const tx = isNum(row.tx_ms) ? ms(row.tx_ms) : "—";
   return (
     <div className="noise-block">
       <div className="noise-block-head">
         <Activity size={13} aria-hidden="true" />
-        <h3>Channel use</h3>
+        <h3>Channel utilization</h3>
         <span className={`badge ${basisTone}`} title={basisWhy}>
           {basisLabel}
         </span>
       </div>
 
       <Readout
-        value={isNum(row.busy_pct) ? `${row.busy_pct.toFixed(1)} %` : "—"}
-        term={cad ? "CAD probes busy" : "channel busy"}
+        value={isNum(util) ? `${row.lower_bound ? "≥ " : ""}${util.toFixed(1)} %` : "—"}
+        term={cad ? "probes found a preamble" : "window occupied"}
       />
 
       <dl className="noise-lines">
         <Term
-          k="frame airtime"
+          k="RX airtime"
           v={ms(row.occupied_ms)}
           title="transmit time of packets that completed in this slot's receive window"
+        />
+        <Term
+          k="TX airtime"
+          v={isNum(row.tx_util_pct) ? `${tx} · ${row.tx_util_pct.toFixed(1)} %` : tx}
+          na={!isNum(row.tx_ms)}
+          title="this radio's own transmissions on this slot, and their share of the window (Meshtastic's airUtilTX over the requested window)"
+        />
+        <Term
+          k="RX busy"
+          v={isNum(row.busy_pct) ? `${row.busy_pct.toFixed(1)} %` : "—"}
+          na={!isNum(row.busy_pct)}
+          title="busy share of the time this slot was actually receiving — a lower bound under a dwell scan"
         />
         <Term
           k="listening time"
@@ -396,7 +408,7 @@ function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
           </p>
         </div>
       ) : null}
-      <Caveats whose="channel use" items={row.caveats} />
+      <Caveats whose="channel utilization" items={row.caveats} />
     </div>
   );
 }
@@ -559,7 +571,7 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
               <th scope="col">Noise floor</th>
               <th scope="col">Frame gap</th>
               <th scope="col">Packets</th>
-              <th scope="col">Channel use</th>
+              <th scope="col">Channel util</th>
               <th scope="col">Noise distribution</th>
             </tr>
           </thead>
@@ -567,10 +579,10 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
             {data.slots.map((row) => {
               const src = SOURCES[row.noise.source] ?? UNKNOWN_SOURCE;
               const cad = row.usage.basis === "cad";
-              const busyKnown = isNum(row.usage.busy_pct);
-              const busyWhy = cad
-                ? "CAD detections on this slot over the probes made"
-                : "frame airtime over listening time — a lower bound";
+              const utilKnown = isNum(row.usage.channel_util_pct);
+              const utilWhy = cad
+                ? "CAD probes that found a preamble — a sampled estimate, not an airtime sum"
+                : "heard-frame airtime + this radio's TX airtime / the window; a lower bound while scanning";
               const histMax = Math.max(1, ...row.noise.hist.map((b) => b.n));
               const histTotal = row.noise.hist.reduce((a, b) => a + b.n, 0);
               return (
@@ -586,9 +598,9 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
                     {isNum(row.cadence.median_gap_ms) ? ms(row.cadence.median_gap_ms) : "—"}
                   </td>
                   <td>{formatNumber(row.cadence.frames)}</td>
-                  <td className={busyKnown ? "" : "na"} title={busyWhy}>
-                    {busyKnown ? `${row.usage.busy_pct!.toFixed(1)}%` : "—"}
-                    <span className="nb-use-k"> {cad ? "CAD probes" : "frame airtime"}</span>
+                  <td className={utilKnown ? "" : "na"} title={utilWhy}>
+                    {utilKnown ? `${row.usage.lower_bound ? "≥ " : ""}${row.usage.channel_util_pct!.toFixed(1)}%` : "—"}
+                    <span className="nb-use-k"> {cad ? "probes" : "RX+TX"}</span>
                   </td>
                   <td>
                     {histTotal > 0 ? (
