@@ -4315,8 +4315,17 @@ are the `radio-settings.json` in an `openhop_repeater` checkout.
   working plan; the project's own `docs/TODO.md` stays the durable repo
   record, and `todowrite` never replaces it. `todowrite` is enabled by
   `experimental.todo: true` (or `OPENCODE_FLAGS=todo`) in the OpenCode config.
-- Commit small, push to `origin` after every verified milestone — the user
-  asked for regular pushes.
+- Commit small, push after every verified milestone — the user asked for
+  regular pushes. **The gitea remote is retired (2026-12-23, operator
+  instruction); work happens on gitlab/github branches.** The remotes are
+  `gitlab` (SSH, the primary — `git@gitlab.com:dblaber/rustrepeater.git`)
+  and `github` (https, authenticated via `gh auth setup-git`), both
+  `dblaber/rustrepeater`; a feature branch's review is a merge request on
+  gitlab.com, cut from the generated tree with the same
+  generate→gate→push recipe `docs/publishing.md` documents. Note
+  `tools/sync-branch.sh` reads `origin/BRANCH`, so with no remote named
+  `origin` it refuses — do the recipe by hand, or keep an `origin` that
+  holds the dev branch.
 - **Releases are cut only by `tools/release.sh X.Y.Z`, and only under the
   operator's certification** — it prints its plan and asks before touching a
   ref; never tag a release by hand or from a script. `:latest` on ghcr is a
@@ -4326,7 +4335,7 @@ are the `radio-settings.json` in an `openhop_repeater` checkout.
   `--prune` when the merge lands). The tag vocabulary (`dev` / `vX.Y.Z`)
   lives in `tools/puburl.py`; the full recipe is `docs/publishing.md`
   (*Releasing*, *Feature branches in public*).
-- **After every push to `origin`, run `sh tools/sync-public.sh`** — the
+- **After `main` lands, run `sh tools/sync-public.sh`** — the
   operator asked for the published gitlab.com pair to follow every push. The
   script regenerates both trees from `main`, gates each clone (`scan-clean` +
   `ci.sh`) and pushes them as fast-forward commits on the published history
