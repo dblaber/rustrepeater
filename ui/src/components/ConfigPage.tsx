@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, ChevronDown, ChevronUp, AlertTriangle } from "lucide-react";
+import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, ChevronDown, ChevronUp } from "lucide-react";
 import { get, post, postRelayScan, ApiError, type ChannelRow, type IdentityEntity, type McAdvertiseView, type NodeInfoView, type PositionFileView, type ReloadAnswer, type Status } from "../api";
 import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
@@ -174,13 +174,6 @@ export function ConfigPage() {
    * which is closed by default — and a closed `Section` renders nothing, so a
    * confirmation drawn there is a confirmation nobody sees. */
   const [scanResult, setScanResult] = useState<WriteOutcomeProps | null>(null);
-  /** The receive-mechanism switch is a two-step, the same shape the identity
-   * remove uses: the first click on an inactive choice arms it and paints the
-   * warning, and only the confirmed click writes. The mechanism decides how the
-   * radio listens, so a one-click write with no warning is a change this page
-   * should not make silently (operator ask, 2026-12-23). Holds the armed
-   * mechanism's name; `null` is "nothing armed". */
-  const [scanConfirm, setScanConfirm] = useState<string | null>(null);
   const [busy, setBusy] = useState<"validate" | "apply" | "scan" | null>(null);
   /** What the operator touches stays open; the set-once facts and the paste box
    * fold into one Advanced disclosure (operator ask, 2026-12-11). */
@@ -496,20 +489,7 @@ export function ConfigPage() {
                       aria-pressed={eff.scan === c.name}
                       disabled={busy === "scan"}
                       title={c.note}
-                      onClick={() => {
-                        // The active choice is a no-op. An inactive one arms the
-                        // warning first — the confirmed click is what writes.
-                        if (eff.scan === c.name) {
-                          setScanConfirm(null);
-                          return;
-                        }
-                        if (scanConfirm === c.name) {
-                          setScanConfirm(null);
-                          void runScanWrite(c.name);
-                        } else {
-                          setScanConfirm(c.name);
-                        }
-                      }}
+                      onClick={() => void runScanWrite(c.name)}
                     >
                       {c.name}
                     </button>
@@ -520,35 +500,6 @@ export function ConfigPage() {
           }
           mono
         />
-        {scanConfirm ? (
-          <div className="notice warn" role="alert">
-            <AlertTriangle size={16} />
-            <span>
-              <b>Change receive mechanism to {scanConfirm}?</b> Only change this if you
-              know what you are doing — it changes how the radio listens and may affect
-              performance.{" "}
-              <button
-                type="button"
-                className="btn sm"
-                disabled={busy === "scan"}
-                onClick={() => {
-                  setScanConfirm(null);
-                  void runScanWrite(scanConfirm);
-                }}
-              >
-                Switch to {scanConfirm}
-              </button>{" "}
-              <button
-                type="button"
-                className="btn ghost sm"
-                disabled={busy === "scan"}
-                onClick={() => setScanConfirm(null)}
-              >
-                Keep
-              </button>
-            </span>
-          </div>
-        ) : null}
         {scanResult ? <WriteOutcome {...scanResult} /> : null}
         <Row
           k="Channels"

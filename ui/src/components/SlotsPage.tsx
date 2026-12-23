@@ -1293,10 +1293,6 @@ function SlotCard({
               );
             })()
           )}
-          {/* The radio picker only when there is a choice to make: a fabric with
-              more than one radio. The single-radio case draws no field — a note
-              restating what the page already implies carried no decision and went
-              stale the moment a second radio appeared (operator ask, 2026-12-23). */}
           {fabric && radios.length > 1 ? (
             <label className="field">
               Radio
@@ -1309,7 +1305,11 @@ function SlotCard({
                 {radios.map((r) => <option key={r.name} value={r.name}>{r.name}</option>)}
               </select>
             </label>
-          ) : null}
+          ) : (
+            <label className="field">Note
+              <span className="muted-note">Single-radio configuration — all slots use the primary radio.</span>
+            </label>
+          )}
         </div>
       </details>
 
