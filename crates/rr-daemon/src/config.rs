@@ -3201,11 +3201,15 @@ pub struct Relay {
     /// never replaces a configured channel. Set false to decode only what
     /// `[channel]` arms.
     pub default_channel: bool,
-    /// Multi-slot receive mechanism: `"dwell"` (default) time-slices
-    /// continuous RX across the plan; `"cad"` makes one CAD probe per visit
-    /// and only arms RX on a detection — yayrf's scanner shape. The CAD
-    /// planner sizes symbols per slot so the cycle fits the shortest
-    /// preamble (`crate::cad`, AGENTS fact 35).
+    /// Multi-slot receive mechanism: `"cad"` (the default) makes one CAD
+    /// probe per visit and only arms RX on a detection — yayrf's scanner
+    /// shape, and the reason a multi-slot plan hears most of what airs.
+    /// `"dwell"` is the older mechanism, kept as an opt-in: it time-slices
+    /// continuous RX across the plan, which is structurally blind for most of
+    /// each cycle (`crate::coverage`). The CAD planner sizes symbols per slot
+    /// so the cycle fits the shortest preamble (`crate::cad`, AGENTS fact 35).
+    /// A single-slot plan is unaffected by either: one air needs no switching,
+    /// so the radio is simply received on it continuously.
     pub scan: String,
     /// Listen-before-talk on the transmit path (yayrf's `TxScheduler`): one
     /// CAD probe on the egress slot before a queued transmit. Busy defers the
@@ -3284,7 +3288,10 @@ impl Default for Relay {
             seen_capacity: 160,
             rx_timeout_s: 10,
             default_channel: true,
-            scan: "dwell".into(),
+            // yayrf's shape out of the box: CAD probes with RX armed only on a
+            // detection. `"dwell"` stays a legal, explicit opt-in for a plan
+            // whose operator wants time-sliced RX.
+            scan: "cad".into(),
             lbt: false,
             lbt_force_ms: 4000,
             unicast_ack: false,
@@ -5450,6 +5457,21 @@ cr = 5
             .validate()
             .unwrap_err();
         assert!(err.to_string().contains("requires scan"), "{err}");
+    }
+
+    /// The receive mechanism's default moved to CAD on 2026-12-22 (yayrf's
+    /// shape out of the box): a file that never names `[relay]` inherits it,
+    /// an explicit `dwell` is still honoured, and an unknown value is still
+    /// refused at validation rather than at the first scan.
+    #[test]
+    fn the_receive_mechanism_defaults_to_cad_and_dwell_stays_legal() {
+        assert_eq!(parse("").relay.scan, "cad");
+        assert_eq!(parse("[relay]\nscan = \"dwell\"\n").relay.scan, "dwell");
+        // Not through `parse`: it validates, and this one must not.
+        let bad: Config =
+            toml::from_str(&format!("{BASE}[relay]\nscan = \"telepathy\"\n")).expect("parses");
+        let err = bad.validate().unwrap_err();
+        assert!(err.to_string().contains("unknown"), "{err}");
     }
 
     /// A zero cadence probes back to back (or not at all); both are refused

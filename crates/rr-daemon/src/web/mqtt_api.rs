@@ -2223,7 +2223,7 @@ listen = "127.0.0.1:0"
         assert!(written.contains("192.0.2.9"), "the write landed: {written}");
         assert_ne!(written, before);
         assert_eq!(
-            api.shared.take_restart(),
+            crate::web::config_api::take_parked_restart(&api.shared).await,
             Some(crate::restart::Target::Same),
             "the loop is what reloads, and it was asked"
         );

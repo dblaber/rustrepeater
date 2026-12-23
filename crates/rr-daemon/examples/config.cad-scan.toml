@@ -1,7 +1,9 @@
-# CAD-probe scan demo (`[relay] scan = "cad"`): one radio visits each slot
-# with a short channel-activity probe, and only a detection arms RX. This
-# is yayrf's scanner shape; it replaces the time-sliced dwell of
-# config.scan.toml, and the startup banner prints the planned cycle
+# CAD-probe scan (`[relay] scan = "cad"`): one radio visits each slot with a
+# short channel-activity probe, and only a detection arms RX. This is yayrf's
+# scanner shape — and since 2026-12-22 it is the **default** receive mechanism,
+# so this file names it explicitly only to show the key. What it replaces is the
+# time-sliced dwell of config.scan.toml (`scan = "dwell"`, still legal), and the
+# startup banner prints the planned cycle
 # (`scan cad: symbols [2, 2] cycle 54 ms vs shortest preamble 66 ms`).
 #
 # The planner starts from RadioLib's per-SF 4 symbols and halves the
@@ -41,7 +43,9 @@ budget_pct = 30
 role = "client"
 seen_ttl_s = 600
 rx_timeout_s = 10
-# The whole point: CAD probes instead of time-sliced RX dwell.
+# The receive mechanism: CAD probes instead of time-sliced RX dwell. This is
+# the default now, named here to show the key; `scan = "dwell"` opts back into
+# the older mechanism.
 scan = "cad"
 # yayrf's listen-before-talk on the transmit path (opt-in here): one CAD
 # probe on the egress slot before a queued relay leaves. A busy channel

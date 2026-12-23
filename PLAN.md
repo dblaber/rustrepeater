@@ -269,8 +269,9 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
     now models CAD: exit `0x00` latches CADDone/CadDetected and
     returns to standby; `CAD_RX` (`0x01`) enters RX and never delivers
     a frame; an injected frame or a peer mid-TX is detected. The
-    default remains `scan = "dwell"` for configs that relied on it;
-    `examples/config.cad-scan.toml` is the template.
+    default was `scan = "dwell"` then — **`scan = "cad"` is the default
+    since 2026-12-22** (operator ask: work like yayrf out of the box; see
+    AGENTS fact 35); `examples/config.cad-scan.toml` is the template.
  18. **LBT on the transmit path mirrors yayrf's `TxScheduler`** (2026-11-27,
     opt-in `[relay] lbt = true`). Before a queued relay leaves, one CAD on
     the egress slot (RadioLib's symbols for the SF: 4 above SF9, 2 below)
