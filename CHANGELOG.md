@@ -7,13 +7,12 @@ pinned here by one of that repository's tags.
 
 Releases are cut by hand on GitLab under the operator's certification, and the
 recipe is [`docs/publishing.md`](docs/publishing.md). A tag is immutable once
-pushed: a mistake is a new release, never a moved tag — which is why **v0.2.0 is
-withdrawn** rather than re-cut. Each version's full notes are in
-[`docs/releases/`](docs/releases/).
+pushed: a mistake is a new release, never a moved tag. Each version's full notes
+are in [`docs/releases/`](docs/releases/).
 
 ## v0.3.0 — 2026-12-23
 
-Supersedes the withdrawn v0.2.0; the differences are stated against v0.1.1.
+The differences are stated against v0.1.1.
 
 - **Channel utilization per slot**, for both airframes, from this daemon's own
   measurements: `/api/noise`'s `usage` gains `tx_ms`, `channel_util_pct`,
@@ -22,7 +21,7 @@ Supersedes the withdrawn v0.2.0; the differences are stated against v0.1.1.
   a lower bound; under `cad` it is the probe fraction, not an airtime sum.
   `busy_pct` keeps its own meaning and is called *RX busy*.
 - **MeshCore floods declare a 3-byte path hash** (`[mc_relay]
-  path_hash_size`, 1..=3, default 3) — the change v0.2.0 was cut to carry.
+  path_hash_size`, 1..=3, default 3).
   Originations declare it; relays keep the size their ingress frame declared.
   Written from **Config → Path size** (`POST /api/config/mc_path_size`) and from
   `rmesh mc-send` / `mc-advert --path-hash-size`.
