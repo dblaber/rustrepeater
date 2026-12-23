@@ -475,7 +475,7 @@ GPL-3.0-or-later.
 [https://github.com/dblaber/rustrepeater](https://github.com/dblaber/rustrepeater) is a read-only mirror kept for CI and for
 people who live on GitHub; a push to it is the primary's mirror job, never
 a place to commit. The library half it builds on is [https://gitlab.com/dblaber/rustmesh](https://gitlab.com/dblaber/rustmesh),
-pinned to `dev`.
+pinned to `v0.1.1`.
 
 Everything else it is built from is a **dependency**, taken from the library
 repository: the eight `rustmesh-*` libraries declared in `Cargo.toml`'s
@@ -511,12 +511,12 @@ two packages are *dependencies*, so `cargo run -p` cannot reach them and neither
 `cargo build -p`: a dependency's binary is only put on disk by `cargo install`,
 which wants the **package** named, because a `--git` source is searched whole and
 holds two packages with binaries. The install lines name the newest **release**;
-this tree's own dependency pin (`dev`) equals it at a release and tracks
+this tree's own dependency pin (`v0.1.1`) equals it at a release and tracks
 the floating `dev` tag between releases —
 
 ```sh
-cargo install --git https://gitlab.com/dblaber/rustmesh --tag v0.1.0 rustmesh-cli   --locked
-cargo install --git https://gitlab.com/dblaber/rustmesh --tag v0.1.0 rustmesh-spike --locked
+cargo install --git https://gitlab.com/dblaber/rustmesh --tag v0.1.1 rustmesh-cli   --locked
+cargo install --git https://gitlab.com/dblaber/rustmesh --tag v0.1.1 rustmesh-spike --locked
 rmesh devices
 rspike
 ```
@@ -551,7 +551,7 @@ Two licences, and this tree holds only one of them:
 | | Licence |
 | --- | --- |
 | **This repository** — the repeater daemon in `crates/rr-daemon` and the dashboard in `ui/` | **GPL-3.0-or-later** ([`LICENSE`](LICENSE)) |
-| **The libraries it builds on** — [https://gitlab.com/dblaber/rustmesh](https://gitlab.com/dblaber/rustmesh) at `dev`: the CH341/SX1262/spidev transports, the radio bring-up layer, the simulated chip, the LoRa airtime math, both protocol codecs, and the `rmesh` and `rspike` binaries | **MIT OR Apache-2.0** ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)) |
+| **The libraries it builds on** — [https://gitlab.com/dblaber/rustmesh](https://gitlab.com/dblaber/rustmesh) at `v0.1.1`: the CH341/SX1262/spidev transports, the radio bring-up layer, the simulated chip, the LoRa airtime math, both protocol codecs, and the `rmesh` and `rspike` binaries | **MIT OR Apache-2.0** ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)) |
 
 The line is drawn by provenance, not by tidiness. The relay and rebroadcast
 policy in the daemon — a frame's eligibility to be repeated, the device-role
@@ -575,7 +575,7 @@ their source for behaviour rather than taking their code.
 [`docs/third-party-licenses.md`](docs/third-party-licenses.md) states exactly
 which numbers were read off a GPL project's generated headers and which crate
 each rule ended up in, so you can judge it rather than trust it. The libraries
-carry their own record in [`NOTICE.md`](https://gitlab.com/dblaber/rustmesh/-/blob/dev/NOTICE.md)
+carry their own record in [`NOTICE.md`](https://gitlab.com/dblaber/rustmesh/-/blob/v0.1.1/NOTICE.md)
 in that repository.
 
 That file is also the notice: each reference's licence, what came out of it, the
