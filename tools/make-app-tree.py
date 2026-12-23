@@ -181,10 +181,18 @@ def tokens(args) -> dict:
     """
     return {
         "{{LIBS_URL}}": args.git,
-        # What a reader-facing "pinned to `…`" names: the branch on a
-        # feature-branch tree, the tag otherwise. A blob link built from it
-        # (README-license's NOTICE.md) resolves against a branch name too.
+        # What a "pinned to `…`" names: the branch on a
+        # feature-branch tree, the tag otherwise. Reader-facing
+        # references that are not the pin (README-license's license
+        # table and NOTICE link) use `{{LIBS_DEFAULT_BRANCH}}` instead.
         "{{LIBS_TAG}}": args.branch or args.tag,
+        # Reader-facing references that are not the pin — the license
+        # table and the NOTICE link in README-license — always name the
+        # default branch. A feature-branch tree would otherwise bake an
+        # ephemeral branch name into a durable document (and a `dev`-tag
+        # tree a floating pin), while the actual pin stays where it
+        # belongs: the manifest, the Dockerfiles and README-workspace.
+        "{{LIBS_DEFAULT_BRANCH}}": "main",
         "{{LIBS_RELEASE_TAG}}": args.release_tag,
         "{{APP_URL}}": APP_URL,
         "{{APP_REGISTRY}}": APP_REGISTRY,

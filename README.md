@@ -551,7 +551,7 @@ Two licences, and this tree holds only one of them:
 | | Licence |
 | --- | --- |
 | **This repository** — the repeater daemon in `crates/rr-daemon` and the dashboard in `ui/` | **GPL-3.0-or-later** ([`LICENSE`](LICENSE)) |
-| **The libraries it builds on** — [https://gitlab.com/dblaber/rustmesh](https://gitlab.com/dblaber/rustmesh) at `mc-path-size`: the CH341/SX1262/spidev transports, the radio bring-up layer, the simulated chip, the LoRa airtime math, both protocol codecs, and the `rmesh` and `rspike` binaries | **MIT OR Apache-2.0** ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)) |
+| **The libraries it builds on** — [https://gitlab.com/dblaber/rustmesh](https://gitlab.com/dblaber/rustmesh) at `main`: the CH341/SX1262/spidev transports, the radio bring-up layer, the simulated chip, the LoRa airtime math, both protocol codecs, and the `rmesh` and `rspike` binaries | **MIT OR Apache-2.0** ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)) |
 
 The line is drawn by provenance, not by tidiness. The relay and rebroadcast
 policy in the daemon — a frame's eligibility to be repeated, the device-role
@@ -575,7 +575,7 @@ their source for behaviour rather than taking their code.
 [`docs/third-party-licenses.md`](docs/third-party-licenses.md) states exactly
 which numbers were read off a GPL project's generated headers and which crate
 each rule ended up in, so you can judge it rather than trust it. The libraries
-carry their own record in [`NOTICE.md`](https://gitlab.com/dblaber/rustmesh/-/blob/mc-path-size/NOTICE.md)
+carry their own record in [`NOTICE.md`](https://gitlab.com/dblaber/rustmesh/-/blob/main/NOTICE.md)
 in that repository.
 
 That file is also the notice: each reference's licence, what came out of it, the
