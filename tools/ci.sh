@@ -72,8 +72,7 @@ cargo fmt --all --check
 if ! command -v sh >/dev/null 2>&1 || [ ! -f tools/scan-clean.sh ]; then
     echo "FAIL: tools/scan-clean.sh is missing, so this tree's CI would skip the" >&2
     echo "      check that its own published documentation tells a reader to run." >&2
-    echo "      `tools/make-libs-tree.py` copies it; a hand-assembled tree that" >&2
-    echo "      dropped it is a tree that stopped being checked." >&2
+    echo "      a tree that dropped it is a tree that stopped being checked." >&2
     exit 1
 fi
 say "sh tools/scan-clean.sh --self-test"

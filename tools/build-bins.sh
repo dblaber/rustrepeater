@@ -72,9 +72,8 @@ if [ -d crates/rustmesh-cli ]; then
 else
     : "${LIBS_URL:?rustmesh-cli is not a member of this workspace: pass --build-arg \
 LIBS_URL=https://… , the same URL the root Cargo.toml names}"
-    # The pin is a tag on a `main` or release tree and a branch on a
-    # feature-branch tree (tools/sync-branch.sh generates the latter); exactly
-    # one of the two is set, and it is the pin the root Cargo.toml names.
+    # The pin is a tag (a release tree) or a branch (`main` between releases);
+    # exactly one of the two is set, and it is the pin the root Cargo.toml names.
     if [ -n "${LIBS_BRANCH:-}" ]; then
         PIN="--branch $LIBS_BRANCH"
         echo "installing rmesh from $LIBS_URL @ branch $LIBS_BRANCH"

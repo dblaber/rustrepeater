@@ -407,8 +407,8 @@ publishes `ghcr.io/dblaber/rustrepeater` as a multi-arch manifest list — amd64
 arm64 and riscv64 — under four tags: `master` (the rolling build of `main`,
 published within minutes of every push), `latest` (the newest **release**, moved
 only when a release is certified), `v<version>` (an immutable release) and
-`dev-<branch>` (a feature branch published on purpose by
-`tools/sync-branch.sh`).
+`dev-<branch>` (a feature branch published on purpose, pushed as its own
+branch on GitLab).
 **On an SBC, pulling is the recommended path**: a native build on a
 2 GB-class Pi is slow enough to be painful, and CI publishes within minutes, so
 `docker pull ghcr.io/dblaber/rustrepeater:master` (resolving to the image for

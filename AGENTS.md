@@ -4327,30 +4327,24 @@ are the `radio-settings.json` in an `openhop_repeater` checkout.
   `gitlab` (SSH, the primary — `git@gitlab.com:dblaber/rustrepeater.git`)
   and `github` (https, authenticated via `gh auth setup-git`), both
   `dblaber/rustrepeater`; a feature branch's review is a merge request on
-  gitlab.com, cut from the generated tree with the same
-  generate→gate→push recipe `docs/publishing.md` documents. Note
-  `tools/sync-branch.sh` reads `origin/BRANCH`, so with no remote named
-  `origin` it refuses — do the recipe by hand, or keep an `origin` that
-  holds the dev branch.
-- **Releases are cut only by `tools/release.sh X.Y.Z`, and only under the
-  operator's certification** — it prints its plan and asks before touching a
-  ref; never tag a release by hand or from a script. `:latest` on ghcr is a
-  release tag and nothing else populates it; `:master` is the rolling dev
-  build (every push to main). A feature branch goes public only through
-  `tools/sync-branch.sh BRANCH` (generated trees, `dev-<branch>` images,
-  `--prune` when the merge lands). The tag vocabulary (`dev` / `vX.Y.Z`)
-  lives in `tools/puburl.py`; the full recipe is `docs/publishing.md`
-  (*Releasing*, *Feature branches in public*).
-- **After `main` lands, run `sh tools/sync-public.sh`** — the
-  operator asked for the published gitlab.com pair to follow every push. The
-  script regenerates both trees from `main`, gates each clone (`scan-clean` +
-  `ci.sh`) and pushes them as fast-forward commits on the published history
-  (never `--mirror`/`--all`, never force to `main`; a moved library tree moves
-  `v0.1.0` and the app tree regenerates after it, because its lock pins the
-  tag's commit). A systemd user timer (`rr-public-sync.timer`, every 30 min) is
-  the backstop for pushes made outside a session; the script is idempotent, a
-  no-op when `main` has not moved, and its state lives outside the tree. See
-  `docs/publishing.md` § *The same recipe, automated*.
+  gitlab.com, pushed directly from its own checkout.
+- **GitLab is the golden source; GitHub mirrors it (2026-12-23).** Both
+  repositories are real working checkouts — `~/Projects/rustmesh` and
+  `~/Projects/rustrepeater-gitlab` — edited and pushed directly. There is no
+  generator and no dev workspace above them: the former
+  `tools/make-{libs,app}-tree.py`, `tools/sync-{public,branch}.sh` and
+  `tools/release.sh` are retired. Work happens on branches of the two repos;
+  a merge request on gitlab.com is the review, and the GitHub mirror (push
+  mirroring from GitLab) follows on its own — never push to GitHub directly.
+- **Releases are cut by hand on GitLab, under the operator's certification**:
+  bump `[workspace.package] version` (and `ui/package.json` for the daemon),
+  re-pin the daemon's library dependencies from `main` to the new `vX.Y.Z`
+  tag, write `docs/releases/vX.Y.Z.md`, push, then tag both repos
+  (lightweight tags) and push the tags. The GitLab tag pipeline creates the
+  GitLab release page from the notes file; the GitHub release page is created
+  with `gh api` from the same file once the mirror carries the tag. `:latest`
+  on ghcr is a release tag and nothing else populates it; `:master` is the
+  rolling dev build (every push to main). Full recipe: `docs/publishing.md`.
 - **After every verified featureset, restart the bench daemon so the operator
   sees the change**: kill every running `rustrepeater`/`rr-daemon` instance
   (`pkill -f rustrepeater`), rebuild release (`cargo build --release -p

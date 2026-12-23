@@ -111,11 +111,9 @@ RUN curl -fsSL -o /tmp/zig.tar.xz \
 
 WORKDIR /src
 
-# Same two build args as the sibling Dockerfile, same reason: the published
-# application tree fills them from the same values the root Cargo.toml
-# resolves the `rustmesh-*` crates from (tools/make-app-tree.py writes them),
-# and tools/build-bins.sh reads them for its `cargo install --git` branch.
-# They stay empty in the development workspace.
+# Same two build args as the sibling Dockerfile, same reason: they carry the
+# URL and pin the root Cargo.toml resolves the `rustmesh-*` crates from, and
+# tools/build-bins.sh reads them for its `cargo install --git` branch.
 ARG LIBS_URL=https://gitlab.com/dblaber/rustmesh
 ARG LIBS_TAG=v0.2.0
 ARG LIBS_BRANCH=
