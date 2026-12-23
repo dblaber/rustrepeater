@@ -1,11 +1,11 @@
 /* The clickable build line and its About dialog. The dialog borrows the
    packet viewer's `pv-` modal shell; every class here is `ba-` or a reset of
    the shared `.version` text, because single-word classes are global.
-   Specificity is scoped to the two feet (`.sidebar-foot`, `.sheet-foot`) so
-   this button's box wins over styles.css's `.sidebar-foot .version` text
-   rule regardless of import order. */
+   Specificity is scoped to the two surfaces that carry it (the desk session
+   bar, the phone's sheet foot) so this button's box wins over styles.css's
+   `.version` text rule regardless of import order. */
 
-.sidebar-foot .version.build-version,
+.session-bar .version.build-version,
 .sheet-foot .version.build-version {
   display: flex;
   align-items: center;
@@ -25,11 +25,18 @@
   transition: filter 160ms ease-out;
 }
 
-.sidebar-foot .version.build-version:hover,
+.session-bar .version.build-version:hover,
 .sheet-foot .version.build-version:hover {
   color: var(--muted);
   border-color: var(--border-strong);
   filter: brightness(1.15);
+}
+
+/* The sheet's foot is a stack of full-width rows, so its chip fills the column;
+   the session bar is a row, where the same `width: 100%` would push every other
+   control out of the line. */
+.session-bar .version.build-version {
+  width: auto;
 }
 
 .version.build-version:active {

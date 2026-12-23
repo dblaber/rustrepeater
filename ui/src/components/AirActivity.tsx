@@ -1,9 +1,7 @@
 import { useMemo } from "react";
 import { useEvents } from "../hooks/useEvents";
 import { useNow } from "../hooks/useNow";
-import { usePoll } from "../hooks/usePoll";
-import { useAuth } from "../context/AuthContext";
-import { getNoise } from "../api";
+import type { ConditionView } from "../api";
 import { NoiseBrief } from "./NoisePanel";
 import { formatNumber, relative } from "../format";
 import { isOnAirKind, isRxKind, liveRows, tally } from "../live";
@@ -49,17 +47,18 @@ const LIT_S = 2;
  * is clock-derived from the event's own timestamp, so a skewed client clock can
  * dim a lamp but never invent a frame.
  */
-export function AirActivity() {
+/** The Overview's `/api/noise` poll, handed down rather than re-issued here, so
+ * one request feeds both this card and the brief below and the two cannot print
+ * different numbers for the same window. */
+export interface AirActivityNoise {
+  data: ConditionView | null;
+  loading: boolean;
+  error: Error | null;
+}
+
+export function AirActivity({ noise }: { noise: AirActivityNoise }) {
   const { status, events, liveFrom } = useEvents();
   const now = useNow();
-  const credential = useAuth().version();
-
-  // The compact floor/cadence lines are a second view of the same daemon, not a
-  // second feed: `GET /api/noise` is REST-polled here at the daemon's own default
-  // window because this card has no window control — the panel on /metrics is the
-  // one that changes what is asked. Slower than the 5 s counter poll on purpose:
-  // the rings hold one row a second, so asking more often cannot learn more.
-  const noise = usePoll(() => getNoise(), 10000, [credential]);
 
   /** Frames that arrived while we were listening. History is not traffic. */
   const live = useMemo(() => liveRows(events, liveFrom), [events, liveFrom]);
@@ -167,6 +166,9 @@ export function AirActivity() {
         </span>
       </div>
 
+      {/* The compact channel-condition lines. The full panel is on /metrics; this
+          is the same data, and the poll that feeds it belongs to the Overview, so
+          the channel-use card above and these lines are one read of one window. */}
       <NoiseBrief data={noise.data} loading={noise.loading} error={noise.error?.message ?? null} />
 
       <details className="inline-help air-help">

@@ -26,6 +26,8 @@ has to respect, and where it landed when it landed.
 | — | Audit Meshtastic + MeshCore protocol adherence against the official projects, with effort per gap | **audit done 2026-12-06; 28 of the 31 gaps landed (statuses 2026-12-09)** — [`protocol-adherence.md`](protocol-adherence.md), cited line-by-line to `references/firmware@f5842917a` and `references/meshcore@75b04ef06`. Both wire formats were already correct. Implemented since: the P0 size ceilings (gap 1, the one on-air correctness bug), the whole P1 relay-policy block (3, 6, 7, 8 — advert signature, forward gate, TRACE hash, RX validation) and the P2 small items (12, 14–20, 22, 25). Answered: gaps 29 and 26 (a MeshCore `DISCOVER_REQ` now draws a zero-hop reply; a `want_response` nodeinfo addressed to us draws a unicast signed `User`), both graded on a simulated board (`2cda9b9`, `55138c2`). Just before those, gap 13: the five MeshCore payload types that carried only a name now show their cleartext header on the snoop row (`mc_framing`) and in the viewer, framed rather than decoded (`7825a4d`, `3dc4d25`). Just before it, the two fidelity bugs, 27 and 28: a relayed Meshtastic trace leaves with our node id and measured SNR appended (`573c688`), and a MeshCore TRACE whose path names us is reforwarded with our level on it (`2d3ce7a`) instead of dying at the flood-only gate — 27 also fixed the `snr_towards`/`snr_back` decode, which read packed `int32` as `fixed32` and so dropped every SNR a real trace carried. Before them, gap 12: a MeshCore unicast names its destination and sender hash bytes in the snoop row, the log line and the viewer. **Where it landed, with the estimates the operator asked for:** **the list is down to two.** AEAD/CCM channels (10, the one adding a *new decode capability*) and MeshCore transport scoping (11) followed 26 and 29. Still open, and honestly not built: the ACK half (24) — a unicast DM to us draws no `Routing{error_reason: NONE}` back — and 23, the multipart-ACK dedup key (trivial, no operational effect). The request-reply family the operator asked about is **answered end to end** on both airframes: a MeshCore `DISCOVER_REQ` draws a zero-hop reply (29), a `want_response` nodeinfo addressed to us draws a unicast signed `User` (26), and a Meshtastic traceroute addressed to us is answered with the request walked backwards (26's trace half).  **GUI coverage of the new settings (2026-12-08):** `use_aead` is a checkbox in `/channels` `Set key…` (Meshtastic only, rides `set`; an absent flag leaves the file’s line alone rather than writing `false` over it), and `transport_codes` is shown read-only on the config page with an empty array rendered `[]`, never absent. Nothing else from the audit needs config: gaps 24/26/29 are responder behaviour with no table to fill. **(2026-12-21: gap 24 landed behind `[relay] unicast_ack`, so the list is down to 23 — the row below this one.)** |
 | — | "Pings are only supposed to be 0 hops; tracepaths can be multiple" — make it behave like stock firmware for a ping and a tracepath, and give the UI a button for a 0-hop broadcast (2026-12-21) | **done offline, on-air witness owed the same way as 26 and 32** — four things. (1) **`Send 0-Hop Advert`** on `/identities` (`POST /api/advert {"protocol":"meshcore","local":true}`): the `ROUTE_DIRECT` advert with `path_len = 0` that makes a nearby app store a `Direct` contact and so a path it can trace. **On demand only, and that is a firmware fact, not a shortcut** — the 2-minute default exists only on a factory-fresh node (`CommonCLI.cpp:160-164` disables the timer whenever `interval * 2 < 60`), so a scheduled version would be airtime stock firmware does not spend. It draws from the same monotonic `last_ts` and never moves the flood schedule. (2) **Meshtastic ACK/NAK (gap 24) behind `[relay] unicast_ack`, default off** — firmware's three `ReliableRouter::sniffReceived` arms; the answer is `crypto::data_reply`, and only `Suppressed`/`NotArmed` claim a request (firmware's `ignoreRequest`). (3) **A MeshCore trace that ends here is recorded, not answered**: a repeater's `onTraceRecv` is an empty virtual and the originator expects nothing back, so no reply frame was invented; `mc trace ends here (slot …)` plus the snoop `preview` are what a headless repeater owes. (4) **Two more places that read a TRACE's header path as relay stamps** — `McFraming::Trace` and the packet viewer (which named nodes that were never on the path) — corrected to one shared predicate, `Frame::trace_hops()`. Also answered from firmware why every app ping timed out: **a flooded ANON_REQ is ignored by every node**, stock included (`isRouteDirect`), and a contact's path comes from our **advert** — which is what (1) delivers. Graded: `tools/ci.sh` green, 1021 workspace tests, five new tests, each behaviour **verified to fail with the feature disabled**. |
 ap, not three (26, ~4 h), MeshCore `PATH`/`REQ` (29). Nothing started there; the operator has the table and has not picked a slice |
+| — | "Are we calculating chutil the same way Meshtastic does? … Chutil should show on overview page as well" (2026-12-23) | **answered and done** — **not the same arithmetic**, and now a comparable one: firmware sums the last 6×10 s of TX + parsed-RX + failed-RX **airtime** and divides by a fixed 60 s (`airtime.cpp:185-197`), while this daemon divided occupied airtime by the time it **watched**. `GET /api/noise`'s `usage` now also answers `tx_ms`, `channel_util_pct`, `tx_util_pct` and `lower_bound` (and `/api/metrics` per minute), one sum under **both** scan bases so a CAD run and a dwell run agree, and always a **floor**. The Overview prints the busiest air's figure as its own card. `busy_pct` stays the separate question (watched fraction / CAD probe rate), `airUtilTX` is Meshtastic's TX-only metric over our window rather than its hour, and MeshCore has no firmware equivalent at all — all three are said where they are printed |
+| — | "The left is quite crowded, can we move some things elsewhere? … theme switcher … install button and logout button … make this still work ok on standard resolutions less than my own" (2026-12-23) | done — see *The shell gives its foot back* below |
 | — | "Add a way to configure advert thresholds … defaults 1 every twelve hours. Position … one every 12 hours" (2026-12-09) | **done and verified on air 2026-12-09** — three things. (1) `BROADCAST_DEFAULT_INTERVAL_S` = **43200 s (12 h)** is now the `interval_s` default for `[mc_advertise]`, `[nodeinfo]` **and** `[position]`, replacing three numbers no operator chose (advert 7200, nodeinfo 14 400, position 3600); a file's own value still outranks it, so the bench's explicit `interval_s = 7200` is untouched. The floors are unchanged and per table (advert 60 s, nodeinfo 3600 s, and firmware's 21 960 s stationary-position **raise** for `[position]`, which lifts rather than refuses), ceiling `MAX_INTERVAL_S` 30 d. (2) The range is **served**, not copied: `GET /api/config/effective` answers `interval_min_s` / `interval_max_s` / `interval_default_s` per table from the same constants the routes validate against, and `[position]` adds `interval_floor_s` (21 960) beside `effective_interval_s` — its `interval_min_s` is **1** on purpose, because the write is legal and the air raises it. (3) `effective` grew `mc_advertise_file` / `nodeinfo_file` / `position_file` — the file's half, which is the editor's subject, because every identity write is a file write and an editor that re-read the armed table shows the operator no change at all (`channels_file`/`mqtt_file` already worked this way; the identity tables had not). Measured on air: `[mc_advertise] interval_s = 60` put adverts at `t=0.000 s` and `t=60.002 s` with `ts` 60 apart and `mode=0x20 irq=0x0001` on both; `[nodeinfo] interval_s = 3600` sent at t=28 s; `[position] interval_s = 60` armed and announced as `every 21960 s` and still transmitted at t=0.106 s. Plus **`POST /api/config/password`** — the dashboard can now set its own credential (see the auth round in AGENTS.md and *Changing the admin password* in `docs/web-api.md`) |
 
 | — | "This whole asking user to restart thing is awkward … make the apply button just change it to begin with" (2026-12-13) | **done, graded live 2026-12-13** — a config write now **applies itself**: every config route writes the file *and* parks the run's own cooperative reload (the same request `POST /api/restart` parks), so the loop flushes `[state]`, publishes the MQTT good-bye, and `exec`s its own argv in the same PID armed from the new file. `"restart": false` stages a write for a script doing several at once; `restarting` says whether *this* write parked one; `GET /api/status` grew `config: {path, pending}` so the pending state is visible from any page (`RunControls` shows **Restart to apply**). A `[[radios]]` fabric stages rather than reloading — one process owns every board. No-op wording is one pair everywhere: **`Config updated` / `No changes`**. Graded: 667 `rr-daemon` tests, a live sim run whose armed plan moved `sf 11 → 10` with the PID unchanged, and a new `tools/mqtt-smoke/run.sh` phase. See *Write, and it applies itself* below |
@@ -718,9 +720,13 @@ of them packet RSSI:
    computes both for either airframe from its own scan loop. `/api/noise`'s
    `usage` gained `tx_ms`, `channel_util_pct`, `tx_util_pct` and
    `lower_bound`; `/api/metrics`'s per-slot rows carry the same values per
-   minute, and the overview/sidebar plus `NoisePanel` label them. Under a dwell
-   plan the value is a lower bound (the slot is not listening during other
-   slots' windows); under CAD it is the probe hit rate, not an airtime sum.
+   minute, the Overview prints the busiest air's figure as its own card, and
+   `NoisePanel` labels them. The sum is **the same arithmetic under both scan
+   bases**, so the number is comparable across them, and it is a **lower bound**
+   under both: a dwell slot is not listening during the other slots' windows, and
+   a CAD plan is not always listening at all — `lower_bound` says which. What the
+   CAD probes measured stays in `busy_pct` / `cad_probes` / `cad_busy`, which is a
+   different question ("how often was something transmitting when we looked").
 
 `SlotSignal`'s existing RSSI/SNR min/max + histogram stays where it is: that is
 per-*frame* signal, a different thing, and the page labels them apart.
@@ -2197,3 +2203,143 @@ the contacts from the current ids, force an advert ("Send Broadcast Now" — the
 armed cadence is ~47 h), then ping (the first may flood: firmware answers an
 ANON only when direct-routed, `simple_repeater/MyMesh.cpp:584-590`) and trace
 `!698b5bcb`.
+
+## Is chutil Meshtastic's? Plus the Overview's channel-use card and a rail that fits a laptop — 2026-12-23 (operator asks: "are we calculating chutil same way that meshtastic does? Please check meshtastic firmware"; "Chutil should show on overpage as well"; "The left is quite crowded, can we move some things elseware? … trying to make this still work ok on standard resolutions less than my own")
+
+**The answer to the first question is no — it was not, and now it is where the
+difference was ours to close.** Firmware's figure is `AirTime::channelUtilizationPercent()`
+(`fw:src/airtime.cpp`): the airtime of the last **six 10 s buckets** divided by a
+**fixed 60 000 ms**, where the numerator counts TX *and* every received airtime —
+`processAirtime(isTx=false, …)` is called for a well-formed RX **and** for a
+CRC-failed or unparseable one (`RadioLibInterface.cpp`'s `RX_ERROR_HEADER` /
+`RX_ALL_LOG` arms). The buckets advance lazily in `syncNow()`, so a minute's
+denominator is always the full minute. Ours divided *occupied* ms by *watched* ms
+(a CAD run's watched window is the whole period, a dwell run's the RX dwells), and
+the scan loop recorded **no TX airtime at all** in that window — the TX half of
+the number did not exist. Firmware has two more figures that are not this one: a
+~21-minute **EMA** (`airtime_channel_window_ch1`) and a **TX-only** hourly
+`utilizationTXPercent()`.
+
+What landed, in that order:
+- `e22a2ea` — the scan loop records TX airtime beside heard-frame airtime;
+  `/api/noise`'s usage block answers `tx_ms`, **`channel_util_pct`** (firmware's
+  `occupied + tx` numerator, CRC-failed air included, over **the window the request
+  asked for** — firmware's own denominator is a fixed 60 000 ms), **`tx_util_pct`**
+  (firmware's TX-only figure, ours over a minute rather than an hour) and
+  **`lower_bound`**; `/api/metrics` carries both per minute. That per-minute
+  denominator is 60 000 even for the partial minute a running window holds, which is
+  what makes that minute's figure a floor — said in the field, the docs and the card.
+- **The CAD arm was wrong, and it was ours to fix rather than document around.**
+  It returned the *probe fraction* (`probes_ms/window`) as
+  `busy_pct` **and** `channel_util_pct`, so a CAD plan reported *how often we looked*
+  as *how busy the air was*, and the airtime sum the dwell arm used (`note_frame` on
+  each heard frame, `note_tx` on each burst) played no part in it. `usage_row` and
+  `CondMinute::minute` now share one rule — **the utilization is the airtime sum
+  under both scan bases**, so a CAD row and a dwell row mean the same thing. The
+  probe fraction stays where it belongs, in `busy_pct`: a CAD visit is a *try*, and
+  folding its cost into channel use would inflate the duty estimate every caller
+  already warns about. Both CAD arms answer `lower_bound: true` by rule: a probe
+  cycle samples the air, so a frame that starts between two visits is missed however
+  completely the probes were counted — the watched share is not what makes it a floor.
+  Two tests pin the split (`cad_utilization_keeps_the_airtime_and_the_probe_fraction_apart`:
+  busy 50 % against channel use 1 % on the same 20 s window; and a `noise_api`
+  route test). Every place that claimed the CAD figure *was* the probe rate was
+  corrected on the same pass: `openapi.rs`, `metrics_api.rs`, `api.ts`,
+  `NoisePanel.tsx`, `docs/web-api.md`, `docs/INTEGRATE-noise.md`.
+
+**The Overview card.** A second `/api/noise?window_s=60` poll (10 s, the same
+cadence the card's other reads keep) feeds `busiestAir()` and one `StatCard`:
+**the busiest slot's** `channel_util_pct`, its name and the caveat beside it. The
+busiest, not a plan-wide sum, because a slot is a different air — a plan that
+visits three of them is not listening to three channels at once, and a sum would
+describe a receiver this daemon is not. A slot with no figure is skipped, never
+read as 0 %. The figure is the **whole occupied air** (RX + CRC + TX), matching
+firmware's channel number and the `/metrics` chart's `use` line, not `busy + tx`,
+which would double-count a dwell plan's RX. A lower-bound figure prints as
+`≥ 1.3 %`: the `≥` is the only way a floor reads as a floor on a card with no
+sentence, and the em-dash rule still holds when the daemon answers nothing. The
+poll lives in `Dashboard` rather than inside `AirActivity` so the card and the
+noise brief are **one read of one window** — `AirActivity` now takes the rows as a
+prop, and the two surfaces on one page cannot describe two different windows.
+
+**The rail gives its foot back.** The four session rows (`Theme`, `Install app`,
+`Logout`, the build line) moved into a new **session bar** — a sticky row at the
+top of `<main>`, right-aligned, above every page: `live` · **Theme** Auto/Dark/Light ·
+**Install** · **Logout** · the build chip (hidden ≤1120 px). It is a session bar,
+not a page header: the page head keeps owning the page's title and its controls,
+which is why it sits *outside* `.main-inner` and the existing 62 px sticky
+`.page-sticky` still pins under it. What is left in the rail is the run — brand,
+nav, the mode control, the six counters — which is the rule the sidebar has been
+held to since the last slimming, now carried to its end: a rail with a theme
+picker in it is an app's chrome, and the operator's phone shape already had the
+answer (the More sheet carries theme, Install, Logout, restart and stop). The bar
+is **not rendered at the phone breakpoint**: a phone already gets the 54 px header
+row and the More sheet, and a second copy would be two places to look. `Install`
+answers only what a row can say — it renders when the browser offered a prompt and
+otherwise says nothing, because the Safari/`http` explanation needs room to be
+read and that room is the sheet. The build chip's click still opens **About this
+build**, so no surface lost a feature.
+
+Measured over CDP on a `backend = "sim"` run at 1440×900, 1366×768, 1280×720 and
+1024×768: no horizontal overflow anywhere; the bar's own box is **69 px at 900 px
+of height and 61 px at ≤800 px** (the density rule moves its own padding, never a
+control), its inner row 52 px, and every clickable thing inside it exactly **44 px**
+— the only shorter child is the `live` dot, which is a readout. `position: sticky`
+with `top: 0` is verified by scrolling the page 1200 px: the bar stays at `y: 0`
+with the page head gone past it. The rail's own fit, measured as its `scrollHeight`
+and the bottom of its last block against the viewport: at **1440×900** nothing is
+clipped (900 against 900, run card ending at 743 px, the live strip shown); at
+**1366×768** and **1280×720** the short-height rule matches, so the strip is hidden
+there too. At 1280×720 the shipped rail measures **720 against a 720 viewport —
+overflow 0**, blocks summing to 687 px, the run card's bottom edge at **711 px**.
+Reverting only the four padding/gap overrides puts it back to **753 px — 33 px of
+overflow**, which is what the rule in `styles.css` takes back, chrome only; showing
+the strip as well measures 879 px, so the strip's 114 px is the other half. What the
+round did *not* do is shrink a control to buy room: every nav link and both run
+buttons measure **44 px** at all three sizes. `live`, `Theme`, `Install` and `Logout`
+are shown at every desk width and the version chip is the one item dropped under
+1120 px; and no `.sidebar-foot` survives in the DOM or in a stylesheet. The live
+figures came from **three rigs**, not a stub, each a different
+honest answer at `/api/noise?window_s=60` read at one instant after four sends on
+`LongFast` in each window: a **two-slot dwell** plan answered `longfast chutil 4.98,
+tx_ms 2988, listened_ms 41 158, lower_bound true`, because ~31 % of the window
+belonged to the other slot; the **same plan with `[relay] scan = "cad"`** answered
+`chutil 4.98, tx_ms 2988, lower_bound true` as well — the airtime sum, not the probe
+fraction, which stayed `busy_pct 0.0` over `115 141` probes because that is what
+those probes found — while its `listened_ms` read tens of milliseconds rather than a
+span: the CAD arm does credit each visit's tick, but at `speed = 20` one visit is
+under a millisecond and the credit is whole ms. (CAD's floor marker is set by rule,
+not read from that field.) A **one-slot** plan with
+`rx_timeout_s = 0` — a radio that never left its air — answered
+`chutil 4.98, lower_bound false, listened_ms 60 452`.
+
+**The floor marker had to be made rare, or it meant nothing.** The first version
+called a dwell row a floor whenever `watched + tx < window`, and on a real run
+that was **always**: the condition store is bucketed per daemon second and a loop
+tick longer than `WATCH_TICK_MAX` (250 ms) is dropped rather than truncated, so the
+single-slot rig reported 119 620 of 120 000 ms and was still marked a floor.
+`USAGE_EDGE_SLACK_MS` (1 000 ms — one bucket) is the tolerance: a gap larger than
+that is another slot's turn or an unattributable tick, and a smaller one is the
+window's own edge. That is what makes the plain-number case exist at all. A CAD row
+is a floor by rule and ignores the tolerance: a probe cycle samples the air, so its
+RX term is a floor whatever the accounting says.
+
+**A one-slot plan must not be told about a scan cycle it does not run.** Once the
+slack made single-slot runs answer `lb false`, their *caveats* were still the
+multi-slot sentences — "a time-sliced scan … a packet that starts while another
+slot is being listened to", "this plan switches between slots" — on a file with one
+slot. `ChannelCondition::view_plan` therefore takes `shared`, whether the **plan**
+visits more than one air, and `Shared::condition_view` passes `slots.len() > 1`: it
+cannot be inferred from the ring, because a one-slot plan and a radio whose adapter
+went quiet both simply fail to accumulate time. A one-slot run now reads *this slot
+is the plan's only air, so nothing was ceded to another slot* and, in the cadence
+block, *this slot is the plan's only air: it was receiving for 100 % of the window*.
+Pinned by `a_single_slot_plan_does_not_blame_a_scan_cycle_it_does_not_run`.
+
+**Not claimed.** The lower-bound form is proven on `scan = "cad"` and dwell **sim**
+runs — a CAD plan's RX half still has no on-air witness, because in the sim one node
+cannot hear its own transmissions, so `occupied_ms` stays 0 and only the TX term
+moves the number (the arithmetic itself is graded by the unit tests, not by this
+rig). fadeface runs CAD, so its card is that witness once it has the image:
+`channel_util_pct` is absent from an older daemon, in which case the Overview card
+says `—`, because an unmeasured value is never 0 %.

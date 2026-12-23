@@ -4,8 +4,8 @@ import { installPrompt, useInstall } from "../pwa";
 import type { AuthApi } from "../authStore";
 
 /**
- * `Install app` for the two places the shell can offer it: the desktop sidebar's
- * foot (`foot`) and the phone's More sheet (`sheet`).
+ * `Install app` for the two places the shell can offer it: the desk session
+ * bar (`bar`) and the phone's More sheet (`sheet`).
  *
  * The browser owns the decision, so this renders only what it can back up. Three
  * states have to be *said*, not designed around, because a button that is absent
@@ -17,22 +17,26 @@ import type { AuthApi } from "../authStore";
  *    Add to Dock), and a page served on plain `http` from a LAN is not a secure
  *    context, so no browser will accept a worker there however complete the
  *    manifest is. The sheet names the one that applies.
+ *
+ * The bar only ever carries the first state: it is one line of chrome, and the
+ * sentences that explain why there is no button belong to the sheet, where there
+ * is room to read them.
  */
-export function InstallApp({ variant }: { variant: "foot" | "sheet" }) {
+export function InstallApp({ variant }: { variant: "bar" | "sheet" }) {
   const { installable, installed, manual } = useInstall();
 
-  if (variant === "foot") {
-    // The foot shows the control exactly when pressing it does something.
+  if (variant === "bar") {
+    // The bar shows the control exactly when pressing it does something.
     if (!installable || installed) return null;
     return (
       <button
         type="button"
         className="btn sm ghost install-btn"
-        title="Opens in a standalone window"
+        title="Install rustrepeater: opens in a standalone window"
         onClick={() => void installPrompt()}
       >
         <Download size={13} />
-        Install rustrepeater
+        Install
       </button>
     );
   }
@@ -97,7 +101,6 @@ export function Logout({ auth }: { auth: AuthApi }) {
     <button
       type="button"
       className="btn sm ghost"
-      style={{ justifyContent: "flex-start" }}
       title="Forget the password saved in this browser"
       onClick={() => auth.forget()}
     >

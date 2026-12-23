@@ -1,0 +1,72 @@
+/* The desk session bar: the browser's own facts, on the right.
+ *
+ * Theme, install, logout and the build line are facts about *this window*, not
+ * about the run, and they used to be four stacked rows at the bottom of the
+ * left rail. On a 1366×768 laptop that stack is what pushed the nav and the run
+ * controls off the bottom of the screen, so it moved here: one sticky row over
+ * the page, right-aligned, and the rail keeps only what the run needs.
+ *
+ * The row is sticky rather than scrolling away because a theme switcher you can
+ * only reach at the top of a long feed is a theme switcher you do not use, and
+ * it is the same chrome treatment the phone's header row already has.
+ */
+
+.session-bar {
+  position: sticky;
+  top: 0;
+  z-index: 12;
+  display: flex;
+  min-height: 46px;
+  /* The gutters are `.main-inner`'s, so the cluster's right edge lines up with
+     every page head's rather than with the window's. */
+  padding: 8px 28px;
+  background: var(--chrome-bg);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border);
+}
+
+@media (min-width: 1361px) {
+  .session-bar { padding: 8px 36px; }
+}
+
+.session-inner {
+  width: 100%;
+  max-width: 1180px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  /* Two controls wrapping onto a second line is worse than one narrower build
+     chip, so the build line goes away first (see below). */
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+/* A short window has no room for a second line of chrome, and the build facts
+   are also on the Overview (its Build row opens the same dialog), so this is the
+   copy that steps aside first. */
+@media (max-width: 1120px) {
+  .session-bar .version {
+    display: none;
+  }
+}
+
+/* A laptop screen 768–800 px tall is the least vertical room any desktop reads
+   this page in, and this row is the only chrome on it. Its height is the theme
+   picker's 44 px cells plus the bar's own padding, so the padding is what gives
+   here — the 44 px target is a design rule of this dashboard, the gutters are
+   not. Measured: 69 px → 61 px at 1366×768. */
+@media (min-width: 761px) and (max-height: 800px) {
+  .session-bar {
+    padding: 4px 28px;
+  }
+}
+
+/* Below the desk breakpoint the phone's header row and More sheet own every one
+   of these controls, and two copies of a session fact is two chances to
+   disagree. */
+@media (max-width: 760px) {
+  .session-bar {
+    display: none;
+  }
+}
