@@ -619,6 +619,15 @@ pub struct SlotMinute {
     /// Fraction of that minute the air was busy, on the same basis as
     /// [`UsageRow::busy_pct`] (a lower bound under a dwell scan).
     pub busy_pct: Option<f64>,
+    /// Meshtastic-style window occupancy for the minute (received airtime plus
+    /// our own TX airtime / the minute), or the CAD probe fraction when
+    /// the plan probes. `null` when that minute was not measured.
+    pub channel_util_pct: Option<f64>,
+    /// Whether `channel_util_pct` is a floor. `null` when the value itself is
+    /// absent; `false` for a CAD probe fraction.
+    pub channel_util_lower_bound: Option<bool>,
+    /// This radio's own TX airtime / the minute, as a percentage.
+    pub tx_util_pct: Option<f64>,
     /// Minute sums of the slot's CAD false-alarm counters — the same three
     /// `/api/noise` reports over a window, bucketed per minute. **Deltas of
     /// counters** (the minute's share of a lifetime total), never gauges like
@@ -944,6 +953,12 @@ struct CondSec {
     watched_ms: u64,
     /// ms of air taken by frames heard in this second.
     busy_ms: u64,
+    /// ms of air this slot spent transmitting in this second — our own frames,
+    /// counted separately from `busy_ms` because Meshtastic's channel
+    /// utilization includes both. Kept per second so a rolling window can
+    /// answer "how much of the air did we occupy" without inventing a second
+    /// counter.
+    tx_ms: u64,
     frames: u32,
     cad_probes: u32,
     cad_busy: u32,
@@ -1056,6 +1071,22 @@ impl ChannelCondition {
         }
         let epoch = self.epoch();
         self.sec(epoch).watched_ms += ms;
+    }
+
+    /// One frame this slot put on air, with the airtime the duty budget
+    /// charged for it. The channel-condition rings count received and
+    /// transmitted airtime separately: the former answers "was the air busy?",
+    /// the pair answers "what fraction of the window was occupied?" — the
+    /// arithmetic behind Meshtastic's `channel_utilization`.
+    ///
+    /// Never invent a value from the transmitter being idle: a failed transmit
+    /// is not airtime, and the duty budget already declined to charge it.
+    pub fn note_tx(&mut self, airtime_ms: u64) {
+        if airtime_ms == 0 {
+            return;
+        }
+        let epoch = self.epoch();
+        self.sec(epoch).tx_ms += airtime_ms;
     }
 
     /// One CAD probe on this slot, and whether it found a preamble.
@@ -1351,18 +1382,28 @@ impl ChannelCondition {
     fn usage_row(&self, from: u64, window_s: u32, cad: bool) -> UsageRow {
         let rows: Vec<&CondSec> = self.secs.iter().filter(|s| s.epoch >= from).collect();
         let occupied_ms: u64 = rows.iter().map(|s| s.busy_ms).sum();
+        let tx_air_ms: u64 = rows.iter().map(|s| s.tx_ms).sum();
         let watched = self.watched_ms(from);
         let probes: u64 = rows.iter().map(|s| u64::from(s.cad_probes)).sum();
         let busy_probes: u64 = rows.iter().map(|s| u64::from(s.cad_busy)).sum();
         let false_hits: u64 = rows.iter().map(|s| u64::from(s.cad_false_hits)).sum();
         let false_pre: u64 = rows.iter().map(|s| u64::from(s.cad_false_pre)).sum();
         let late: u64 = rows.iter().map(|s| u64::from(s.cad_late)).sum();
+        let window_ms = u64::from(window_s) * 1000;
+        let tx_util_pct = (tx_air_ms > 0 || watched > 0)
+            .then(|| round2((tx_air_ms as f64 * 100.0 / window_ms as f64).min(100.0)));
 
         if cad && probes > 0 {
             return UsageRow {
                 basis: "cad",
                 busy_pct: Some(round2(busy_probes as f64 * 100.0 / probes as f64)),
                 occupied_ms,
+                tx_ms: tx_air_ms,
+                channel_util_pct: Some(round2(
+                    busy_probes as f64 * 100.0 / probes as f64,
+                )),
+                tx_util_pct,
+                lower_bound: false,
                 listened_ms: watched,
                 cad_probes: Some(probes),
                 cad_busy: Some(busy_probes),
@@ -1379,10 +1420,17 @@ impl ChannelCondition {
                              probes detected a preamble — how often something was transmitting \
                              when we looked. A preamble is not a completed packet"
                     ),
+                    "channel_util_pct is that same probe fraction; it samples the channel \
+                         rather than summing airtime, so a frame shorter than the probe cycle \
+                         can be missed. It is not Meshtastic's airtime denominator and is not \
+                         comparable to a device that reports one"
+                        .to_string(),
                     format!(
                         "occupied_ms ({occupied_ms} ms) is the transmit time of packets that \
                              completed in RX during the {window_s}s window — its own \
-                             measurement, not the probe fraction's numerator"
+                             measurement, not the probe fraction's numerator. tx_ms ({tx_air_ms} ms) \
+                             is this radio's own transmit airtime on the slot, and tx_util_pct is \
+                             that over the window"
                     ),
                     format!(
                         "false_pct is the false-detection fraction: {false_hits} of \
@@ -1394,6 +1442,15 @@ impl ChannelCondition {
                 ],
             };
         }
+        let accounted_ms = watched.saturating_add(tx_air_ms).min(window_ms);
+        let measured = watched > 0 || tx_air_ms > 0;
+        let lower_bound = measured && accounted_ms < window_ms;
+        let channel_util_pct = measured.then(|| {
+            round2(
+                ((occupied_ms.saturating_add(tx_air_ms)) as f64 * 100.0 / window_ms as f64)
+                    .min(100.0),
+            )
+        });
         let mut caveats = vec![
             "a time-sliced scan hears only a fraction of the traffic: busy_pct is a LOWER BOUND — a \
                  packet that starts while another slot is being listened to is never counted"
@@ -1403,7 +1460,18 @@ impl ChannelCondition {
                  {window_s}s window, not / the window itself",
                 watched
             ),
+            format!(
+                "channel_util_pct is (heard-frame airtime + this radio's TX airtime) / the \
+                 {window_s}s window — the same arithmetic Meshtastic reports as channel \
+                 utilization, per slot. tx_util_pct is only this radio's TX airtime / the window"
+            ),
         ];
+        if lower_bound {
+            caveats.push(format!(
+                "channel_util_pct is a LOWER BOUND: this slot was watched or transmitting \
+                     for {accounted_ms} of {window_ms} ms; time it spent on another slot is unseen"
+            ));
+        }
         if cad {
             caveats.push(
                 "no CAD probe has been counted for this slot in the window, so the CAD busy \
@@ -1421,6 +1489,10 @@ impl ChannelCondition {
                 None
             },
             occupied_ms,
+            tx_ms: tx_air_ms,
+            channel_util_pct,
+            tx_util_pct,
+            lower_bound,
             listened_ms: watched,
             cad_probes: None,
             cad_busy: None,
@@ -1479,6 +1551,7 @@ impl ChannelCondition {
             .collect();
         let watched: u64 = rows.iter().map(|s| s.watched_ms).sum();
         let occupied: u64 = rows.iter().map(|s| s.busy_ms).sum();
+        let tx_air: u64 = rows.iter().map(|s| s.tx_ms).sum();
         let probes: u64 = rows.iter().map(|s| u64::from(s.cad_probes)).sum();
         let busy_probes: u64 = rows.iter().map(|s| u64::from(s.cad_busy)).sum();
         let false_hits: u64 = rows.iter().map(|s| u64::from(s.cad_false_hits)).sum();
@@ -1495,6 +1568,30 @@ impl ChannelCondition {
         } else {
             None
         };
+        // The window occupancy chart follows Meshtastic's arithmetic: received
+        // airtime plus our own TX airtime over the minute. The denominator is
+        // the minute itself, not the seconds the ring happened to cover, so a
+        // partial minute is a lower bound rather than a percentage of fewer
+        // seconds dressed up as one.
+        let span_ms = 60_000u64;
+        let channel_util_pct = if probes > 0 {
+            Some(round2(busy_probes as f64 * 100.0 / probes as f64))
+        } else if span_ms > 0 && (watched > 0 || tx_air > 0) {
+            Some(round2(
+                ((occupied.saturating_add(tx_air)) as f64 * 100.0 / span_ms as f64).min(100.0),
+            ))
+        } else {
+            None
+        };
+        let channel_util_lower_bound = if probes > 0 {
+            Some(false)
+        } else if span_ms > 0 && (watched > 0 || tx_air > 0) {
+            Some(watched.saturating_add(tx_air).min(span_ms) < span_ms)
+        } else {
+            None
+        };
+        let tx_util_pct = (span_ms > 0 && (tx_air > 0 || watched > 0))
+            .then(|| round2((tx_air as f64 * 100.0 / span_ms as f64).min(100.0)));
         // The false-alarm counters are sums over the minute's rows, and they are
         // answered only when the minute holds a CAD observation: a dwell run
         // never notes one (so the column stays `null`, which is "the daemon does
@@ -1514,6 +1611,9 @@ impl ChannelCondition {
                 Some(u64::from(median(&gaps)))
             },
             busy_pct,
+            channel_util_pct,
+            channel_util_lower_bound,
+            tx_util_pct,
             cad_false_hits: cad_seen.then_some(false_hits),
             cad_false_pre: cad_seen.then_some(false_pre),
             cad_late: cad_seen.then_some(late),
@@ -1527,6 +1627,16 @@ pub struct CondMinute {
     pub noise_dbm: Option<i16>,
     pub median_gap_ms: Option<u64>,
     pub busy_pct: Option<f64>,
+    /// Meshtastic-style window occupancy for the minute: received airtime plus
+    /// our own TX airtime over the minute. `None` means the
+    /// minute was not measured, never 0 %; a dwell minute can be a lower bound.
+    pub channel_util_pct: Option<f64>,
+    /// Whether [`Self::channel_util_pct`] is a floor (the slot watched or
+    /// transmitted for less than the minute). `None` when no value was
+    /// measured; `Some(false)` for a CAD probe fraction.
+    pub channel_util_lower_bound: Option<bool>,
+    /// This radio's own TX airtime / the minute, as a percentage.
+    pub tx_util_pct: Option<f64>,
     /// Minute **sums** of the per-second CAD rows: detections whose probe
     /// window closed with no header, the subset with the preamble bit latched,
     /// and CAD commands that never answered. These are deltas of counters — the
@@ -1628,7 +1738,8 @@ pub struct CadenceRow {
     pub caveats: Vec<String>,
 }
 
-/// How much of the watched time the air was busy.
+/// How much of the watched time the air was busy, and the Meshtastic-style
+/// window occupancy that includes this radio's own TX.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct UsageRow {
     pub basis: &'static str,
@@ -1639,6 +1750,24 @@ pub struct UsageRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub busy_pct: Option<f64>,
     pub occupied_ms: u64,
+    /// This radio's own transmit airtime on this slot in the window.
+    pub tx_ms: u64,
+    /// Meshtastic-style channel occupancy for the window:
+    /// `(heard-frame airtime + our TX airtime) / window`, as a percentage. Under
+    /// a dwell plan it is a **lower bound** when [`Self::lower_bound`] is true;
+    /// under a CAD basis it is the probe hit rate instead of an airtime sum, as
+    /// the caveats say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_util_pct: Option<f64>,
+    /// This radio's own TX airtime / the window, as a percentage. Meshtastic's
+    /// `air_util_tx` is the same arithmetic over one hour; this follows the
+    /// requested window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_util_pct: Option<f64>,
+    /// True when [`Self::channel_util_pct`] is a floor because the slot was not
+    /// watched for the whole window. False for a CAD probe estimate, which
+    /// samples the window rather than summing airtime.
+    pub lower_bound: bool,
     pub listened_ms: u64,
     /// CAD mode only: a dwell scan issues no probes.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2710,6 +2839,9 @@ impl Shared {
                     s.noise_dbm = m.noise_dbm;
                     s.median_gap_ms = m.median_gap_ms;
                     s.busy_pct = m.busy_pct;
+                    s.channel_util_pct = m.channel_util_pct;
+                    s.channel_util_lower_bound = m.channel_util_lower_bound;
+                    s.tx_util_pct = m.tx_util_pct;
                     s.cad_false_hits = m.cad_false_hits;
                     s.cad_false_pre = m.cad_false_pre;
                     s.cad_late = m.cad_late;
@@ -3091,6 +3223,14 @@ impl Shared {
     pub fn note_watch(&self, slot: usize, ms: u64) {
         let mut rows = self.conditions.lock().unwrap_or_else(|p| p.into_inner());
         cond_row(&mut rows, slot).note_watch(ms);
+    }
+
+    /// One frame this slot put on air, for the channel-utilization numerator.
+    /// The duty budget already measured this airtime; this is the same value
+    /// asked a second way, not a second model.
+    pub fn note_tx(&self, slot: usize, airtime_ms: u64) {
+        let mut rows = self.conditions.lock().unwrap_or_else(|p| p.into_inner());
+        cond_row(&mut rows, slot).note_tx(airtime_ms);
     }
 
     /// One CAD probe on this slot, and whether it found a preamble.
@@ -4329,6 +4469,64 @@ mod tests {
         );
         assert!(m.cad_false_pre.is_none());
         assert!(m.cad_late.is_none());
+    }
+
+    #[test]
+    fn channel_utilization_counts_our_tx_beside_what_we_heard() {
+        // Meshtastic's `channel_utilization` is received + transmitted airtime
+        // over a wall-clock window. The ring already has the received half;
+        // this is the half that was missing. The two denominators stay apart
+        // on purpose: `busy_pct` is heard airtime / listened time (an
+        // occupancy estimate), while `channel_util_pct` is occupied airtime /
+        // the window Meshtastic would divide by.
+        let mut c = ChannelCondition::default();
+        c.note_watch(1_000);
+        c.note_frame(Stamp::now(), Some(-70), 100);
+        c.note_tx(200);
+
+        let v = c.view(unix_now(), 60, false, 250);
+        let u = &v.usage;
+        assert_eq!(u.busy_pct, Some(10.0), "100 ms heard / 1 000 ms watched");
+        assert_eq!(u.occupied_ms, 100);
+        assert_eq!(u.tx_ms, 200);
+        assert_eq!(
+            u.channel_util_pct,
+            Some(0.5),
+            "300 ms of airtime / the 60 s window"
+        );
+        assert_eq!(u.tx_util_pct, Some(0.33));
+        assert!(u.lower_bound, "only 1 s of the window watched");
+        let caveats = u.caveats.join(" | ");
+        assert!(caveats.contains("LOWER BOUND"), "{caveats}");
+        assert!(caveats.contains("Meshtastic"), "{caveats}");
+
+        // The minute uses the same 60 s denominator as the window; the one
+        // second the ring covers is therefore honestly a lower bound.
+        let m = c.minute(unix_now() / 60);
+        assert_eq!(m.channel_util_pct, Some(0.5));
+        assert_eq!(m.tx_util_pct, Some(0.33));
+        assert_eq!(
+            m.channel_util_lower_bound,
+            Some(true),
+            "one second of watched + transmitted time is not the whole minute"
+        );
+    }
+
+    #[test]
+    fn cad_utilization_is_the_probe_fraction_and_says_so() {
+        let mut c = ChannelCondition::default();
+        c.note_cad(false);
+        c.note_cad(true);
+        c.note_tx(200);
+        let v = c.view(unix_now(), 60, true, 250);
+        let u = &v.usage;
+        assert_eq!(u.channel_util_pct, Some(50.0));
+        assert_eq!(u.busy_pct, Some(50.0));
+        assert!(!u.lower_bound, "a probe rate is not a floor");
+        assert!(
+            u.caveats.join(" ").contains("not Meshtastic"),
+            "the CAD branch must not present the probe rate as an airtime sum"
+        );
     }
 
     #[test]

@@ -579,7 +579,7 @@ export function MetricsPage() {
 
       <div className="section-title">
         <h2>Channel conditions</h2>
-        <span className="hist-label">noise floor, frame gaps and channel use per slot</span>
+        <span className="hist-label">noise floor, frame gaps and channel utilization per slot</span>
         <span className="rule" />
         <div className="window-pick" role="group" aria-label="condition window">
           {NOISE_WINDOWS.map(([s, label]) => (

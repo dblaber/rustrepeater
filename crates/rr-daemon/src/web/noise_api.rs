@@ -295,6 +295,7 @@ mod tests {
         api.shared.note_frame(0, ago(12), Some(-65), 1_040);
         api.shared.note_frame(0, ago(0), None, 1_040);
         api.shared.note_watch(0, 60_000);
+        api.shared.note_tx(0, 1_000);
 
         let v = read(&api, "/api/noise?window_s=60").await;
         let c = &v["data"]["slots"][0]["cadence"];
@@ -328,9 +329,20 @@ mod tests {
         assert_eq!(u["occupied_ms"], 3_120);
         assert_eq!(u["listened_ms"], 60_000);
         assert_eq!(u["busy_pct"], 5.2);
+        assert_eq!(u["tx_ms"], 1_000);
+        assert_eq!(
+            u["channel_util_pct"], 6.87,
+            "received + transmitted airtime over the window"
+        );
+        assert_eq!(u["tx_util_pct"], 1.67, "our TX over the window");
+        assert_eq!(u["lower_bound"], false, "the whole window was watched");
         assert!(u.get("cad_probes").is_none());
         let uc = text(&u["caveats"]);
         assert!(uc.contains("LOWER BOUND"), "stated, not implied: {uc}");
+        assert!(
+            uc.contains("Meshtastic"),
+            "names the arithmetic it follows: {uc}"
+        );
     }
 
     #[tokio::test]
@@ -356,6 +368,11 @@ mod tests {
             u["busy_pct"], 10.0,
             "the fraction of probes that found a preamble"
         );
+        assert_eq!(
+            u["channel_util_pct"], 10.0,
+            "the channel-util view reuses the probe fraction under cad"
+        );
+        assert_eq!(u["lower_bound"], false, "a probe estimate is not a floor");
         assert_eq!(u["occupied_ms"], 760, "still reported, as its own number");
         let caveats = text(&u["caveats"]);
         assert!(caveats.contains("not a completed packet"), "{caveats}");

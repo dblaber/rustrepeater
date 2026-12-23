@@ -709,6 +709,19 @@ of them packet RSSI:
 3. **Channel usage** — how much of the recent window the air was busy: Σ heard
    frame airtime / window, plus the CAD busy fraction in CAD mode.
 
+   **Follow-up (2026-12-23): Meshtastic-style channel utilization.** The
+   operator asked whether `chutil`/`airUtilTX` can be reported. Meshtastic's
+   `channel_utilization` is a 60 s rolling airtime percentage: TX + parsed RX +
+   unparseable RX airtime / 60 s; `airUtilTX` is our TX airtime / 1 h. MeshCore
+   has no equivalent field (its firmware has cumulative `tx_air_secs` /
+   `rx_air_secs` and a `TODO` for a moving-window metric), so this daemon
+   computes both for either airframe from its own scan loop. `/api/noise`'s
+   `usage` gained `tx_ms`, `channel_util_pct`, `tx_util_pct` and
+   `lower_bound`; `/api/metrics`'s per-slot rows carry the same values per
+   minute, and the overview/sidebar plus `NoisePanel` label them. Under a dwell
+   plan the value is a lower bound (the slot is not listening during other
+   slots' windows); under CAD it is the probe hit rate, not an airtime sum.
+
 `SlotSignal`'s existing RSSI/SNR min/max + histogram stays where it is: that is
 per-*frame* signal, a different thing, and the page labels them apart.
 
