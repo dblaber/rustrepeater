@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 # The workspace default, which is what `rr-daemon` and the dashboard are under.
 # It is NOT the whole tree's licence: the reusable driver and codec crates each
