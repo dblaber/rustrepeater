@@ -26,6 +26,7 @@ mod channels_api;
 pub(crate) mod config_api;
 mod identities_api;
 mod live;
+mod mc_path_api;
 mod mc_relay_api;
 mod metrics_api;
 mod mqtt_api;
@@ -151,6 +152,9 @@ pub const ROUTES: &[(&str, Method)] = &[
     // It carries no secret, so it is not gated; it writes one key and answers
     // `restart_required` like every other file edit the scan loop arms later.
     ("/api/config/mc_relay", Method::POST),
+    // The flood-path hash size this node declares when it originates a
+    // MeshCore flood. One key, no secret, same write path.
+    ("/api/config/mc_path_size", Method::POST),
     // The receive mechanism: `[relay] scan`, CAD probing (the default) or
     // time-sliced dwell. One key, no secret, same write path.
     ("/api/config/relay", Method::POST),
@@ -430,6 +434,9 @@ pub fn router(api: Arc<Api>) -> Router {
         // peer gate: `key_edits` exists to keep a PSK/broker credential off a
         // cleartext link, and this route carries neither.
         .route("/config/mc_relay", post(mc_relay_api::post_mc_relay))
+        // Flood-path hash size: `[mc_relay] path_hash_size`, the size this
+        // node declares when it originates a flood. No secret in the body.
+        .route("/config/mc_path_size", post(mc_path_api::post_mc_path_size))
         // Receive mechanism: `[relay] scan`, one key with an outsized effect —
         // CAD probing (the default, yayrf's shape) or time-sliced dwell. No
         // secret in the body, so no peer gate.

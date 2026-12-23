@@ -1885,6 +1885,22 @@ pub struct McRelay {
     /// first byte that identifies us. Keep it three bytes so a wider mesh also
     /// works.
     pub path_hash: Option<String>,
+    /// Bytes per flood-path entry in frames **this node originates** —
+    /// adverts and `/tx` group texts — `1`, `2` or `3`, default **3**.
+    ///
+    /// This is the originator's choice, the companion's `hash_mode` + 1
+    /// (`Mesh::sendFlood`'s `path_hash_size`): the `path_len` byte of a
+    /// fresh flood declares the size with zero entries, and every relay
+    /// behind it preserves the declaration and stamps that many bytes
+    /// (`Mesh::routeRecvPacket` reads `getPathHashSize()` off the frame).
+    /// It therefore changes nothing about relaying other nodes' floods —
+    /// those keep the size their originator declared. Three bytes names a
+    /// relay by three pubkey bytes instead of one (1-in-256 first-byte
+    /// collisions cannot alias two nodes), at two extra bytes of air per
+    /// hop and a 21-hop ceiling instead of 63 under `MAX_PATH_SIZE`.
+    /// `1` reproduces shipped firmware's `PATH_HASH_SIZE` default.
+    #[serde(default = "path_hash_size_default")]
+    pub path_hash_size: u8,
     /// How long to hold a MeshCore forward before it goes on air, in ms.
     /// Falls back to `[relay] backoff_ms`, or 200 ms when that is unset —
     /// the role model governs the Meshtastic path only, so the MeshCore
@@ -1921,6 +1937,12 @@ pub struct McRelay {
     pub transport_codes: Vec<[u16; 2]>,
 }
 
+/// The originator's flood-path hash size when the file names none: 3
+/// bytes, the least ambiguous size firmware accepts (1..=3).
+fn path_hash_size_default() -> u8 {
+    3
+}
+
 impl Default for McRelay {
     fn default() -> Self {
         Self {
@@ -1929,6 +1951,7 @@ impl Default for McRelay {
             adverts: true,
             same_slot: true,
             path_hash: None,
+            path_hash_size: path_hash_size_default(),
             forward_delay_ms: None,
             contention: false,
             transport_codes: Vec::new(),
@@ -4359,6 +4382,15 @@ impl Config {
                  cad (probe each visit, arm RX on detection)"
             ),
         }
+        // The originator's flood-path hash size: firmware's `sendFlood`
+        // refuses 0 and anything above 3 (mode 3 is reserved), and a value
+        // the builder would refuse must not reach a restart.
+        anyhow::ensure!(
+            (1..=3).contains(&self.mc_relay.path_hash_size),
+            "[mc_relay] path_hash_size {} is not 1, 2 or 3 — the bytes per \
+             flood-path entry this node declares when it originates a flood",
+            self.mc_relay.path_hash_size
+        );
         // Wake-slot / idle-probe mode (yayrf's `wake.*`): a variant of the CAD
         // scan in which one slot is received continuously and the named one is
         // probed. Every rule below exists because the mode's shape is fixed —
@@ -5625,6 +5657,36 @@ path_hash = "0xa7c3f1"
             opt_over_off.validate().is_err(),
             "a slot over an explicit off still needs a stamp"
         );
+    }
+
+    /// The originator's flood-path hash size defaults to 3 bytes (the
+    /// companion's `hash_mode` 2), is settable to 1 or 2, and refuses the
+    /// sizes firmware's `sendFlood` refuses.
+    #[test]
+    fn path_hash_size_defaults_to_three_and_refuses_four() {
+        assert_eq!(parse("").mc_relay.path_hash_size, 3);
+        assert_eq!(
+            parse("[mc_relay]\npath_hash_size = 1\n")
+                .mc_relay
+                .path_hash_size,
+            1
+        );
+        assert_eq!(
+            parse("[mc_relay]\npath_hash_size = 2\n")
+                .mc_relay
+                .path_hash_size,
+            2
+        );
+        let bad: Config =
+            toml::from_str(&format!("{BASE}[mc_relay]\npath_hash_size = 4\n")).expect("parses");
+        assert!(bad
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("path_hash_size"));
+        let zero: Config =
+            toml::from_str(&format!("{BASE}[mc_relay]\npath_hash_size = 0\n")).expect("parses");
+        assert!(zero.validate().is_err());
     }
 
     /// The relay switch belongs to the slot (operator ask, 2026-12-20): a

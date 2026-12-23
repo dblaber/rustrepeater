@@ -70,6 +70,12 @@ pub(crate) struct Advertiser {
     data: Vec<u8>,
     name: String,
     repeater: bool,
+    /// Flood-path hash size this node's originations declare
+    /// (`[mc_relay] path_hash_size`): the scheduled flood advert is an
+    /// origination, so it writes the size with zero entries and relays
+    /// behind us stamp that many bytes. The zero-hop form is direct and
+    /// carries no path at all, so it ignores this.
+    path_hash_size: u8,
     /// Index into `Config::scan_plan()`.
     pub slot: usize,
     pub slot_name: String,
@@ -176,6 +182,7 @@ impl Advertiser {
             data,
             name,
             repeater,
+            path_hash_size: cfg.mc_relay.path_hash_size,
             slot,
             slot_name: plan[slot].name.clone(),
             interval,
@@ -324,7 +331,12 @@ impl Advertiser {
         let frame = if zero_hop {
             rustmesh_meshcore::build_zero_hop_frame(rustmesh_meshcore::PT_ADVERT, &blob)
         } else {
-            rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_ADVERT, &blob)
+            rustmesh_meshcore::build_flood_frame_sized(
+                rustmesh_meshcore::PT_ADVERT,
+                &blob,
+                self.path_hash_size,
+            )
+            .context("[mc_relay] path_hash_size is outside 1..=3")?
         };
         Ok((frame, ts))
     }
@@ -545,7 +557,9 @@ dwell_ms = 2000
             (rustmesh_meshcore::PT_ADVERT << 2) | rustmesh_meshcore::ROUTE_FLOOD,
             "header byte: advert, flood-routed"
         );
-        assert_eq!(frame[1], 0x00, "zero-hop flood path");
+        // Zero entries, but the default 3-byte hash size declared: the
+        // fixture names no `[mc_relay]`, so `path_hash_size` is the default 3.
+        assert_eq!(frame[1], 0x80, "zero entries, 3-byte hash size");
         assert_eq!(
             frame.len(),
             rustmesh_meshcore::relay::ADVERT_DATA_OFF + 2 + adv.data.len(),
@@ -555,6 +569,8 @@ dwell_ms = 2000
         // And a peer's view of it: parse it the way the scan loop parses air.
         let f = rustmesh_meshcore::Frame::parse(&frame).expect("a MeshCore node can parse it");
         assert_eq!(f.payload_type(), rustmesh_meshcore::PT_ADVERT);
+        assert_eq!(f.path_hash_size, 3);
+        assert_eq!(f.path_hops(), 0);
         let (node, name) = {
             let a = rustmesh_meshcore::relay::parse_advert(f.payload).expect("advert data decodes");
             (a.node_id(), a.name)
@@ -575,6 +591,24 @@ dwell_ms = 2000
             ),
             "the signature over the bytes we transmit verifies"
         );
+        std::fs::remove_file(&key).ok();
+    }
+
+    #[test]
+    fn an_explicit_one_byte_path_hash_size_originates_as_one_byte() {
+        // `[mc_relay] path_hash_size = 1` puts the flood advert back on
+        // shipped firmware's default declaration; the zero-hop form stays
+        // `path_len = 0` either way (it carries no path).
+        let key = tmp("one-byte");
+        let _ = std::fs::remove_file(&key);
+        let cfg = cfg_with(&key, "interval_s = 3600\n[mc_relay]\npath_hash_size = 1\n");
+        let mut adv = Advertiser::from_config(&cfg, None).unwrap().unwrap();
+        let (frame, _) = adv.plan_frame(Instant::now(), 1_795_607_000).unwrap();
+        assert_eq!(frame[1], 0x00, "zero entries, 1-byte hash size");
+        let f = rustmesh_meshcore::Frame::parse(&frame).unwrap();
+        assert_eq!(f.path_hash_size, 1);
+        let (local, _) = adv.plan_local_frame(1_795_607_000).unwrap();
+        assert_eq!(local[1], 0x00, "zero-hop stays path_len 0");
         std::fs::remove_file(&key).ok();
     }
 

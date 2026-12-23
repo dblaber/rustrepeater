@@ -196,6 +196,10 @@ same_slot = true          # forward back out the air it was heard on — the
                           # default, and the shape every MeshCore repeater has
 path_hash = "auto"        # the stamp; "auto" (or the key absent) takes it
                           # from the MeshCore identity
+path_hash_size = 3        # bytes per flood-path entry in floods this node
+                          # originates (adverts, /tx texts) — the originator's
+                          # choice, 1..=3. Relays behind us preserve it;
+                          # relaying other nodes' floods keeps their size.
 ```
 
 **On by default**, because a MeshCore repeater is a single-radio device that
@@ -227,8 +231,11 @@ from the advertising identity, so stamp and node id agree. Hand-picked bytes are
 still forwarded and still counted (dedup ignores the path) but name nobody, so no
 app can attribute the repeat to us — this bench ran `0xA7…` for weeks while its
 neighbours' repeats showed up in the operator's app and its own never did. The
-engine warns when hand-written bytes disagree with the identity. Shipped MeshCore
-builds use 1-byte path hashes, so only the leading byte matters.
+engine warns when hand-written bytes disagree with the identity. A stamp's width
+is the *ingress* frame's hash size — shipped MeshCore builds originate 1-byte
+hashes, so a relayed copy usually carries just the leading byte — and
+`path_hash_size` (default 3) only changes what our own originations declare:
+their relays then stamp three bytes each.
 
 ## Identities and scheduled broadcasts
 

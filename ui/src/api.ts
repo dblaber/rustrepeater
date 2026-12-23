@@ -469,6 +469,13 @@ export interface Effective {
     contention: boolean;
     max_hops: number;
     path_hash: string | null;
+    /** Bytes per flood-path entry this node declares when it originates a
+     * flood (adverts, `/tx` texts). Optional: a daemon older than the
+     * field omits it, and the page keeps the row read-only. */
+    path_hash_size?: number;
+    /** The sizes `POST /api/config/mc_path_size` accepts, as the daemon
+     * serves them. Absent on a daemon older than the field. */
+    path_hash_size_choices?: Array<{ size: number; note: string }> | null;
   } | null;
   mc_advertise: McAdvertiseView | null;
   /** The Meshtastic twin of `mc_advertise`: `[nodeinfo]`, the signed `User`
@@ -1832,6 +1839,7 @@ export interface McRelayWriteResult extends ReloadAnswer {
     contention: boolean;
     max_hops: number;
     path_hash: string | null;
+    path_hash_size?: number;
     transport_codes: string[];
   };
   warnings?: string[];
@@ -1894,6 +1902,47 @@ export async function postRelayScan(
     body: JSON.stringify(body),
   });
   return unwrap(parsed) as RelayScanWriteResult;
+}
+
+/** The body of `POST /api/config/mc_path_size`: the flood-path hash size
+ * this node declares when it originates a MeshCore flood. The rest of
+ * `[mc_relay]` is a file edit this route deliberately does not make. */
+export interface McPathSizeWrite {
+  path_hash_size: 1 | 2 | 3;
+}
+
+/** What `POST /api/config/mc_path_size` did. */
+export interface McPathSizeWriteResult extends ReloadAnswer {
+  /** The size the file now carries. */
+  path_hash_size: number;
+  written: string | null;
+  backup: string | null;
+  changed: boolean;
+  restart_required: boolean;
+  matches_running: boolean | null;
+  /** The `[mc_relay]` table as the file holds it after the write — the
+   * same shape `GET /api/config` serves. */
+  mc_relay?: {
+    path_hash_size?: number;
+    path_hash_size_choices?: Array<{ size: number; note: string }> | null;
+  };
+  warnings?: string[];
+  note?: string;
+  new_toml?: string;
+  diff?: string;
+}
+
+/** `POST /api/config/mc_path_size` — choose the flood-path hash size
+ * this node declares on its own originations. Answers
+ * `restart_required`; the running loop arms it on its next start. */
+export async function postMcPathSize(
+  body: McPathSizeWrite,
+): Promise<McPathSizeWriteResult> {
+  const parsed = await raw("/api/config/mc_path_size", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return unwrap(parsed) as McPathSizeWriteResult;
 }
 
 /* ------------------------------------------------------------------ noise --- */

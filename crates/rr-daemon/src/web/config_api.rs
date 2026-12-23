@@ -256,6 +256,15 @@ pub(crate) fn mc_relay_view(cfg: &crate::config::Config) -> Value {
         "contention": rl.contention,
         "max_hops": rl.max_hops,
         "path_hash": rl.path_hash.as_deref().map(hex_or_auto),
+        // The hash size this node declares when it originates a flood
+        // (adverts, /tx texts) — plus the sizes the write route accepts,
+        // so the page lists what the daemon takes instead of keeping its
+        // own copy of three numbers.
+        "path_hash_size": rl.path_hash_size,
+        "path_hash_size_choices": super::mc_path_api::PATH_HASH_SIZE_CHOICES
+            .iter()
+            .map(|(size, note)| json!({"size": size, "note": note}))
+            .collect::<Vec<_>>(),
         // Gap 11: the scopes this node will forward. An *empty* list is a
         // real answer (no scoped flood is relayed), so it is served as an
         // empty array rather than hidden — a page that cannot see the table
