@@ -268,6 +268,24 @@ pub(crate) fn mc_relay_view(cfg: &crate::config::Config) -> Value {
     })
 }
 
+/// The CAD planner's answer for this config's plan, as the effective view and
+/// `POST /api/config/relay` both serve it: symbols per slot, the cycle, the
+/// shortest preamble, whether the cycle fits, and the report string the banner
+/// prints.
+pub(crate) fn cad_view(cfg: &Config) -> Value {
+    let cad = crate::cad::plan(&cfg.scan_plan());
+    json!({
+        "symbols": cad.symbols,
+        // One decimal, in f64: `cad.cycle_ms` is f32, and rounding *in f32*
+        // hands back the nearest f32 to 53.8 — which json! prints as
+        // `53.79999923706055` again. The cast is what makes the digit real.
+        "cycle_ms": (f64::from(cad.cycle_ms) * 10.0).round() / 10.0,
+        "shortest_preamble_ms": (cad.preamble_ms * 10.0).round() / 10.0,
+        "fits": cad.fits,
+        "report": cad.report(),
+    })
+}
+
 /// One named identity entity as the editor reads it: the entity's own fields,
 /// the served interval range, and the slot that carries it (read-only here —
 /// the slot page owns the assignment).
@@ -388,7 +406,6 @@ fn identity_entities_json(cfg: &Config) -> Vec<Value> {
 pub fn summary(cfg: &Config) -> Value {
     let plan = cfg.scan_plan();
     let cov = crate::coverage::coverage(&plan, DWELL_FRAME_BYTES);
-    let cad = crate::cad::plan(&plan);
     let (window_s, budget_pct) = cfg.duty.budget();
     let slots: Vec<Value> = plan
         .iter()
@@ -614,6 +631,12 @@ pub fn summary(cfg: &Config) -> Value {
         "radios": cfg.radios().iter().map(|r| r.name.clone()).collect::<Vec<_>>(),
         "fabric": cfg.is_fabric(),
         "scan": cfg.relay.scan,
+        // The mechanisms this route accepts, so the page lists what the daemon
+        // takes instead of keeping its own copy of two strings.
+        "scan_choices": super::relay_api::SCAN_CHOICES
+            .iter()
+            .map(|(name, note)| json!({"name": name, "note": note}))
+            .collect::<Vec<_>>(),
         "role": cfg.relay.role,
         // The picker's rows for a slot's `role`, so the page lists what the daemon
         // accepts instead of keeping its own copy of three strings. `cfg.relay.role`
@@ -635,16 +658,7 @@ pub fn summary(cfg: &Config) -> Value {
             "cycle_ms": cov.cycle_ms,
             "frame_bytes": DWELL_FRAME_BYTES,
         },
-        "cad": {
-            "symbols": cad.symbols,
-            // One decimal, in f64: `cad.cycle_ms` is f32, and rounding *in f32*
-            // hands back the nearest f32 to 53.8 — which json! prints as
-            // `53.79999923706055` again. The cast is what makes the digit real.
-            "cycle_ms": (f64::from(cad.cycle_ms) * 10.0).round() / 10.0,
-            "shortest_preamble_ms": (cad.preamble_ms * 10.0).round() / 10.0,
-            "fits": cad.fits,
-            "report": cad.report(),
-        },
+        "cad": cad_view(cfg),
         "slots": slots,
         "channels": channels,
         "default_channel": default_channel,
@@ -1064,6 +1078,22 @@ pub(crate) fn reload_wanted() -> bool {
     true
 }
 
+/// How long a config write waits before the reload it parked reaches the loop,
+/// in milliseconds. **The answer must be delivered first**: the loop acts on a
+/// parked request at the top of its next iteration and leaves through the
+/// cooperative exit — state flush, then `exec` — and on a CAD-scan plan an
+/// iteration is tens of milliseconds, so a park made inside the handler can
+/// reach the loop before axum has flushed this very answer. The client then
+/// reads a write that landed as a failed request ("Empty reply from server",
+/// "Failed to fetch") — the one outcome a confirmation exists to prevent, and
+/// one the CAD default made common (found driving `POST /api/config/relay` in
+/// a browser: the file moved, the run re-execed, the page was told "Refused").
+/// The grace is invisible to the operator — the run reloads a quarter-second
+/// later — and it is the write path's half of a race the dashboard already
+/// handles on its side (`useDaemonRestart` treats a refused request as a
+/// connection attempt and waits for the daemon).
+const RELOAD_PARK_GRACE_MS: u64 = 250;
+
 /// Park the cooperative reload after a write that moved the file: the same
 /// request `POST /api/restart` parks, so the scan loop leaves through its normal
 /// exit (state flush, MQTT good-bye) and re-execs on the file it just got.
@@ -1080,8 +1110,24 @@ pub(crate) fn park_reload(api: &Api, wrote: bool, changed: bool, want: bool) -> 
     if !(wrote && changed && want) || api.shared.is_fabric() {
         return false;
     }
-    api.shared.park_restart(crate::restart::Target::Same);
+    let shared = api.shared.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(RELOAD_PARK_GRACE_MS)).await;
+        shared.park_restart(crate::restart::Target::Same);
+    });
     true
+}
+
+/// `park_reload` **schedules** the park (the answer must be delivered before the
+/// loop acts on it), so a test that wants to see what the loop eventually acts
+/// on waits past the grace and takes. `None` here is a real fact — nothing was
+/// scheduled, the same `None` the loop would find.
+#[cfg(test)]
+pub(crate) async fn take_parked_restart(
+    shared: &crate::server::Shared,
+) -> Option<crate::restart::Target> {
+    tokio::time::sleep(std::time::Duration::from_millis(RELOAD_PARK_GRACE_MS + 150)).await;
+    shared.take_restart()
 }
 
 /// The restart clause in a write's answer. When a reload was parked the word is
@@ -1346,6 +1392,43 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    /// The parked reload must not reach the loop before this write's answer is
+    /// delivered — the race the CAD default made common, where the run left and
+    /// re-execed before axum could flush the very answer that said it was
+    /// leaving. Nothing is parked at the moment the route answers; the park
+    /// lands one grace later, which is what the `restarting` flag promises.
+    #[tokio::test]
+    async fn the_parked_reload_waits_for_the_answer_to_be_delivered() {
+        let cfg: Config = toml::from_str(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "m"
+[slot]
+name = "s"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+"#,
+        )
+        .expect("parses");
+        let shared = std::sync::Arc::new(crate::server::Shared::new("web", vec![]));
+        let api = Api::new(shared.clone(), &cfg);
+        assert!(park_reload(&api, true, true, true));
+        assert!(
+            shared.take_restart().is_none(),
+            "the park reached the loop before the answer could be delivered"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(RELOAD_PARK_GRACE_MS + 150)).await;
+        assert!(
+            matches!(shared.take_restart(), Some(crate::restart::Target::Same)),
+            "the park never landed"
+        );
+    }
 
     const WITH_SECRETS: &str = r#"
 [device]
@@ -2617,7 +2700,7 @@ use_aead = true
             "the candidate is the file: {written}"
         );
         assert_eq!(
-            api.shared.take_restart(),
+            take_parked_restart(&api.shared).await,
             Some(crate::restart::Target::Same),
             "the loop is what reloads, and this write asked it"
         );

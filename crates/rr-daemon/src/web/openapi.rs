@@ -972,6 +972,39 @@ pub fn doc(claims: &[Credential]) -> Value {
             }}}),
         ),
         (
+            "/api/config/relay",
+            json!({"post": {
+            "summary": "Choose the receive mechanism: CAD probing (the default) or time-sliced dwell",
+            "description": "`[relay] scan` decides how a multi-slot plan listens. `\"cad\"` — the default, and yayrf's shape — gives every slot a short CAD probe per cycle and arms RX only on a detection, so a frame that starts anywhere is caught; the planner sizes the probes so the whole cycle fits inside the shortest preamble, and the answer carries that plan. `\"dwell\"` is the older mechanism, kept as an explicit opt-in: it time-slices continuous RX across the plan, whose coverage is `dwell − airtime` over the whole cycle — structurally blind for most of each cycle. A single-slot plan is unaffected by either: one air needs no switching, so the radio is simply received on it continuously. This route moves **one key**, `scan`, and nothing else: `role`, `lbt`, `rx_timeout_s`, `wake_slot` and the slot plan (including a slot's `dwell_ms`) stay exactly as the file states them. An absent `[relay]` table is created, because the default the file inherits is now `\"cad\"` and a file that never named the key must still be able to name it. A CAD plan whose cycle does not fit the shortest preamble is answered as a `warnings` line, not a refusal: it is a legal plan, and the operator may be probing one air they know is quiet. The base is the file on disk (not `api.running_text`), a file that no longer parses is refused before any value rule, a candidate `Config::validate` refuses is a 400 that still carries `new_toml` and `diff`, and a no-op write moves no byte and keeps no backup. The write goes through the one write path and answers `restart_required` and `restarting`: unless staged with `restart: false` the write parks the cooperative reload, and until the loop is off and back on this run keeps scanning exactly as it did. Not gated by `[web] key_edits`: the body carries no credential, and `new_toml`/`diff` are scrubbed.",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "required": ["scan"],
+                "additionalProperties": false,
+                "properties": {
+                    "restart": {"type": "boolean", "default": true, "description": "Absent means: reload the run with what was just written. `false` writes the file and leaves the run alone, for a caller staging several writes behind one reload."},
+                    "scan": {"type": "string", "enum": ["cad", "dwell"], "description": "The receive mechanism. Unknown values are refused, not ignored; the same strings the file takes."}
+                }
+            }}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "scan": {"type": "string", "enum": ["cad", "dwell"], "description": "Echoed, so a client that sent no action can see what the file now says."},
+                    "written": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The config path, or null when nothing moved."},
+                    "backup": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The `.bak` the one write path kept; null with no write."},
+                    "changed": {"type": "boolean", "description": "False when the saved configuration already matches: no write, no backup, no diff line."},
+                    "restart_required": {"type": "boolean", "examples": [true], "description": "The scan loop arms this on its next start; a no-op is false unless the file was already ahead of the run."},
+                    "restarting": {"type": "boolean", "description": "Whether a reload is parked because of this write — the same cooperative exit a shutdown takes, same PID, re-exec on the file it just wrote. `false` is three different facts: nothing changed, the caller passed `restart: false`, or this is a `[[radios]]` fabric run."},
+                    "matches_running": {"type": "boolean", "description": "Whether the file still says what the live run armed with. False is a pending restart."},
+                    "cad": {"type": "object", "description": "The CAD planner's answer for this plan — symbols per slot, cycle, shortest preamble, whether the cycle fits, and the report string the banner prints. The same shape `GET /api/config` serves."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "What the edit wrote besides the key: a CAD cycle that does not fit the shortest preamble, or a tightened file mode from the write path."},
+                    "note": {"type": "string", "description": "What happened next, in one line: a write is armed on restart; a no-op needs none."},
+                    "new_toml": {"type": "string", "description": "The candidate with every secret the document holds removed."},
+                    "diff": {"type": "string", "description": "Unified diff against the file on disk, scrubbed the same way."}
+                }})),
+                "400": {"description": "The body is not `{\"scan\": \"cad\"|\"dwell\"}`, or the candidate `Config::validate` refuses. The answer carries `new_toml` and `diff` anyway and leaves the file untouched.", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "This run has no config file to write, or the file on disk no longer parses — answered before any value rule", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
+        (
             "/api/config/password",
             json!({"post": {
             "summary": "Change the admin password, and arm it in the running listener",
@@ -1556,7 +1589,8 @@ pub fn doc(claims: &[Credential]) -> Value {
                 "type": "object",
                 "description": "The derived plan: what the radio will be told, not what the file happened to spell.",
                 "properties": {
-                    "scan": {"type": "string", "enum": ["dwell", "cad"]},
+                    "scan": {"type": "string", "enum": ["dwell", "cad"], "description": "The receive mechanism this run armed with: `cad` (the default) probes each slot and arms RX on a detection; `dwell` time-slices continuous RX. `POST /api/config/relay` writes it."},
+                    "scan_choices": {"type": "array", "items": {"type": "object"}, "description": "The mechanisms `POST /api/config/relay` accepts, as `{name, note}` rows — the page lists what the daemon takes instead of keeping its own copy."},
                     "role": {"type": "string"},
                     "slots": {"type": "array", "items": {"type": "object"}},
                     "coverage": {"type": "object"},

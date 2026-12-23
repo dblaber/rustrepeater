@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, ChevronDown, ChevronUp } from "lucide-react";
-import { get, post, ApiError, type ChannelRow, type IdentityEntity, type McAdvertiseView, type NodeInfoView, type PositionFileView, type ReloadAnswer, type Status } from "../api";
+import { get, post, postRelayScan, ApiError, type ChannelRow, type IdentityEntity, type McAdvertiseView, type NodeInfoView, type PositionFileView, type ReloadAnswer, type Status } from "../api";
 import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
 import { useRoute } from "../router";
@@ -18,6 +18,10 @@ interface EffectivePlan {
   fabric: boolean;
   monitor_only: boolean;
   scan: string;
+  /** The mechanisms `POST /api/config/relay` accepts, as the daemon serves
+   * them — the toggle lists what the daemon takes, not a page's own copy.
+   * Absent on a daemon older than the field: the row stays read-only. */
+  scan_choices?: Array<{ name: string; note: string }> | null;
   role: string;
   backoff_ms: number | null;
   lbt: boolean;
@@ -165,7 +169,12 @@ export function ConfigPage() {
    * its own reload for this write. `null` is "nothing answered yet", the same
    * convention the other write pages use. */
   const [result, setResult] = useState<WriteOutcomeProps | null>(null);
-  const [busy, setBusy] = useState<"validate" | "apply" | null>(null);
+  /** The receive-mechanism write has its own box, rendered next to the Scan row
+   * it belongs to: the shared `result` box lives in the Advanced disclosure,
+   * which is closed by default — and a closed `Section` renders nothing, so a
+   * confirmation drawn there is a confirmation nobody sees. */
+  const [scanResult, setScanResult] = useState<WriteOutcomeProps | null>(null);
+  const [busy, setBusy] = useState<"validate" | "apply" | "scan" | null>(null);
   /** What the operator touches stays open; the set-once facts and the paste box
    * fold into one Advanced disclosure (operator ask, 2026-12-11). */
   const [open, setOpen] = useState<Record<string, boolean>>({ plan: true, web: true, slots: true, bus: true, trouble: true, advanced: false });
@@ -200,6 +209,27 @@ export function ConfigPage() {
       void refresh();
     } catch (e) {
       setResult({ kind: "err", title: "Refused", line: e instanceof ApiError ? e.message : (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** The receive mechanism is one key with an outsized effect, and it lives in
+   * `[relay]` — outside the slot region `/slots` rewrites — so it is its own
+   * write, in the same shape as this page's other two: one POST, the shared
+   * outcome box, and a refetch on the proof. The cast is safe because the
+   * buttons are drawn from the daemon's own `scan_choices`: the strings the
+   * page offers are the strings the route accepts, and anything else is a 400
+   * the catch below shows whole. */
+  const runScanWrite = async (scan: string) => {
+    setBusy("scan");
+    setScanResult(null);
+    try {
+      const res = await postRelayScan({ scan: scan as "cad" | "dwell" });
+      setScanResult(writeOutcome(res, () => void refresh()));
+      void refresh();
+    } catch (e) {
+      setScanResult({ kind: "err", title: "Refused", line: e instanceof ApiError ? e.message : (e as Error).message });
     } finally {
       setBusy(null);
     }
@@ -438,11 +468,39 @@ export function ConfigPage() {
         <Row k="Device" v={`${eff.device.name ?? "—"}${eff.device.node_id ? ` · ${eff.device.node_id}` : ""}`} />
         <Row
           k="Scan"
-          v={`${eff.scan === "cad" ? "CAD scan" : "time-sliced RX"} · role ${eff.role.replace(/_/g, " ")}${
-            eff.backoff_ms ? ` · relay delay ${eff.backoff_ms} ms` : ""
-          }`}
+          v={
+            <>
+              {eff.scan === "cad" ? "CAD scan" : "time-sliced RX"} · role {eff.role.replace(/_/g, " ")}{
+                eff.backoff_ms ? ` · relay delay ${eff.backoff_ms} ms` : ""
+              }{" "}
+              {/* The mechanism, as the daemon serves it: the choices come from
+                  `scan_choices`, the chosen one carries `aria-pressed` and full
+                  weight, and the note is the tooltip — a picker with a
+                  hard-coded list is a picker that offers what the server would
+                  refuse. A daemon older than the field keeps this row
+                  read-only rather than guessing. */}
+              {eff.scan_choices?.length ? (
+                <span role="group" aria-label="receive mechanism">
+                  {eff.scan_choices.map((c) => (
+                    <button
+                      key={c.name}
+                      type="button"
+                      className={`btn sm${eff.scan === c.name ? " on" : ""}`}
+                      aria-pressed={eff.scan === c.name}
+                      disabled={busy === "scan"}
+                      title={c.note}
+                      onClick={() => void runScanWrite(c.name)}
+                    >
+                      {c.name}
+                    </button>
+                  ))}
+                </span>
+              ) : null}
+            </>
+          }
           mono
         />
+        {scanResult ? <WriteOutcome {...scanResult} /> : null}
         <Row
           k="Channels"
           v={

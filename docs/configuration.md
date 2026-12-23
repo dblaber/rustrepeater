@@ -137,13 +137,19 @@ window is ~0.7 s at worst SNR and up to ~12 s at +10 dB, so a repeater that want
 the early window sets `role = "router"`. A fixed `backoff_ms = N` pins the delay
 (a lab escape hatch, and it also pins bridge shifts).
 
-Two opt-in scanner settings: `[relay] scan = "cad"` replaces the time-sliced
-dwell with a CAD probe per slot (sized to fit the shortest preamble on air), and
-`[relay] lbt = true` puts one CAD on the egress slot before a queued relay,
-deferring it 120/240/360/480 ms while the air is busy and forcing it after
-`lbt_force_ms` of continuous busy. `[relay] wake_slot` names one slot as the
-probed wake slot so the other stays in continuous RX. Each is off by default, so
-a running deployment's behaviour never moves silently.
+The receive mechanism moved default on 2026-12-22: `[relay] scan = "cad"`
+(CAD probes per slot, sized to fit the shortest preamble on air — the shape
+the reference firmware yayrf uses) is now the default, and `[relay] scan =
+"dwell"` is the explicit opt-in for the older time-sliced RX. A single-slot
+plan is unaffected either way: one air needs no switching. Two scanner
+settings stay opt-in: `[relay] lbt = true` puts one CAD on the egress slot
+before a queued relay, deferring it 120/240/360/480 ms while the air is busy
+and forcing it after `lbt_force_ms` of continuous busy, and `[relay]
+wake_slot` names one slot as the probed wake slot so the other stays in
+continuous RX. A running deployment's transmit and wake behaviour never moves
+silently; the receive mechanism did, and `POST /api/config/relay` — or the
+Scan row on /config — is how an existing deployment says "dwell" without a
+hand edit.
 
 ### Answering what is addressed to us
 

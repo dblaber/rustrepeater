@@ -1852,6 +1852,50 @@ export async function postMcRelay(
   return unwrap(parsed) as McRelayWriteResult;
 }
 
+/** The body of `POST /api/config/relay`: the receive mechanism, in the file's
+ * own strings. The rest of `[relay]` (`role`, `lbt`, `wake_slot`, …) is a file
+ * edit this route deliberately does not make. */
+export interface RelayScanWrite {
+  scan: "cad" | "dwell";
+}
+
+/** What `POST /api/config/relay` did. */
+export interface RelayScanWriteResult extends ReloadAnswer {
+  /** The mechanism the file now carries. */
+  scan: "cad" | "dwell";
+  written: string | null;
+  backup: string | null;
+  changed: boolean;
+  restart_required: boolean;
+  matches_running: boolean | null;
+  /** The CAD planner's answer for this plan — the same shape `GET /api/config`
+   * serves under `cad`: symbols per slot, cycle, shortest preamble, whether the
+   * cycle fits, and the banner's own report. */
+  cad?: {
+    symbols: number[];
+    cycle_ms: number;
+    shortest_preamble_ms: number;
+    fits: boolean;
+    report: string;
+  };
+  warnings?: string[];
+  note?: string;
+  new_toml?: string;
+  diff?: string;
+}
+
+/** `POST /api/config/relay` — choose the receive mechanism in the file.
+ * Answers `restart_required`; the running scan loop arms it on its next start. */
+export async function postRelayScan(
+  body: RelayScanWrite,
+): Promise<RelayScanWriteResult> {
+  const parsed = await raw("/api/config/relay", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return unwrap(parsed) as RelayScanWriteResult;
+}
+
 /* ------------------------------------------------------------------ noise --- */
 
 /**
