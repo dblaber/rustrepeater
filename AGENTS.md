@@ -1,5 +1,5 @@
 > **This tree is the application half.** The `rustmesh-*` crates this
-> file names are a separate repository (https://gitlab.com/dblaber/rustmesh at `mc-path-size`),
+> file names are a separate repository (https://gitlab.com/corruptedstack/rustmesh at `mc-path-size`),
 > so paths like `crates/rustmesh-meshcore/src/` are not here: read them
 > as that repository's files. Everything under `crates/rr-daemon/`,
 > `ui/`, `docs/`, `container/` and `tools/` is this tree.
@@ -4324,9 +4324,11 @@ are the `radio-settings.json` in an `openhop_repeater` checkout.
 - Commit small, push after every verified milestone — the user asked for
   regular pushes. **The gitea remote is retired (2026-12-23, operator
   instruction); work happens on gitlab/github branches.** The remotes are
-  `gitlab` (SSH, the primary — `git@gitlab.com:dblaber/rustrepeater.git`)
-  and `github` (https, authenticated via `gh auth setup-git`), both
-  `dblaber/rustrepeater`; a feature branch's review is a merge request on
+  `gitlab` (SSH, the primary — `git@gitlab.com:corruptedstack/rustrepeater.git`;
+  the project moved from the personal `dblaber` namespace to the
+  `corruptedstack` group on 2026-12-23, and the old URLs redirect) and
+  `github` (https, authenticated via `gh auth setup-git` — the mirror stays
+  `dblaber/rustrepeater`); a feature branch's review is a merge request on
   gitlab.com, pushed directly from its own checkout.
 - **GitLab is the golden source; GitHub mirrors it (2026-12-23).** Both
   repositories are real working checkouts — `~/Projects/rustmesh` and

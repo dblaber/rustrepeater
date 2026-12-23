@@ -6,8 +6,8 @@ them, and no script that rewrites one tree from another.
 
 | Repo | Holds | Checkout |
 |---|---|---|
-| `gitlab.com/dblaber/rustmesh` | The ten permissive crates (`rustmesh-*`, MIT OR Apache-2.0) | `~/Projects/rustmesh` |
-| `gitlab.com/dblaber/rustrepeater` | The daemon, dashboard, docs and container files (GPL-3.0-or-later) | `~/Projects/rustrepeater-gitlab` |
+| `gitlab.com/corruptedstack/rustmesh` | The ten permissive crates (`rustmesh-*`, MIT OR Apache-2.0) | `~/Projects/rustmesh` |
+| `gitlab.com/corruptedstack/rustrepeater` | The daemon, dashboard, docs and container files (GPL-3.0-or-later) | `~/Projects/rustrepeater-gitlab` |
 
 GitHub (`github.com/dblaber/rustmesh`, `github.com/dblaber/rustrepeater`) is a
 read-only push mirror of GitLab. Never push to GitHub directly; the mirror
