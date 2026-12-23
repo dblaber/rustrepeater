@@ -2,7 +2,8 @@
 # rustrepeater quickstart — one command from a clone (or a bare machine) to a
 # running, password-protected dashboard in monitor (RX-only) mode.
 #
-#   ./scripts/quickstart.sh                      # detect everything, ask only on a terminal
+#   ./scripts/quickstart.sh                      # detect everything; a TUI on a terminal
+#   ./scripts/quickstart.sh --tui                # the setup menu, arrow keys
 #   ./scripts/quickstart.sh --method docker --radio usb
 #   ./scripts/quickstart.sh --method native --radio spi --spi-slot 1
 #   ./scripts/quickstart.sh --method docker --radio sim   # no hardware: simulated air
@@ -45,11 +46,12 @@ INSTALL_DIR=""   # default: this checkout, or ./rustrepeater when cloning
 NO_START=0
 FORCE=0
 DRY_RUN=0
+TUI=0
 
 usage() {
     # $0 is a real file when run from a checkout; when piped (`curl … | bash`)
     # it is not, and the header cannot be re-read — the options below still can.
-    [ -f "$0" ] && sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+    [ -f "$0" ] && sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
     cat <<'EOF'
 
 Options:
@@ -66,6 +68,8 @@ Options:
   --port N                 Host port (docker) / listen port (native). Default 8081.
   --password PW            Admin password. Default: generated and printed once.
   --install-dir DIR        Where to work (default: this checkout, else ./rustrepeater).
+  --tui                    Interactive setup menu (arrow keys). This is what a
+                           bare run does on a terminal; scripts should use flags.
   --no-start               Write config/.env only; do not start the daemon.
   --force                  Overwrite an existing config (a .bak is kept first).
   --dry-run                Print the detected plan and exit, writing nothing.
@@ -88,6 +92,7 @@ while [ $# -gt 0 ]; do
         --port)      PORT=${2:-}; shift 2 ;;
         --password)  PASSWORD=${2:-}; shift 2 ;;
         --install-dir) INSTALL_DIR=${2:-}; shift 2 ;;
+        --tui)       TUI=1; shift ;;
         --no-start)  NO_START=1; shift ;;
         --force)     FORCE=1; shift ;;
         --dry-run)   DRY_RUN=1; shift ;;
@@ -139,8 +144,134 @@ ask() { # ask <prompt> <default> — interactive only; non-tty keeps the default
     printf '%s\n' "${answer:-$default}"
 }
 
+# ---------------------------------------------------------------------- TUI --
+# Arrow-key menus, pure bash + ANSI escapes — no dialog/whiptail dependency.
+# Runs only on a tty: a bare `quickstart.sh` on a terminal, or `--tui`.
+# It fills the same globals the flags do, then the normal flow takes over.
+
+tui_menu() { # tui_menu <title> <initial-index> <option>... -> prints the index
+    local title=$1 sel=$2 key seq i
+    shift 2
+    local opts=("$@") n=${#opts[@]}
+    # Draw to stderr: this function is called via $(...), so stdout is a pipe
+    # holding only the chosen index — a draw on stdout would be discarded.
+    while :; do
+        printf '\033[H\033[2J\033[1m%s\033[0m\n\n' "$title" >&2
+        for i in "${!opts[@]}"; do
+            if [ "$i" = "$sel" ]; then printf '  \033[36m▶ %s\033[0m\n' "${opts[$i]}" >&2
+            else printf '    %s\n' "${opts[$i]}" >&2; fi
+        done
+        printf '\n  ↑/↓ or j/k · Enter to choose · q to quit\n' >&2
+        IFS= read -rsn1 key || return 1
+        case "$key" in
+            $'\x1b') IFS= read -rsn1 seq || seq=""          # '['
+                     IFS= read -rsn1 seq || seq=""          # A or B
+                     case "$seq" in A) sel=$(( (sel + n - 1) % n )) ;; B) sel=$(( (sel + 1) % n )) ;; esac ;;
+            j) sel=$(( (sel + 1) % n )) ;;
+            k) sel=$(( (sel + n - 1) % n )) ;;
+            q) return 1 ;;
+            '') printf '%s\n' "$sel"; return 0 ;;  # Enter
+        esac
+    done
+}
+
+tui_text() { # tui_text <prompt> <default> -> prints the value (default on empty)
+    local ans=""
+    printf '\033[H\033[2J\n  %s [%s] ' "$1" "$2" >&2
+    IFS= read -r ans || ans=""
+    printf '%s\n' "${ans:-$2}"
+}
+
+tui_yesno() { # tui_yesno <question> <default y|n> -> 0 for yes, 1 for no
+    local ans=""
+    printf '\033[H\033[2J\n  %s  [%s] ' "$1" "$([ "$2" = y ] && echo 'Y/n' || echo 'y/N')"
+    IFS= read -r ans || ans=""
+    case "${ans,,}" in
+        y|yes) return 0 ;;
+        n|no) return 1 ;;
+        '') [ "$2" = y ] ;;
+        *) return 1 ;;
+    esac
+}
+
+tui_run() {
+    trap 'printf "\033[?25h"' EXIT
+    printf '\033[?25l'
+    local idx usb_n spidev gpiochip
+    usb_n=$(usb_adapter_count)
+    spidev=$(first_spidev); gpiochip=$(first_gpiochip)
+
+    idx=$(tui_menu "rustrepeater — how should it run?" \
+        "$([ "$METHOD" = docker ] && echo 0 || echo 1)" \
+        "Docker — container, recommended on SBCs" \
+        "Native — build from source on this machine") || die "setup cancelled"
+    [ "$idx" = 0 ] && METHOD=docker || METHOD=native
+
+    idx=$(tui_menu "Which radio?" \
+        "$(case "$RADIO" in usb) echo 0 ;; spi) echo 1 ;; *) echo 2 ;; esac)" \
+        "USB radio (CH341 / MeshToad)${usb_n:+ — $usb_n adapter(s) found}" \
+        "SPI hat${spidev:+ — $spidev found}" \
+        "Simulated air — no hardware, no RF") || die "setup cancelled"
+    case "$idx" in 0) RADIO=usb ;; 1) RADIO=spi ;; *) RADIO=sim ;; esac
+
+    if [ "$RADIO" = spi ]; then
+        idx=$(tui_menu "SPI hat — which slot?" "$([ "$SPI_SLOT" = 1 ] && echo 0 || echo 1)" \
+            "Slot 1 — verified (RAK6421 + RAK13302)" \
+            "Slot 2 — as reported, unverified") || die "setup cancelled"
+        [ "$idx" = 0 ] && SPI_SLOT=1 || SPI_SLOT=2
+        SPI_DEVICE=$(tui_text "SPI device" "${SPI_DEVICE:-$spidev}")
+        SPI_CHIP=$(tui_text "GPIO chip" "${SPI_CHIP:-$gpiochip}")
+    fi
+
+    idx=$(tui_menu "Where can the dashboard be reached from?" \
+        "$([ "$BIND" = 0.0.0.0 ] && echo 1 || echo 0)" \
+        "This machine only (127.0.0.1)" \
+        "My LAN (0.0.0.0) — cleartext HTTP, password only") || die "setup cancelled"
+    if [ "$idx" = 1 ]; then
+        if tui_yesno "The dashboard will be reachable on the LAN over cleartext HTTP. The password authenticates but does not encrypt. Continue?" n; then
+            BIND=0.0.0.0
+        else
+            BIND=127.0.0.1
+        fi
+    else
+        BIND=127.0.0.1
+    fi
+    PORT=$(tui_text "Dashboard port" "$PORT")
+    case "$PORT" in (*[!0-9]*|"") PORT=8081 ;; esac
+
+    idx=$(tui_menu "Admin password" 0 \
+        "Generate one for me (printed once)" \
+        "I'll type my own") || die "setup cancelled"
+    if [ "$idx" = 1 ]; then
+        local pw1 pw2 tries=0
+        while [ $tries -lt 2 ]; do
+            printf '\033[H\033[2J\n  Password (hidden): '
+            IFS= read -rs pw1 || pw1=""; printf '\n'
+            printf '  Again, to confirm: '
+            IFS= read -rs pw2 || pw2=""; printf '\n'
+            if [ -n "$pw1" ] && [ "$pw1" = "$pw2" ]; then PASSWORD=$pw1; break; fi
+            tries=$((tries + 1))
+            [ $tries -lt 2 ] && printf '\033[H\033[2J\n  The two entries did not match — try again.\n' && sleep 1
+        done
+        [ -n "$PASSWORD" ] || printf '  Falling back to a generated password.\n' >&2
+    fi
+
+    printf '\033[H\033[2J\033[1mReview\033[0m\n\n  method:    %s\n  radio:     %s%s\n  dashboard: http://%s:%s/  (user: admin)\n  mode:      monitor (RX-only)\n\n' \
+        "$METHOD" "$RADIO" \
+        "$([ "$RADIO" = spi ] && printf ' (slot %s, %s on %s)' "$SPI_SLOT" "$SPI_DEVICE" "$SPI_CHIP")" \
+        "$BIND" "$PORT"
+    if tui_yesno "Start rustrepeater now?" y; then NO_START=0; else NO_START=1; fi
+    trap - EXIT
+    printf '\033[?25h'
+    printf 'quickstart: TUI choices: method=%s radio=%s bind=%s:%s%s\n' \
+        "$METHOD" "$RADIO" "$BIND" "$PORT" "$([ "$NO_START" = 1 ] && echo ' (config only)')" >&2
+}
+
 detect_radio; detect_method
-if [ -t 0 ] && [ "${RADIO_EXPLICIT:-0}" = 0 ]; then
+if [ "$TUI" = 1 ] || { [ -t 0 ] && [ "${METHOD_EXPLICIT:-0}" = 0 ] && [ "${RADIO_EXPLICIT:-0}" = 0 ]; }; then
+    [ -t 0 ] || die "--tui needs a terminal (stdin is not a tty) — use flags or --dry-run instead"
+    tui_run
+elif [ -t 0 ] && [ "${RADIO_EXPLICIT:-0}" = 0 ]; then
     # Confirm the detected guess only when a human is at the keyboard;
     # scripts and agents get the detection silently.
     RADIO=$(ask "Radio (usb/spi/sim)" "$RADIO")

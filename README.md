@@ -61,18 +61,28 @@ air (no RF) so the dashboard still works with no hardware at all.
 > transmit.** The seed plan is the US band plan — a starting point, not
 > compliance. See [`docs/legal.md`](docs/legal.md).
 
+The one-liner — `bootstrap.sh` clones the repository into
+`~/rustrepeater` (or updates an existing checkout there) and hands off to
+`scripts/quickstart.sh`:
+
+```sh
+curl -fsSL https://gitlab.com/corruptedstack/rustrepeater/-/raw/main/bootstrap.sh | bash
+```
+
+Prefer a checkout you control? Same script, from the clone:
+
 ```sh
 git clone https://gitlab.com/corruptedstack/rustrepeater.git
 cd rustrepeater
 ./scripts/quickstart.sh
 ```
 
-No clone first? The script clones the repository itself into
-`./rustrepeater` and runs from there:
-
-```sh
-curl -fsSL https://gitlab.com/corruptedstack/rustrepeater/-/raw/main/scripts/quickstart.sh | bash
-```
+Either way, on a terminal the script opens a **setup menu** (arrow keys):
+Docker or native, USB / SPI / simulated, LAN or local-only, port, and a
+generated or typed password — pre-filled with what it detected, so Enter
+through it is a valid setup. Pass flags instead (`--method docker
+--radio usb`) and the menu never appears; that is the form scripts and
+agents use. `--dry-run` prints the plan and writes nothing.
 
 Either way, the last thing it prints is the sign-in:
 
@@ -110,6 +120,7 @@ What the script does, and what it refuses to do:
 Useful flags (run `./scripts/quickstart.sh --help` for all):
 
 ```sh
+./scripts/quickstart.sh --tui                           # the setup menu, arrow keys
 ./scripts/quickstart.sh --method docker --radio usb     # force the path
 ./scripts/quickstart.sh --method native --radio spi --spi-slot 1
 ./scripts/quickstart.sh --radio sim                     # no hardware, no RF
@@ -135,13 +146,17 @@ Set up rustrepeater (a Linux LoRa repeater for Meshtastic + MeshCore) on this ma
 1. Check the OS is Linux. If it is not, stop and say so.
 2. Clone https://gitlab.com/corruptedstack/rustrepeater.git if there is no
    checkout here yet. Do not use a stale copy from elsewhere.
-3. Run ./scripts/quickstart.sh from the checkout, non-interactively. Prefer
+3. Run ./scripts/quickstart.sh from the checkout, non-interactively, with
+   flags — never --tui, and never rely on its interactive menu. Prefer
    Docker if `docker compose version` works; otherwise native. Detect the
    radio yourself: a 1a86:5512 USB adapter means --radio usb, a
    /dev/spidev* node means --radio spi, neither means --radio sim (no RF).
    Never guess SPI pins: use the RAK6421 slot 1 map unless the user confirms
    slot 2. Pass --password only if the user gave one; otherwise let the
-   script generate one.
+   script generate one. Run with --dry-run first and show the user the plan
+   before starting anything. (The equivalent one-liner is
+   `curl -fsSL https://gitlab.com/corruptedstack/rustrepeater/-/raw/main/bootstrap.sh | bash`,
+   which clones into ~/rustrepeater and runs the same script.)
 4. Verify it actually came up: fetch /api/status with the printed admin
    password (curl -u admin:<password> http://127.0.0.1:8081/api/status)
    and confirm it answers 200, and that an unauthenticated request answers
