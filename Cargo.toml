@@ -51,14 +51,14 @@ curve25519-dalek = "4"
 #   cargo install --git <this URL> --tag <this tag> rustmesh-cli
 # which is what `tools/build-bins.sh` does for the container image, because
 # the compose healthcheck runs `rmesh ctl`.
-rustmesh-ch341 = { git = "https://gitlab.com/dblaber/rustmesh", tag = "v0.1.1" }
-rustmesh-sx1262 = { git = "https://gitlab.com/dblaber/rustmesh", tag = "v0.1.1" }
-rustmesh-spidev = { git = "https://gitlab.com/dblaber/rustmesh", tag = "v0.1.1" }
-rustmesh-radio = { git = "https://gitlab.com/dblaber/rustmesh", tag = "v0.1.1" }
-rustmesh-airtime = { git = "https://gitlab.com/dblaber/rustmesh", tag = "v0.1.1" }
-rustmesh-sim = { git = "https://gitlab.com/dblaber/rustmesh", tag = "v0.1.1" }
-rustmesh-meshtastic = { git = "https://gitlab.com/dblaber/rustmesh", tag = "v0.1.1" }
-rustmesh-meshcore = { git = "https://gitlab.com/dblaber/rustmesh", tag = "v0.1.1" }
+rustmesh-ch341 = { git = "https://gitlab.com/dblaber/rustmesh", tag = "dev" }
+rustmesh-sx1262 = { git = "https://gitlab.com/dblaber/rustmesh", tag = "dev" }
+rustmesh-spidev = { git = "https://gitlab.com/dblaber/rustmesh", tag = "dev" }
+rustmesh-radio = { git = "https://gitlab.com/dblaber/rustmesh", tag = "dev" }
+rustmesh-airtime = { git = "https://gitlab.com/dblaber/rustmesh", tag = "dev" }
+rustmesh-sim = { git = "https://gitlab.com/dblaber/rustmesh", tag = "dev" }
+rustmesh-meshtastic = { git = "https://gitlab.com/dblaber/rustmesh", tag = "dev" }
+rustmesh-meshcore = { git = "https://gitlab.com/dblaber/rustmesh", tag = "dev" }
 
 [profile.release]
 lto = true

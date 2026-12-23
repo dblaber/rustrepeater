@@ -918,12 +918,12 @@ dependencies = [
 [[package]]
 name = "rustmesh-airtime"
 version = "0.1.1"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.1.1#ba26427b474e52be948276a1d4ae15506108a8f0"
+source = "git+https://gitlab.com/dblaber/rustmesh?tag=dev#d32a6e86e5b92985afff64f19bc3b624b9ddb699"
 
 [[package]]
 name = "rustmesh-ch341"
 version = "0.1.1"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.1.1#ba26427b474e52be948276a1d4ae15506108a8f0"
+source = "git+https://gitlab.com/dblaber/rustmesh?tag=dev#d32a6e86e5b92985afff64f19bc3b624b9ddb699"
 dependencies = [
  "rusb",
  "thiserror",
@@ -932,7 +932,7 @@ dependencies = [
 [[package]]
 name = "rustmesh-meshcore"
 version = "0.1.1"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.1.1#ba26427b474e52be948276a1d4ae15506108a8f0"
+source = "git+https://gitlab.com/dblaber/rustmesh?tag=dev#d32a6e86e5b92985afff64f19bc3b624b9ddb699"
 dependencies = [
  "aes",
  "base64",
@@ -947,7 +947,7 @@ dependencies = [
 [[package]]
 name = "rustmesh-meshtastic"
 version = "0.1.1"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.1.1#ba26427b474e52be948276a1d4ae15506108a8f0"
+source = "git+https://gitlab.com/dblaber/rustmesh?tag=dev#d32a6e86e5b92985afff64f19bc3b624b9ddb699"
 dependencies = [
  "aes",
  "base64",
@@ -964,7 +964,7 @@ dependencies = [
 [[package]]
 name = "rustmesh-radio"
 version = "0.1.1"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.1.1#ba26427b474e52be948276a1d4ae15506108a8f0"
+source = "git+https://gitlab.com/dblaber/rustmesh?tag=dev#d32a6e86e5b92985afff64f19bc3b624b9ddb699"
 dependencies = [
  "anyhow",
  "rustmesh-airtime",
@@ -977,7 +977,7 @@ dependencies = [
 [[package]]
 name = "rustmesh-sim"
 version = "0.1.1"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.1.1#ba26427b474e52be948276a1d4ae15506108a8f0"
+source = "git+https://gitlab.com/dblaber/rustmesh?tag=dev#d32a6e86e5b92985afff64f19bc3b624b9ddb699"
 dependencies = [
  "rustmesh-airtime",
  "rustmesh-sx1262",
@@ -986,7 +986,7 @@ dependencies = [
 [[package]]
 name = "rustmesh-spidev"
 version = "0.1.1"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.1.1#ba26427b474e52be948276a1d4ae15506108a8f0"
+source = "git+https://gitlab.com/dblaber/rustmesh?tag=dev#d32a6e86e5b92985afff64f19bc3b624b9ddb699"
 dependencies = [
  "anyhow",
  "gpio-cdev",
@@ -997,7 +997,7 @@ dependencies = [
 [[package]]
 name = "rustmesh-sx1262"
 version = "0.1.1"
-source = "git+https://gitlab.com/dblaber/rustmesh?tag=v0.1.1#ba26427b474e52be948276a1d4ae15506108a8f0"
+source = "git+https://gitlab.com/dblaber/rustmesh?tag=dev#d32a6e86e5b92985afff64f19bc3b624b9ddb699"
 dependencies = [
  "rustmesh-airtime",
  "thiserror",
@@ -1241,18 +1241,18 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "7b7327c14fbbaded77b23f1429185cf047428534ba6ca9f748e5cc2dcafc32ba"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "b986a5e7f7af45e778b1dfb9aa98546d812c3bb6b7250d58fefc5014e90b8e7b"
 dependencies = [
  "proc-macro2",
  "quote",

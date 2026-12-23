@@ -44,7 +44,7 @@ LIBS_MIRROR = f"https://github.com/{GITHUB_USER}/rustmesh"
 #: (`v0.1.0`), which is why `v0.1.0` is now frozen where it stood and the
 #: floating role moved to `dev`.
 LIBS_DEV_TAG = "dev"
-LIBS_RELEASE_TAG = "v0.1.0"
+LIBS_RELEASE_TAG = "v0.1.1"
 
 #: The application tree (repo B).
 APP_URL = f"https://gitlab.com/{GITLAB_GROUP}/rustrepeater"
