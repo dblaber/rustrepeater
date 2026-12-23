@@ -99,5 +99,5 @@
 
 /* And the glyph goes: the word is the label, and three glyphs beside it are the
    width the build chip wants. */
-.theme-compact .theme-pick { font-size: 11.5px; padding: 4px 2px; }
+.theme-compact .theme-pick { min-width: 44px; font-size: 11.5px; padding: 4px 6px; }
 .theme-compact .theme-pick svg { display: none; }

@@ -2015,14 +2015,15 @@ export interface UsageRow {
    * daemon older than this field. */
   tx_ms?: number;
   /** Meshtastic-style window occupancy: received + transmitted airtime / the
-   * window, under either scan basis. `lower_bound` says whether it is a floor. */
-  channel_util_pct?: number;
-  /** This radio's own TX airtime / the window. */
-  tx_util_pct?: number;
-  /** True when `channel_util_pct` is a floor: always under `cad` (a probe cycle
-   * samples the air), and under a dwell plan whenever it did not watch or transmit
-   * for the whole window. */
-  lower_bound?: boolean;
+   * window, under either scan basis. Absent when no RX watch, heard airtime, or
+   * TX airtime was recorded; probes alone do not measure it. */
+  channel_util_pct?: number | null;
+  /** This radio's own TX airtime / the window, on the same measurement gate. */
+  tx_util_pct?: number | null;
+  /** True for a measured CAD row and for a dwell gap beyond the one-bucket edge
+   * tolerance. False only suppresses that bookkeeping marker; null means the
+   * utilization itself is unmeasured. */
+  lower_bound?: boolean | null;
   listened_ms: number;
   cad_probes?: number;
   cad_busy?: number;

@@ -623,9 +623,10 @@ pub struct SlotMinute {
     /// our own TX airtime / the minute), under either scan basis. `null` when
     /// that minute was not measured.
     pub channel_util_pct: Option<f64>,
-    /// Whether `channel_util_pct` is a floor: a dwell minute that watched or
-    /// transmitted for less than the minute, and every CAD minute, which samples
-    /// the air. `null` when the value itself is absent.
+    /// Whether `channel_util_pct` is marked as a floor: measured CAD minutes,
+    /// including a zero-probe fallback, and dwell minutes with more than the
+    /// one-bucket edge tolerance unaccounted for. `null` when utilization is
+    /// unmeasured; `false` is not a claim of complete coverage.
     pub channel_util_lower_bound: Option<bool>,
     /// This radio's own TX airtime / the minute, as a percentage.
     pub tx_util_pct: Option<f64>,
@@ -1367,8 +1368,8 @@ impl ChannelCondition {
             ));
         } else {
             caveats.push(format!(
-                "this slot is the plan's only air: it was receiving for {}% of the \
-                     {window_s}s window, so these are the gaps between frames we heard",
+                "this slot is the plan's only air: the ring watched {}% of the \
+                     {window_s}s window; unwatched time is unmeasured",
                 watched_pct(watched, window_s)
             ));
         }
@@ -1428,8 +1429,13 @@ impl ChannelCondition {
         let false_pre: u64 = rows.iter().map(|s| u64::from(s.cad_false_pre)).sum();
         let late: u64 = rows.iter().map(|s| u64::from(s.cad_late)).sum();
         let window_ms = u64::from(window_s) * 1000;
-        let tx_util_pct = (tx_air_ms > 0 || watched > 0)
-            .then(|| round2((tx_air_ms as f64 * 100.0 / window_ms as f64).min(100.0)));
+        // Probes measure `busy_pct`, not the airtime numerator. A utilization
+        // value exists only when the ring has RX watch time, heard airtime, or
+        // TX airtime; a probe-only row therefore stays null rather than 0 %.
+        let measured = watched > 0 || tx_air_ms > 0 || occupied_ms > 0;
+        let tx_util_pct =
+            measured.then(|| round2((tx_air_ms as f64 * 100.0 / window_ms as f64).min(100.0)));
+        const UNMEASURED_CAVEAT: &str = "channel_util_pct and tx_util_pct are absent: no RX watch, heard airtime, or TX airtime was recorded";
 
         if cad && probes > 0 {
             // Two different questions, so two different numbers: `busy_pct` is how
@@ -1443,10 +1449,12 @@ impl ChannelCondition {
                 busy_pct: Some(round2(busy_probes as f64 * 100.0 / probes as f64)),
                 occupied_ms,
                 tx_ms: tx_air_ms,
-                channel_util_pct: Some(round2(
-                    ((occupied_ms.saturating_add(tx_air_ms)) as f64 * 100.0 / window_ms as f64)
-                        .min(100.0),
-                )),
+                channel_util_pct: measured.then(|| {
+                    round2(
+                        ((occupied_ms.saturating_add(tx_air_ms)) as f64 * 100.0 / window_ms as f64)
+                            .min(100.0),
+                    )
+                }),
                 tx_util_pct,
                 // A CAD plan samples the air: it is never receiving for the whole
                 // window, so its figure is a floor by construction and the field
@@ -1454,7 +1462,7 @@ impl ChannelCondition {
                 // here too — the scan loop's tick belongs to the slot it just
                 // probed — but it is not what decides the marker: even a fully
                 // accounted probe cycle leaves the time between two visits unseen.
-                lower_bound: true,
+                lower_bound: measured.then_some(true),
                 listened_ms: watched,
                 cad_probes: Some(probes),
                 cad_busy: Some(busy_probes),
@@ -1465,41 +1473,55 @@ impl ChannelCondition {
                 cad_false_pre: Some(false_pre),
                 cad_late: Some(late),
                 false_pct: Some(round2(false_hits as f64 * 100.0 / probes as f64)),
-                caveats: vec![
-                    format!(
-                        "busy_pct is the CAD busy fraction: {busy_probes} of {probes} \
-                             probes detected a preamble — how often something was transmitting \
-                             when we looked. A preamble is not a completed packet"
-                    ),
-                    format!(
-                        "channel_util_pct is (heard + TX airtime) / the {window_s}s window — the \
-                         Meshtastic arithmetic, not the probe fraction. A CAD plan is not \
-                         always listening: a lower bound"
-                    ),
-                    format!(
-                        "occupied_ms ({occupied_ms} ms) is airtime of frames completed in RX \
-                             this window, not the probe total. tx_ms ({tx_air_ms} ms) is our TX \
-                             airtime; tx_util_pct is that over the window"
-                    ),
-                    format!(
-                        "false_pct is the false-detection fraction: {false_hits} of \
-                             {probes} probes ({false_pre} with the preamble bit latched) \
-                             found nothing by the header deadline. The denominator is \
-                             completed probes; the {late} that produced no CAD_DONE are \
-                             cad_late"
-                    ),
-                ],
+                caveats: {
+                    let mut caveats = vec![
+                        format!(
+                            "busy_pct is the CAD busy fraction: {busy_probes} of {probes} \
+                                 probes detected a preamble — how often something was transmitting \
+                                 when we looked. A preamble is not a completed packet"
+                        ),
+                        format!(
+                            "channel_util_pct is (heard + TX airtime) / the {window_s}s window — the \
+                             Meshtastic arithmetic, not the probe fraction. A measured CAD figure \
+                             is a lower bound"
+                        ),
+                        format!(
+                            "occupied_ms ({occupied_ms} ms) is airtime of frames completed in RX \
+                                 this window, not the probe total. tx_ms ({tx_air_ms} ms) is our TX \
+                                 airtime"
+                        ),
+                        format!(
+                            "false_pct is the false-detection fraction: {false_hits} of \
+                                 {probes} probes ({false_pre} with the preamble bit latched) \
+                                 found nothing by the header deadline. The denominator is \
+                                 completed probes; the {late} that produced no CAD_DONE are \
+                                 cad_late"
+                        ),
+                    ];
+                    if !measured {
+                        caveats.push(UNMEASURED_CAVEAT.to_string());
+                    }
+                    caveats
+                },
             };
         }
-        let accounted_ms = watched.saturating_add(tx_air_ms).min(window_ms);
-        let measured = watched > 0 || tx_air_ms > 0;
+        // A frame's airtime is part of its RX watch, not an additional period.
+        // `max` therefore counts a boundary frame without double-counting a
+        // watch tick that landed in the adjacent bucket. TX is separate and is
+        // added to that observed span.
+        let accounted_ms = watched
+            .max(occupied_ms)
+            .saturating_add(tx_air_ms)
+            .min(window_ms);
         // The accounting is per daemon second and a tick longer than
         // `engine::WATCH_TICK_MAX` is dropped rather than truncated, so a slot
         // that was watched for the whole window still reports a gap of a few
-        // hundred ms at its edges. Calling that unseen air would mark every
-        // figure a floor and make the marker mean nothing; a gap of more than
-        // one bucket is the smallest difference the store can actually show.
-        let lower_bound = measured && window_ms.saturating_sub(accounted_ms) > USAGE_EDGE_SLACK_MS;
+        // hundred ms at its edges. The one-bucket tolerance suppresses that
+        // bookkeeping marker; it is not a proof that every millisecond was seen.
+        // A measured CAD row is a floor by plan shape, including the zero-probe
+        // fallback; an unmeasured row has no floor claim at all.
+        let lower_bound =
+            measured.then_some(cad || window_ms.saturating_sub(accounted_ms) > USAGE_EDGE_SLACK_MS);
         let channel_util_pct = measured.then(|| {
             round2(
                 ((occupied_ms.saturating_add(tx_air_ms)) as f64 * 100.0 / window_ms as f64)
@@ -1513,26 +1535,31 @@ impl ChannelCondition {
                      never counted"
                     .to_string()
             } else {
-                "this slot is the plan's only air, so nothing was ceded to another slot: the \
-                     figures are lowered only by a frame still arriving as the window closed"
-                    .to_string()
+                "this slot is the plan's only air; unwatched time is still unmeasured".to_string()
             },
             format!(
-                "basis is frame airtime / {} ms the slot was receiving during the \
-                 {window_s}s window, not / the window itself",
-                watched
+                "busy_pct is frame airtime / {watched} ms of receiving on this slot; \
+                 channel_util_pct uses the {window_s}s window"
             ),
             format!(
                 "channel_util_pct is (heard-frame airtime + our TX airtime) / the {window_s}s \
                  window — Meshtastic's arithmetic, per slot. tx_util_pct is our TX airtime alone"
             ),
         ];
-        if lower_bound {
-            caveats.push(format!(
-                "channel_util_pct is a LOWER BOUND: watched or transmitting for \
-                     {accounted_ms} of {window_ms} ms; the rest was another slot's turn, or a \
-                     tick too long to attribute to listening"
-            ));
+        if !measured {
+            caveats.push(UNMEASURED_CAVEAT.to_string());
+        } else if lower_bound == Some(true) {
+            if cad {
+                caveats.push(
+                    "channel_util_pct is a LOWER BOUND: a CAD plan samples the air between visits"
+                        .to_string(),
+                );
+            } else {
+                caveats.push(format!(
+                    "channel_util_pct is a LOWER BOUND: {accounted_ms} of {window_ms} ms was \
+                         watched or transmitted; the rest was not observed"
+                ));
+            }
         }
         if cad {
             caveats.push(
@@ -1589,7 +1616,7 @@ impl ChannelCondition {
     /// floor is absent when no read was plausible, the gap when fewer than two
     /// frames landed, the usage when the slot was not watched at all. A `null` on
     /// a chart is a fact about the daemon's knowledge; a `0` would be a lie.
-    pub fn minute(&self, minute: u64) -> CondMinute {
+    pub fn minute(&self, minute: u64, cad: bool) -> CondMinute {
         let lo = minute * 60;
         let hi = lo + 60;
         let mut floors: Vec<i16> = self
@@ -1632,30 +1659,20 @@ impl ChannelCondition {
         };
         // The window occupancy chart follows Meshtastic's arithmetic: received
         // airtime plus our own TX airtime over the minute, under **either** scan
-        // basis. The denominator is the minute itself, not the seconds the ring
-        // happened to cover, so a partial minute is a lower bound rather than a
-        // percentage of fewer seconds dressed up as one — and a CAD minute is a
-        // lower bound whatever it covers, because that plan samples the air.
+        // basis. Probes alone do not measure that numerator. The denominator is
+        // the minute itself, not the seconds the ring happened to cover. A
+        // measured CAD minute is a floor even when its zero-probe fallback has
+        // no probe fraction; an unmeasured minute has a null floor flag.
         let span_ms = 60_000u64;
-        let channel_util_pct = if probes > 0 || watched > 0 || tx_air > 0 {
-            Some(round2(
-                ((occupied.saturating_add(tx_air)) as f64 * 100.0 / span_ms as f64).min(100.0),
-            ))
-        } else {
-            None
-        };
-        let channel_util_lower_bound = if probes > 0 {
-            Some(true)
-        } else if watched > 0 || tx_air > 0 {
-            Some(
-                span_ms.saturating_sub(watched.saturating_add(tx_air).min(span_ms))
-                    > USAGE_EDGE_SLACK_MS,
-            )
-        } else {
-            None
-        };
-        let tx_util_pct = (span_ms > 0 && (tx_air > 0 || watched > 0))
-            .then(|| round2((tx_air as f64 * 100.0 / span_ms as f64).min(100.0)));
+        let measured = watched > 0 || tx_air > 0 || occupied > 0;
+        let accounted_ms = watched.max(occupied).saturating_add(tx_air).min(span_ms);
+        let channel_util_pct = measured.then(|| {
+            round2(((occupied.saturating_add(tx_air)) as f64 * 100.0 / span_ms as f64).min(100.0))
+        });
+        let channel_util_lower_bound =
+            measured.then_some(cad || span_ms.saturating_sub(accounted_ms) > USAGE_EDGE_SLACK_MS);
+        let tx_util_pct =
+            measured.then(|| round2((tx_air as f64 * 100.0 / span_ms as f64).min(100.0)));
         // The false-alarm counters are sums over the minute's rows, and they are
         // answered only when the minute holds a CAD observation: a dwell run
         // never notes one (so the column stays `null`, which is "the daemon does
@@ -1695,9 +1712,11 @@ pub struct CondMinute {
     /// our own TX airtime over the minute, under either scan basis. `None` means
     /// the minute was not measured, never 0 %.
     pub channel_util_pct: Option<f64>,
-    /// Whether [`Self::channel_util_pct`] is a floor: a dwell minute that watched
-    /// or transmitted for less than the minute, and every CAD minute. `None` when
-    /// no value was measured.
+    /// Whether [`Self::channel_util_pct`] is marked as a floor. Measured CAD
+    /// minutes are floors, including a zero-probe fallback. A dwell minute is a
+    /// floor when more than [`USAGE_EDGE_SLACK_MS`] was unaccounted for;
+    /// `Some(false)` is only the bookkeeping tolerance, not complete coverage.
+    /// `None` means no utilization was measured.
     pub channel_util_lower_bound: Option<bool>,
     /// This radio's own TX airtime / the minute, as a percentage.
     pub tx_util_pct: Option<f64>,
@@ -1819,8 +1838,8 @@ pub struct UsageRow {
     /// Meshtastic-style channel occupancy for the window:
     /// `(heard-frame airtime + our TX airtime) / window`, as a percentage. The
     /// same arithmetic under **both** scan bases, so the number is comparable
-    /// across them, and a **lower bound** under both: [`Self::lower_bound`] says
-    /// which half of that claim this row can prove on its own.
+    /// across them. [`Self::lower_bound`] says whether the row is marked as a
+    /// floor; it is `None` when no utilization was measured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_util_pct: Option<f64>,
     /// This radio's own TX airtime / the window, as a percentage. Meshtastic's
@@ -1828,12 +1847,12 @@ pub struct UsageRow {
     /// requested window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx_util_pct: Option<f64>,
-    /// True when [`Self::channel_util_pct`] is a floor. A dwell slot is one when
-    /// it left more than [`USAGE_EDGE_SLACK_MS`] of the window unwatched and
-    /// untransmitted (so: another slot's turn, or ticks too long to attribute); a
-    /// CAD slot always is, because a probe cycle samples the air rather than
-    /// listening to it.
-    pub lower_bound: bool,
+    /// Whether [`Self::channel_util_pct`] is marked as a floor. `None` means the
+    /// utilization itself is unmeasured. A measured CAD row is always a floor;
+    /// a dwell row is one when more than [`USAGE_EDGE_SLACK_MS`] of the window
+    /// was not accounted for. `Some(false)` only suppresses the bookkeeping
+    /// marker within that tolerance — it is not proof of complete coverage.
+    pub lower_bound: Option<bool>,
     pub listened_ms: u64,
     /// CAD mode only: a dwell scan issues no probes.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2892,6 +2911,7 @@ impl Shared {
         // minutes they reach get a floor, a gap and a usage figure. The rest stay
         // `null`, which `/api/metrics` says once in its caveats rather than
         // implying that the floor was unmeasurable for the other 11 hours.
+        let cad = self.scan_mode() == SCAN_MODE_CAD;
         let conds = self.conditions.lock().unwrap_or_else(|p| p.into_inner());
         let oldest = conds.iter().filter_map(|c| c.oldest_epoch()).min();
         if let Some(oldest) = oldest {
@@ -2901,7 +2921,7 @@ impl Shared {
                 }
                 for (i, s) in b.slots.iter_mut().enumerate() {
                     let Some(c) = conds.get(i) else { continue };
-                    let m = c.minute(b.minute);
+                    let m = c.minute(b.minute, cad);
                     s.noise_dbm = m.noise_dbm;
                     s.median_gap_ms = m.median_gap_ms;
                     s.busy_pct = m.busy_pct;
@@ -4519,7 +4539,7 @@ mod tests {
         assert_eq!(v.usage.cad_late, Some(0));
         assert_eq!(v.usage.false_pct, Some(0.0));
 
-        let m = c.minute(unix_now() / 60);
+        let m = c.minute(unix_now() / 60, true);
         assert_eq!(
             m.cad_false_hits,
             Some(0),
@@ -4528,7 +4548,7 @@ mod tests {
         assert_eq!(m.cad_late, Some(0));
 
         let empty = ChannelCondition::default();
-        let m = empty.minute(unix_now() / 60);
+        let m = empty.minute(unix_now() / 60, false);
         assert!(
             m.cad_false_hits.is_none(),
             "no observation: absent, never 0"
@@ -4561,14 +4581,14 @@ mod tests {
             "300 ms of airtime / the 60 s window"
         );
         assert_eq!(u.tx_util_pct, Some(0.33));
-        assert!(u.lower_bound, "only 1 s of the window watched");
+        assert_eq!(u.lower_bound, Some(true), "only 1 s of the window watched");
         let caveats = u.caveats.join(" | ");
         assert!(caveats.contains("LOWER BOUND"), "{caveats}");
         assert!(caveats.contains("Meshtastic"), "{caveats}");
 
         // The minute uses the same 60 s denominator as the window; the one
         // second the ring covers is therefore honestly a lower bound.
-        let m = c.minute(unix_now() / 60);
+        let m = c.minute(unix_now() / 60, false);
         assert_eq!(m.channel_util_pct, Some(0.5));
         assert_eq!(m.tx_util_pct, Some(0.33));
         assert_eq!(
@@ -4579,31 +4599,88 @@ mod tests {
     }
 
     #[test]
+    fn probe_only_cad_rows_do_not_invent_zero_utilization() {
+        let mut c = ChannelCondition::default();
+        c.note_cad(false);
+        let u = c.view_plan(unix_now(), 60, true, 250, true).usage;
+        assert_eq!(u.basis, "cad");
+        assert_eq!(u.busy_pct, Some(0.0), "the probe fraction is measured");
+        assert_eq!(u.channel_util_pct, None, "probes are not airtime");
+        assert_eq!(u.tx_util_pct, None);
+        assert_eq!(u.lower_bound, None, "there is no value to qualify");
+
+        let m = c.minute(unix_now() / 60, true);
+        assert_eq!(m.channel_util_pct, None);
+        assert_eq!(m.tx_util_pct, None);
+        assert_eq!(m.channel_util_lower_bound, None);
+    }
+
+    #[test]
+    fn heard_airtime_without_a_watch_tick_is_still_measured() {
+        // A frame can land in the bucket adjacent to its watch tick. Its known
+        // airtime is still a measurement and must not be discarded.
+        let mut c = ChannelCondition::default();
+        c.note_frame(Stamp::now(), Some(-70), 400);
+        let u = c.view_plan(unix_now(), 60, false, 250, true).usage;
+        assert_eq!(u.occupied_ms, 400);
+        assert_eq!(u.channel_util_pct, Some(0.67));
+        assert_eq!(u.tx_util_pct, Some(0.0));
+        assert_eq!(u.lower_bound, Some(true));
+
+        let m = c.minute(unix_now() / 60, false);
+        assert_eq!(m.channel_util_pct, Some(0.67));
+        assert_eq!(m.tx_util_pct, Some(0.0));
+        assert_eq!(m.channel_util_lower_bound, Some(true));
+    }
+
+    #[test]
+    fn unmeasured_rows_have_no_utilization_or_floor_claim() {
+        let c = ChannelCondition::default();
+        let dwell = c.view_plan(unix_now(), 60, false, 250, true).usage;
+        assert_eq!(dwell.channel_util_pct, None);
+        assert_eq!(dwell.lower_bound, None);
+
+        // A CAD-mode window with no probes uses the fallback row, but still
+        // has no measurement to call either zero or complete.
+        let cad = c.view_plan(unix_now(), 60, true, 250, true).usage;
+        assert_eq!(cad.basis, "heard_frames");
+        assert_eq!(cad.channel_util_pct, None);
+        assert_eq!(cad.lower_bound, None);
+        let m = c.minute(unix_now() / 60, true);
+        assert_eq!(m.channel_util_pct, None);
+        assert_eq!(m.channel_util_lower_bound, None);
+    }
+
+    #[test]
     fn a_slot_that_held_the_window_is_not_marked_a_floor() {
         // The lower-bound marker is the only thing that tells a reader a figure
         // is a floor, so it must not be lit by bookkeeping. The per-second ring
         // plus `WATCH_TICK_MAX` always lose a few hundred ms at a window's
-        // edges; a slot that was watched for the rest of it is a complete
-        // measurement and says so.
+        // edges. The tolerance suppresses that marker; it does not prove that
+        // every millisecond was observed.
         let mut c = ChannelCondition::default();
         c.note_watch(120_000 - 380);
         let u = c.view_plan(unix_now(), 120, false, 250, true).usage;
-        assert!(
-            !u.lower_bound,
-            "a 380 ms edge gap is bookkeeping, not unseen air"
+        assert_eq!(
+            u.lower_bound,
+            Some(false),
+            "a 380 ms edge gap is bookkeeping, not a completeness claim"
         );
         assert_eq!(u.listened_ms, 119_620);
 
         // A second of unaccounted time is the smallest gap the store can tell
         // apart from a second the radio spent elsewhere, so that is where the
-        // marker appears — and the caveat names the two causes.
+        // marker appears — and the caveat names the unobserved remainder.
         let mut c = ChannelCondition::default();
         c.note_watch(120_000 - 5_000);
         let u = c.view_plan(unix_now(), 120, false, 250, true).usage;
-        assert!(u.lower_bound, "5 s of the window is another slot's turn");
+        assert_eq!(
+            u.lower_bound,
+            Some(true),
+            "5 s of the window was not observed"
+        );
         let caveats = u.caveats.join(" | ");
-        assert!(caveats.contains("another slot's turn"), "{caveats}");
-        assert!(caveats.contains("tick too long"), "{caveats}");
+        assert!(caveats.contains("not observed"), "{caveats}");
     }
 
     #[test]
@@ -4672,7 +4749,7 @@ mod tests {
         c.note_cad(false);
         c.note_cad_false(false);
         c.note_cad_late();
-        let m = c.minute(minute);
+        let m = c.minute(minute, true);
         assert_eq!(
             (m.cad_false_hits, m.cad_false_pre, m.cad_late),
             (Some(2), Some(1), Some(1))
@@ -4680,7 +4757,7 @@ mod tests {
 
         let mut only_late = ChannelCondition::default();
         only_late.note_cad_late();
-        let m = only_late.minute(minute);
+        let m = only_late.minute(minute, true);
         assert_eq!(
             (m.cad_false_hits, m.cad_late),
             (Some(0), Some(1)),
@@ -4688,7 +4765,7 @@ mod tests {
         );
 
         let quiet = ChannelCondition::default();
-        let m = quiet.minute(minute);
+        let m = quiet.minute(minute, false);
         assert!(m.cad_false_hits.is_none() && m.cad_late.is_none());
     }
 

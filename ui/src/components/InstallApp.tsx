@@ -101,6 +101,7 @@ export function Logout({ auth }: { auth: AuthApi }) {
     <button
       type="button"
       className="btn sm ghost"
+      style={{ justifyContent: "flex-start" }}
       title="Forget the password saved in this browser"
       onClick={() => auth.forget()}
     >

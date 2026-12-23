@@ -2100,24 +2100,21 @@ answers, computed per slot: `(heard-frame airtime + this radio's own TX airtime)
 the requested window`, where `tx_ms` is the transmit half and `tx_util_pct` is
 only that half. **The arithmetic is the same under both bases**, so a CAD run and
 a dwell run can be compared on it — what the probes measured stays in `busy_pct`,
-`cad_probes` and `cad_busy`. It is a **lower bound** under both, and
-`lower_bound` is the daemon's answer to which half of that claim the row can
-prove on its own: `true` when a dwell slot left more than a bucket of the window
-unwatched and untransmitted — the radio was elsewhere, and what it missed is unseen
-— and `true` for every `cad` row, because a probe cycle samples the air rather than
-listening to it. A dwell slot that left no more than one second of the window unaccounted
-(`USAGE_EDGE_SLACK_MS`) answers a complete figure: the store is bucketed per second
-and a loop tick too long to attribute is dropped rather than truncated, so a radio
-that never left its air still reports a few hundred ms of edge — marking *that* a
-floor would mark everything one. The plan's shape is part of this answer, not an
-inference a reader makes: `ChannelCondition::view_plan` is told whether the plan
-visits more than one air, and a one-slot run's caveats say *this slot is the plan's
-only air, so nothing was ceded to another slot* instead of blaming a scan cycle it
-does not run. `tx_util_pct` is Meshtastic's `airUtilTX` arithmetic over the
-requested window; Meshtastic itself uses one hour. Neither is a regulatory occupancy
-measurement, and no field here claims to be one. `busy_pct`, `channel_util_pct` and
-`tx_util_pct` are **absent** when nothing was watched or measured: "0 %" and "we did
-not look" are different answers, and only one of them is a fact about the air.
+`cad_probes` and `cad_busy`. Probes alone do not measure the airtime numerator:
+`channel_util_pct` and `tx_util_pct` are absent when the ring has no RX watch,
+heard airtime, or TX airtime. A measured CAD row is a **lower bound**, including
+the zero-probe fallback, because the plan samples the air rather than listening
+continuously. For a dwell row, `lower_bound` is true when more than
+`USAGE_EDGE_SLACK_MS` (one 1 s bucket) was unaccounted for. `false` only suppresses
+that bookkeeping marker within the tolerance; it is **not** a claim of complete
+coverage, and `null` means the utilization itself is unmeasured. The per-second
+ring can lose a few hundred ms at a window's edges, which is why the tolerance
+exists. A one-slot caveat says that unwatched time is still unmeasured; it does
+not blame another slot or claim that only a boundary frame was missed. `tx_util_pct`
+is Meshtastic's `airUtilTX` arithmetic over the requested window; Meshtastic
+itself uses one hour. Neither is a regulatory occupancy measurement, and no field
+here claims to be one. "0 %" and "we did not look" are different answers: an
+absent utilization is never rendered as a measured zero.
 
 ## Survey run — `GET /api/scan`
 
@@ -2330,9 +2327,11 @@ not `0` — a chart that drew 0 dBm, 0 % busy or 0 % channel utilization for the
 first eleven hours of a twelve-hour window would be inventing a quiet, clean
 channel out of a ring that had not started yet. `channel_util_pct` is the
 Meshtastic-style window occupancy (heard airtime + our TX airtime / the minute) and `tx_util_pct` its transmit half, the same sum under either
-scan basis; `channel_util_lower_bound` marks a floor — a dwell minute that
-watched or transmitted for less than the minute, and every CAD minute, which
-samples the air.
+scan basis. Probes alone do not measure it. `channel_util_lower_bound` is `null`
+when utilization is unmeasured, true for a measured CAD minute (including a
+zero-probe fallback), and true for a dwell minute with more than the one-bucket
+edge tolerance unaccounted for. `false` only suppresses that bookkeeping marker;
+it does not prove complete coverage.
 
 `decoded` is the one event-driven counter (there is no engine counter for
 decrypts, so it is incremented where the decrypt happens) and `neighbours` is a

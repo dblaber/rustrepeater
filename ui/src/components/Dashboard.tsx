@@ -232,13 +232,11 @@ export function Dashboard({ onShowBuild }: { onShowBuild: () => void }) {
   const phyTop = phy?.sources?.[0];
   const air = noise.data ? busiestAir(noise.data.slots) : null;
   // `lower_bound` is the daemon's own answer to "is this figure a floor": true
-  // when a dwell plan did not watch or transmit for the whole window, and always
-  // true under CAD, which samples the air instead of listening to it. Saying so
-  // is the difference between "this channel is quiet" and "we have not looked
-  // much" — and the second is what a repeater that visits three airs reports.
-  // The note's marker must mirror the number: `utilPct` drops `≥` at zero, and a
-  // `· floor` beside `0.0 %` would describe a marker the value does not carry.
-  const airFloor = Boolean(air?.lower && air.pct > 0);
+  // for measured CAD rows and for dwell gaps beyond the edge tolerance. Null
+  // means unmeasured, and false is only the tolerance — not complete coverage.
+  // The marker mirrors that flag even at zero: `≥ 0.0 %` still says unobserved
+  // air may have been busy.
+  const airFloor = air?.lower === true;
 
   return (
     <>

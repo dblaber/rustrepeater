@@ -453,6 +453,12 @@ mod tests {
         assert_eq!(u["cad_false_pre"], 0);
         assert_eq!(u["cad_late"], 0);
         assert_eq!(u["false_pct"], 0.0);
+        assert!(
+            u.get("channel_util_pct").is_none(),
+            "probes alone do not measure airtime: {u}"
+        );
+        assert!(u.get("tx_util_pct").is_none());
+        assert!(u["lower_bound"].is_null());
         let caveats = text(&u["caveats"]);
         assert!(
             caveats.contains("0 of 40 probes"),

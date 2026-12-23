@@ -300,16 +300,14 @@ function CadenceBlock({ row }: { row: CadenceRow }) {
 }
 
 /** Why a utilization figure is (or is not) a floor, in the shape the daemon
- * answered. A CAD plan samples the air, so its figure always is one; a dwell plan
- * is one only for the windows it did not hold, which is what `lower_bound` says.
- * The page may not claim a floor the daemon did not mark — a one-slot plan holds
- * its air all window and a card that still said "lower bound" there would be
- * describing a scan cycle that does not run. */
-function utilWhy(cad: boolean, lower: boolean): string {
+ * answered. `null` is unmeasured, not a complete window. A measured CAD row is
+ * a floor; a dwell row is one only beyond the daemon's edge tolerance. */
+function utilWhy(cad: boolean, lower: boolean | null | undefined): string {
+  if (lower === null) return "heard + TX airtime over the window; unmeasured";
   if (cad) return "heard + TX airtime over the window; a floor, because CAD samples the air";
   return lower
     ? "heard + TX airtime over the window; a floor — the plan did not hold it"
-    : "heard + TX airtime over the window; the plan held the whole window";
+    : "heard + TX airtime over the window; no floor marker after the edge tolerance";
 }
 
 function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
@@ -319,7 +317,7 @@ function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
   // probe counters exist at all, so the badge names that, not the formula.
   const basisLabel = cad ? "CAD probes too" : "airtime only";
   const basisTone = cad ? "teal" : row.basis === "heard_frames" ? "amber" : "dim";
-  const basisWhy = utilWhy(cad, row.lower_bound === true);
+  const basisWhy = utilWhy(cad, row.lower_bound);
   const util = row.channel_util_pct;
   const tx = isNum(row.tx_ms) ? ms(row.tx_ms) : "—";
   return (
@@ -501,8 +499,8 @@ export function NoisePanel({ data, loading, error, askedS }: NoisePanelProps) {
           Noise floor = instantaneous RSSI while receiving, with no frame pending — not packet RSSI; both use dBm.
         </p>
         <p className="n">
-          Frame gaps = time between packets heard, including CRC/header failures. Channel use = CAD detections
-          over probes, or frame airtime over listening time.
+          Frame gaps include CRC/header failures; channel use = heard-frame airtime + TX airtime over
+          the window, with CAD probes reported separately as busy_pct.
         </p>
       </details>
 
@@ -590,7 +588,7 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
             {data.slots.map((row) => {
               const src = SOURCES[row.noise.source] ?? UNKNOWN_SOURCE;
               const utilKnown = isNum(row.usage.channel_util_pct);
-              const utilHint = utilWhy(row.usage.basis === "cad", row.usage.lower_bound === true);
+              const utilHint = utilWhy(row.usage.basis === "cad", row.usage.lower_bound);
               const histMax = Math.max(1, ...row.noise.hist.map((b) => b.n));
               const histTotal = row.noise.hist.reduce((a, b) => a + b.n, 0);
               return (

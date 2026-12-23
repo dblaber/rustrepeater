@@ -46,7 +46,9 @@
    are also on the Overview (its Build row opens the same dialog), so this is the
    copy that steps aside first. */
 @media (max-width: 1120px) {
-  .session-bar .version {
+  /* build-about.css gives the chip a more specific display:flex rule. This
+     selector must win that specificity, not merely win the cascade by order. */
+  .session-bar .session-inner .version.build-version {
     display: none;
   }
 }
