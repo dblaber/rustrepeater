@@ -303,6 +303,7 @@ function CadenceBlock({ row }: { row: CadenceRow }) {
  * answered. `null` is unmeasured, not a complete window. A measured CAD row is
  * a floor; a dwell row is one only beyond the daemon's edge tolerance. */
 function utilWhy(cad: boolean, lower: boolean | null | undefined): string {
+  if (lower === undefined) return "heard + TX airtime over the window; floor status unknown";
   if (lower === null) return "heard + TX airtime over the window; unmeasured";
   if (cad) return "heard + TX airtime over the window; a floor, because CAD samples the air";
   return lower
@@ -311,13 +312,15 @@ function utilWhy(cad: boolean, lower: boolean | null | undefined): string {
 }
 
 function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
-  const cad = row.basis === "cad";
+  const probeBasis = row.basis === "cad";
+  const cadMode = scanMode === "cad";
   // The utilization is the same arithmetic under both bases now (airtime over the
   // window, as Meshtastic reports it); what the basis still decides is whether the
-  // probe counters exist at all, so the badge names that, not the formula.
-  const basisLabel = cad ? "CAD probes too" : "airtime only";
-  const basisTone = cad ? "teal" : row.basis === "heard_frames" ? "amber" : "dim";
-  const basisWhy = utilWhy(cad, row.lower_bound);
+  // probe counters exist at all, so the badge names that, not the formula. The
+  // scan mode, not that fallback basis, decides the floor explanation.
+  const basisLabel = probeBasis ? "CAD probes too" : "airtime only";
+  const basisTone = probeBasis ? "teal" : row.basis === "heard_frames" ? "amber" : "dim";
+  const basisWhy = utilWhy(cadMode, row.lower_bound);
   const util = row.channel_util_pct;
   const tx = isNum(row.tx_ms) ? ms(row.tx_ms) : "—";
   return (
@@ -379,7 +382,7 @@ function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
           A late CAD is no verdict and a false hit is not the noise floor, so
           the three never share a column with the probe fractions above. Only
           a daemon that grades probes sends them; an older one hides the group. */}
-      {cad && (isNum(row.cad_false_hits) || isNum(row.cad_false_pre) || isNum(row.cad_late)) ? (
+      {probeBasis && (isNum(row.cad_false_hits) || isNum(row.cad_false_pre) || isNum(row.cad_late)) ? (
         <div className="noise-false">
           <div className="noise-false-cols" role="group" aria-label="CAD false-alarm accounting">
             <span
@@ -588,7 +591,7 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
             {data.slots.map((row) => {
               const src = SOURCES[row.noise.source] ?? UNKNOWN_SOURCE;
               const utilKnown = isNum(row.usage.channel_util_pct);
-              const utilHint = utilWhy(row.usage.basis === "cad", row.usage.lower_bound);
+              const utilHint = utilWhy(data.scan_mode === "cad", row.usage.lower_bound);
               const histMax = Math.max(1, ...row.noise.hist.map((b) => b.n));
               const histTotal = row.noise.hist.reduce((a, b) => a + b.n, 0);
               return (

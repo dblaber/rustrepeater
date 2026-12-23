@@ -166,12 +166,12 @@ function UnassignedIdentities({ identities }: { identities: SlotIdentity[] }) {
  */
 function busiestAir(
   slots: ConditionView["slots"],
-): { slot: string; pct: number; lower: boolean } | null {
-  let best: { slot: string; pct: number; lower: boolean } | null = null;
+): { slot: string; pct: number; lower: boolean | null | undefined } | null {
+  let best: { slot: string; pct: number; lower: boolean | null | undefined } | null = null;
   for (const row of slots) {
     const pct = row.usage.channel_util_pct;
     if (typeof pct !== "number" || !Number.isFinite(pct)) continue;
-    if (!best || pct > best.pct) best = { slot: row.slot, pct, lower: row.usage.lower_bound === true };
+    if (!best || pct > best.pct) best = { slot: row.slot, pct, lower: row.usage.lower_bound };
   }
   return best;
 }
@@ -235,8 +235,10 @@ export function Dashboard({ onShowBuild }: { onShowBuild: () => void }) {
   // for measured CAD rows and for dwell gaps beyond the edge tolerance. Null
   // means unmeasured, and false is only the tolerance — not complete coverage.
   // The marker mirrors that flag even at zero: `≥ 0.0 %` still says unobserved
-  // air may have been busy.
+  // air may have been busy. An omitted flag from an older daemon is shown as
+  // `floor unknown`, never silently treated as false.
   const airFloor = air?.lower === true;
+  const airFloorUnknown = air?.lower === undefined;
 
   return (
     <>
@@ -310,10 +312,10 @@ export function Dashboard({ onShowBuild }: { onShowBuild: () => void }) {
             this one how loaded the channel is — what we heard included. */}
         <StatCard
           k="Channel use"
-          v={air ? utilPct(air.pct, airFloor) : "—"}
+          v={air ? utilPct(air.pct, air.lower) : "—"}
           n={
             air
-              ? `${air.slot} · busiest air${airFloor ? " · floor" : ""}`
+              ? `${air.slot} · busiest air${airFloor ? " · floor" : airFloorUnknown ? " · floor unknown" : ""}`
               : noise.error
                 ? "channel read failed"
                 : noise.data

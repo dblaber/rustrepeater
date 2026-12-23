@@ -2022,7 +2022,8 @@ export interface UsageRow {
   tx_util_pct?: number | null;
   /** True for a measured CAD row and for a dwell gap beyond the one-bucket edge
    * tolerance. False only suppresses that bookkeeping marker; null means the
-   * utilization itself is unmeasured. */
+   * utilization itself is unmeasured. Undefined means an older daemon omitted
+   * the flag, so the UI reports it as unknown. */
   lower_bound?: boolean | null;
   listened_ms: number;
   cad_probes?: number;

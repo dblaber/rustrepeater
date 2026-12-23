@@ -150,7 +150,8 @@ export function msTrim(n: number | null | undefined): string | null {
  *
  * `null` is unmeasured — this run has no airtime for that slot yet — and it is an
  * em dash, never 0 %. `lowerBound: false` only suppresses the marker within the
- * daemon's edge tolerance; it is not a claim of complete coverage.
+ * daemon's edge tolerance; it is not a claim of complete coverage. An undefined
+ * flag from an older daemon is unknown, not false.
  */
 export function utilPct(
   pct: number | null | undefined,

@@ -1528,24 +1528,25 @@ impl ChannelCondition {
                     .min(100.0),
             )
         });
-        let mut caveats = vec![
-            if shared {
+        let mut caveats = Vec::new();
+        if !cad {
+            caveats.push(if shared {
                 "a time-sliced scan hears only a fraction of the traffic: busy_pct is a LOWER \
-                     BOUND — a packet that starts while another slot is being listened to is \
-                     never counted"
+                         BOUND — a packet that starts while another slot is being listened to is \
+                         never counted"
                     .to_string()
             } else {
                 "this slot is the plan's only air; unwatched time is still unmeasured".to_string()
-            },
-            format!(
-                "busy_pct is frame airtime / {watched} ms of receiving on this slot; \
-                 channel_util_pct uses the {window_s}s window"
-            ),
-            format!(
-                "channel_util_pct is (heard-frame airtime + our TX airtime) / the {window_s}s \
-                 window — Meshtastic's arithmetic, per slot. tx_util_pct is our TX airtime alone"
-            ),
-        ];
+            });
+        }
+        caveats.push(format!(
+            "busy_pct is frame airtime / {watched} ms of receiving on this slot; \
+             channel_util_pct uses the {window_s}s window"
+        ));
+        caveats.push(format!(
+            "channel_util_pct is (heard-frame airtime + our TX airtime) / the {window_s}s \
+             window — Meshtastic's arithmetic, per slot. tx_util_pct is our TX airtime alone"
+        ));
         if !measured {
             caveats.push(UNMEASURED_CAVEAT.to_string());
         } else if lower_bound == Some(true) {
@@ -4631,6 +4632,20 @@ mod tests {
         assert_eq!(m.channel_util_pct, Some(0.67));
         assert_eq!(m.tx_util_pct, Some(0.0));
         assert_eq!(m.channel_util_lower_bound, Some(true));
+    }
+
+    #[test]
+    fn zero_probe_cad_fallback_does_not_use_dwell_caveat() {
+        let mut c = ChannelCondition::default();
+        c.note_watch(1_000);
+        let u = c.view_plan(unix_now(), 60, true, 250, true).usage;
+        let text = u.caveats.join(" | ");
+        assert!(
+            !text.contains("time-sliced scan"),
+            "a CAD fallback is not a dwell scan: {text}"
+        );
+        assert!(text.contains("no CAD probe"), "{text}");
+        assert!(text.contains("CAD plan samples"), "{text}");
     }
 
     #[test]
