@@ -115,9 +115,9 @@ pub async fn metrics(State(api): State<Arc<Api>>, Query(q): Query<MetricsQ>) -> 
         "condition": {
             "oldest_epoch": api.shared.condition_oldest_epoch(),
             "caveats": [
-                "noise_dbm, median_gap_ms, busy_pct, channel_util_pct and tx_util_pct come from the shorter history GET /api/noise reads (about 15 minutes): null means the daemon has not measured that minute, not a 0 dBm floor or an idle channel",
-                "busy_pct is a LOWER BOUND with dwell because a frame that starts during another slot's receive window is not counted. With cad, it is the probe hit rate",
-                "channel_util_pct is heard-frame airtime plus this radio's TX airtime over the minute; it is a LOWER BOUND with dwell (see channel_util_lower_bound) and the probe hit rate with cad. tx_util_pct is only this radio's TX airtime",
+                "noise_dbm, median_gap_ms, busy_pct, channel_util_pct and tx_util_pct come from the shorter /api/noise history (~15 min): null is no measurement that minute, not a floor or idle air",
+                "busy_pct is a LOWER BOUND with dwell because a frame that starts while this slot was not receiving is not counted. With cad, it is the probe hit rate",
+                "channel_util_pct is heard-frame airtime plus this radio's TX airtime over the minute — a LOWER BOUND with dwell and with cad (see channel_util_lower_bound). tx_util_pct is only this radio's TX airtime",
                 "noise_dbm is a median of GetRssiInst reads taken in RX with no frame pending. If those reads fail or are rejected, no noise-floor column is shown",
                 "cad_false_hits, cad_false_pre and cad_late are per-minute sums, not gauges, and are null when the minute has no CAD observations; cad_late counts CAD commands that did not confirm, so they are excluded from both percentage denominators"
             ],

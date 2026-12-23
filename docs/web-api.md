@@ -2098,17 +2098,26 @@ preamble, not a completed frame.
 `channel_util_pct` is the same question Meshtastic's `channel_utilization`
 answers, computed per slot: `(heard-frame airtime + this radio's own TX airtime) /
 the requested window`, where `tx_ms` is the transmit half and `tx_util_pct` is
-only that half. Under `heard_frames` it is a **lower bound** when
-`lower_bound: true`, because time spent on another slot is unseen; a run whose
-slot was watched or transmitting for the whole window answers a complete figure.
-Under `cad` it is the probe hit rate instead of an airtime sum, and the caveat
-says so — a probe is a preamble, and sampling can miss a frame shorter than the
-probe cycle. `tx_util_pct` is Meshtastic's `airUtilTX` arithmetic over the
-requested window; Meshtastic itself uses one hour. Neither is a regulatory
-occupancy measurement, and no field here claims to be one. `busy_pct`,
-`channel_util_pct` and `tx_util_pct` are **absent** when nothing was watched or
-measured: "0 %" and "we did not look" are different answers, and only one of them
-is a fact about the air.
+only that half. **The arithmetic is the same under both bases**, so a CAD run and
+a dwell run can be compared on it — what the probes measured stays in `busy_pct`,
+`cad_probes` and `cad_busy`. It is a **lower bound** under both, and
+`lower_bound` is the daemon's answer to which half of that claim the row can
+prove on its own: `true` when a dwell slot left more than a bucket of the window
+unwatched and untransmitted — the radio was elsewhere, and what it missed is unseen
+— and `true` for every `cad` row, because a probe cycle samples the air rather than
+listening to it. A dwell slot that left no more than one second of the window unaccounted
+(`USAGE_EDGE_SLACK_MS`) answers a complete figure: the store is bucketed per second
+and a loop tick too long to attribute is dropped rather than truncated, so a radio
+that never left its air still reports a few hundred ms of edge — marking *that* a
+floor would mark everything one. The plan's shape is part of this answer, not an
+inference a reader makes: `ChannelCondition::view_plan` is told whether the plan
+visits more than one air, and a one-slot run's caveats say *this slot is the plan's
+only air, so nothing was ceded to another slot* instead of blaming a scan cycle it
+does not run. `tx_util_pct` is Meshtastic's `airUtilTX` arithmetic over the
+requested window; Meshtastic itself uses one hour. Neither is a regulatory occupancy
+measurement, and no field here claims to be one. `busy_pct`, `channel_util_pct` and
+`tx_util_pct` are **absent** when nothing was watched or measured: "0 %" and "we did
+not look" are different answers, and only one of them is a fact about the air.
 
 ## Survey run — `GET /api/scan`
 
@@ -2320,8 +2329,10 @@ That is the daemon saying it does not know, which is why the columns are `null` 
 not `0` — a chart that drew 0 dBm, 0 % busy or 0 % channel utilization for the
 first eleven hours of a twelve-hour window would be inventing a quiet, clean
 channel out of a ring that had not started yet. `channel_util_pct` is the
-Meshtastic-style window occupancy (heard airtime + our TX airtime / the minute) and `tx_util_pct` its transmit half; `channel_util_lower_bound`
-marks a dwell-scan floor, and is `false` for the CAD probe fraction.
+Meshtastic-style window occupancy (heard airtime + our TX airtime / the minute) and `tx_util_pct` its transmit half, the same sum under either
+scan basis; `channel_util_lower_bound` marks a floor — a dwell minute that
+watched or transmitted for less than the minute, and every CAD minute, which
+samples the air.
 
 `decoded` is the one event-driven counter (there is no engine counter for
 decrypts, so it is incremented where the decrypt happens) and `neighbours` is a

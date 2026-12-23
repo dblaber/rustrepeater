@@ -23,7 +23,7 @@ import {
   type UsageRow,
 } from "../api";
 import { useRoute } from "../router";
-import { clock, formatNumber, freqMHz, ms, period, protocolLabel, relative } from "../format";
+import { clock, formatNumber, freqMHz, ms, period, protocolLabel, relative, utilPct } from "../format";
 import "../styles/noise.css";
 
 /** The grid `server::dbm_hist` builds: 16 buckets, 4 dB wide, from −124 dBm.
@@ -299,13 +299,27 @@ function CadenceBlock({ row }: { row: CadenceRow }) {
   );
 }
 
+/** Why a utilization figure is (or is not) a floor, in the shape the daemon
+ * answered. A CAD plan samples the air, so its figure always is one; a dwell plan
+ * is one only for the windows it did not hold, which is what `lower_bound` says.
+ * The page may not claim a floor the daemon did not mark — a one-slot plan holds
+ * its air all window and a card that still said "lower bound" there would be
+ * describing a scan cycle that does not run. */
+function utilWhy(cad: boolean, lower: boolean): string {
+  if (cad) return "heard + TX airtime over the window; a floor, because CAD samples the air";
+  return lower
+    ? "heard + TX airtime over the window; a floor — the plan did not hold it"
+    : "heard + TX airtime over the window; the plan held the whole window";
+}
+
 function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
   const cad = row.basis === "cad";
-  const basisLabel = cad ? "probe rate" : "RX + TX ÷ window";
+  // The utilization is the same arithmetic under both bases now (airtime over the
+  // window, as Meshtastic reports it); what the basis still decides is whether the
+  // probe counters exist at all, so the badge names that, not the formula.
+  const basisLabel = cad ? "CAD probes too" : "airtime only";
   const basisTone = cad ? "teal" : row.basis === "heard_frames" ? "amber" : "dim";
-  const basisWhy = cad
-    ? "CAD detections on this slot over the probes made — a sampled estimate, not an airtime sum"
-    : "heard-frame airtime + this radio's TX airtime over the window; a lower bound while the plan scans";
+  const basisWhy = utilWhy(cad, row.lower_bound === true);
   const util = row.channel_util_pct;
   const tx = isNum(row.tx_ms) ? ms(row.tx_ms) : "—";
   return (
@@ -318,10 +332,7 @@ function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
         </span>
       </div>
 
-      <Readout
-        value={isNum(util) ? `${row.lower_bound ? "≥ " : ""}${util.toFixed(1)} %` : "—"}
-        term={cad ? "probes found a preamble" : "window occupied"}
-      />
+      <Readout value={utilPct(util, row.lower_bound)} term="window occupied" />
 
       <dl className="noise-lines">
         <Term
@@ -578,11 +589,8 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
           <tbody>
             {data.slots.map((row) => {
               const src = SOURCES[row.noise.source] ?? UNKNOWN_SOURCE;
-              const cad = row.usage.basis === "cad";
               const utilKnown = isNum(row.usage.channel_util_pct);
-              const utilWhy = cad
-                ? "CAD probes that found a preamble — a sampled estimate, not an airtime sum"
-                : "heard-frame airtime + this radio's TX airtime / the window; a lower bound while scanning";
+              const utilHint = utilWhy(row.usage.basis === "cad", row.usage.lower_bound === true);
               const histMax = Math.max(1, ...row.noise.hist.map((b) => b.n));
               const histTotal = row.noise.hist.reduce((a, b) => a + b.n, 0);
               return (
@@ -598,9 +606,9 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
                     {isNum(row.cadence.median_gap_ms) ? ms(row.cadence.median_gap_ms) : "—"}
                   </td>
                   <td>{formatNumber(row.cadence.frames)}</td>
-                  <td className={utilKnown ? "" : "na"} title={utilWhy}>
-                    {utilKnown ? `${row.usage.lower_bound ? "≥ " : ""}${row.usage.channel_util_pct!.toFixed(1)}%` : "—"}
-                    <span className="nb-use-k"> {cad ? "probes" : "RX+TX"}</span>
+                  <td className={utilKnown ? "" : "na"} title={utilHint}>
+                    {utilPct(row.usage.channel_util_pct, row.usage.lower_bound)}
+                    <span className="nb-use-k"> RX+TX</span>
                   </td>
                   <td>
                     {histTotal > 0 ? (

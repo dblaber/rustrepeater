@@ -2015,12 +2015,13 @@ export interface UsageRow {
    * daemon older than this field. */
   tx_ms?: number;
   /** Meshtastic-style window occupancy: received + transmitted airtime / the
-   * window. In a dwell plan it is a lower bound when `lower_bound` is true;
-   * under the `cad` basis it is the probe hit rate instead. */
+   * window, under either scan basis. `lower_bound` says whether it is a floor. */
   channel_util_pct?: number;
   /** This radio's own TX airtime / the window. */
   tx_util_pct?: number;
-  /** True when `channel_util_pct` is a floor. */
+  /** True when `channel_util_pct` is a floor: always under `cad` (a probe cycle
+   * samples the air), and under a dwell plan whenever it did not watch or transmit
+   * for the whole window. */
   lower_bound?: boolean;
   listened_ms: number;
   cad_probes?: number;

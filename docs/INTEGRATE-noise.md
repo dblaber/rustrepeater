@@ -349,7 +349,7 @@ without inventing a second scale. Do not rescale one of them.
   "busy_pct": 0.56,               // absent when nothing was watched; 2 decimals
   "occupied_ms": 38_480,          // Σ heard-frame airtime
   "tx_ms": 12_000,                // our own TX airtime in the window
-  "channel_util_pct": 5.2,        // (heard + TX) / window; CAD = probe rate
+  "channel_util_pct": 5.2,        // (heard + TX) / window, on either basis
   "tx_util_pct": 1.6,             // our TX / window
   "lower_bound": false,           // channel_util_pct is a floor when true
   "listened_ms": 740_000,         // time this slot was being watched
@@ -380,10 +380,23 @@ without inventing a second scale. Do not rescale one of them.
 * `occupied_ms` uses `plan[slot].frame_airtime_ms(len)` — the same number the
   duty budget charges — so "how busy was the air" and "what did this cost"
   cannot drift apart.
-* `channel_util_pct` is `(occupied_ms + tx_ms) / the window` for a dwell plan:
-  Meshtastic's channel-utilization arithmetic, per slot. It is a **lower bound**
-  when `lower_bound` is true; a CAD plan reports the probe rate instead, and its
-  caveat says so. `tx_util_pct` is only our own TX airtime / the window.
+* `channel_util_pct` is `(occupied_ms + tx_ms) / the window` on **either** basis:
+  Meshtastic's channel-utilization arithmetic, per slot, so a CAD run and a dwell
+  run are comparable on it. It is a **lower bound** whenever `lower_bound` is
+  true — which under `cad` is always, because a probe cycle samples the air.
+  What the probes found is `busy_pct`, a separate question.
+  `tx_util_pct` is only our own TX airtime / the window.
+* `lower_bound: false` is reachable, and only for a dwell slot that accounted for
+  the whole window. The tolerance is **one 1 s bucket** (`USAGE_EDGE_SLACK_MS`): the
+  store is bucketed per daemon second and a loop tick too long to attribute is
+  dropped rather than truncated, so a slot that never left its air still reports a
+  few hundred ms of edge. Marking that a floor would mark every dwell row one, and
+  the marker would stop meaning anything.
+* The **plan's shape is part of the prose**, not an inference the reader makes: a
+  one-slot run's caveats say *this slot is the plan's only air, so nothing was ceded
+  to another slot* (and, for gaps, that it was receiving for the whole window),
+  where a multi-slot run says what time went to other slots. Do not hard-code the
+  multi-slot sentence in a panel: print `caveats[]`.
 * Do not label `busy_pct` "channel utilisation" under a dwell plan; call it
   "RX busy" or "heard-frame airtime / listening time". The Meshtastic-comparable
   number is `channel_util_pct`, and its own `lower_bound` flag is part of it.
@@ -425,8 +438,8 @@ still guarded by a test.
 * Do not fall back to `0` for an absent `busy_pct` or `floor_dbm`.
 * Do not describe `busy_pct` under a dwell plan as "channel utilisation" — the
   Meshtastic-comparable field is `channel_util_pct`, and it is a lower bound
-  while `lower_bound` is true. A CAD run's `channel_util_pct` is a probe rate,
-  not an airtime sum.
+  while `lower_bound` is true. Under `cad` it is still the same airtime sum, and
+  still a floor: the plan is not always listening.
 * Do not cache `scan_mode` across a restart: a config change from `dwell` to
   `cad` changes what two of the three blocks mean.
 

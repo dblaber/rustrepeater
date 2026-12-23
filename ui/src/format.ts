@@ -138,6 +138,25 @@ export function msTrim(n: number | null | undefined): string | null {
   return n == null ? null : String(Math.round(n * 10) / 10);
 }
 
+/**
+ * One channel-utilization figure, in one shape everywhere it is printed.
+ *
+ * The daemon's `channel_util_pct` / `tx_util_pct` are a **floor** whenever
+ * `lower_bound` is set — the slot was not watched, or not listening, for part of
+ * the window (`server.rs` decides that from the watched and TX milliseconds, so a
+ * multi-slot plan is a floor by construction, under either scan basis). A floor is
+ * printed as one, because a percentage without it is a claim the run did not make.
+ * A zero takes no marker: `≥ 0.0 %` is not information, and the caveat line that
+ * explains the window is what tells the reader what a zero is worth.
+ *
+ * `null` is unmeasured — this run has no airtime for that slot yet — and it is an
+ * em dash, never 0 %.
+ */
+export function utilPct(pct: number | null | undefined, lowerBound?: boolean): string {
+  if (typeof pct !== "number" || !Number.isFinite(pct)) return "—";
+  return lowerBound && pct > 0 ? `≥ ${pct.toFixed(1)} %` : `${pct.toFixed(1)} %`;
+}
+
 export function snrDba(snr4: number): string {
   return `${(snr4 / 4).toFixed(1)} dB`;
 }
