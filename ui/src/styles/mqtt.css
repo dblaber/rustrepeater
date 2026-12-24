@@ -225,6 +225,22 @@
   display: none;
 }
 
+/* The CoreScope disclosure is a form, not a row of tunables: its fields
+   live in a `.mqtt-grid` and the note, foot and outcome are full-width
+   rows under it. Putting all of it in the Advanced grid squeezed the
+   note and the Save button into one cell each, and the button overflowed
+   over the note. */
+.mqtt-cs-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 8px;
+}
+
+.mqtt-adv:not([open]) > .mqtt-cs-body {
+  display: none;
+}
+
 /* Same casing reset as the field grid: `label.field` uppercases the input's
    value otherwise. */
 .mqtt-adv-body .field input {
