@@ -1,0 +1,63 @@
+# The CoreScope (`meshcoretomqtt`) feed, beside the existing MQTT feeds.
+#
+#   cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.corescope.toml
+#   mosquitto_sub -h 127.0.0.1 -t 'meshcore/#' -v   # the CoreScope tree only
+#
+# This is a *second* publisher, not a replacement. The `rustrepeater/meshcore/*`
+# JSON rows and the Meshtastic `msh/…` envelopes keep going exactly as before;
+# this table adds one more session on the MeshCore broker that writes only
+# under `meshcore/<REGION>/<OBSERVER_ID>/`:
+#
+#   meshcore/EWR/rr-example/packet   one JSON object per heard frame, `raw`
+#                                    as hex exactly as received, never retained
+#   meshcore/EWR/rr-example/status   non-retained, every 60 s, marks the
+#                                    observer alive for CoreScope
+#
+# It reuses the MeshCore session's broker, credential, QoS and keepalive
+# (`[mqtt]` / `[mqtt.meshcore]` below) and dials with its own client id
+# (`rustrepeater-<radio>-corescope-…`), so a broker that sees both sessions
+# never drops one for the other's identifier. Every hearing is published —
+# duplicates included: CoreScope dedupes transmissions by content hash and
+# stores per-observer observations, so pre-deduping here would throw away
+# the multi-hearing evidence it exists to collect.
+#
+# `region` and `observer_id` are topic levels and must stay stable across
+# restarts: changing either makes CoreScope see a new observer. A 64-hex
+# public key is the preferred observer id where CoreScope matches nodes on
+# it; a slug is fine too. Nothing is published on `meshcore/client/…`
+# (reserved for companion apps), and no plaintext, channel key or decoded
+# text ever goes out — raw frames as received only.
+
+[device]
+name = "rustrepeater-corescope"
+
+[radio]
+backend = "ch341"
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[relay]
+role = "client"
+
+[mqtt]
+enabled = true
+url = "mqtt://127.0.0.1:1883"
+
+[mqtt.meshcore]
+# The broker this session (and the CoreScope session below) dials. Its own
+# `url` / credential / tunables shadow `[mqtt]`'s for both sessions.
+# url = "mqtt://mc-broker.lan:1884"
+
+[mqtt.meshcore.corescope]
+enabled = true
+region = "EWR"              # 3–8 uppercase chars; pick one and keep it
+observer_id = "rr-example"  # stable across restarts; 64-hex pubkey preferred
+# origin = "rr-example"       # display name; defaults to observer_id
+# status_interval_s = 60      # non-retained liveness status cadence
+# client_id = "rustrepeater-corescope-rr-example"

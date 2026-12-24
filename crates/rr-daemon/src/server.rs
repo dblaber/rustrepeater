@@ -502,11 +502,13 @@ pub struct SnoopEntry {
     /// come (`hops` counts down, this does not).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hop_start: Option<u8>,
-    /// The ciphertext exactly as it was heard, for a Meshtastic frame with a
-    /// header: the bytes after the 16-byte radio header. **Never served** — it
-    /// is on the ring so the MQTT publisher can put the frame on the bus the way
-    /// firmware does, as `ServiceEnvelope.packet.encrypted`. What the API carries
-    /// is what we could read, not a blob nobody asked for.
+    /// The bytes exactly as heard. For a Meshtastic frame with a header, the
+    /// bytes after the 16-byte radio header; for a MeshCore frame, the complete
+    /// frame — header, transport code, path and payload. **Never served** — it
+    /// is on the ring so the MQTT publishers can put the frame on the bus: the
+    /// Meshtastic session as `ServiceEnvelope.packet.encrypted`, the CoreScope
+    /// session as hex. What the API carries is what we could read, not a blob
+    /// nobody asked for.
     #[serde(skip_serializing)]
     pub raw: Option<Vec<u8>>,
     /// The bytes a channel key opened the frame to, when one did (the AES-CTR

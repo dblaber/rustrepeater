@@ -6,6 +6,7 @@ import {
   postMqtt,
   type BusAirName,
   type BusView,
+  type CoreScopeWrite,
   type Effective,
   type MqttAirSlice,
   type MqttAirWrite,
@@ -76,6 +77,22 @@ interface AirEffective {
   note?: string;
   publishes?: number;
   publishes_note?: string;
+  /** MeshCore only: the CoreScope session's resolved shape, from
+   * `bus_effective` — fallbacks included, so the preview names the topic
+   * the file will actually publish on. */
+  corescope?: CoreScopeEffective;
+}
+
+/** The resolved `[mqtt.meshcore.corescope]` preview. */
+interface CoreScopeEffective {
+  enabled: boolean;
+  region: string;
+  observer_id: string;
+  origin: string;
+  status_interval_s: number;
+  client_id: string;
+  /** `meshcore/<REGION>/<OBSERVER>/packet`, when region and observer resolve. */
+  topic_root?: string;
 }
 
 type EffectiveWithBus = Effective & { mqtt_effective?: { meshtastic: AirEffective; meshcore: AirEffective } | null };
@@ -310,6 +327,215 @@ export function MqttPanel({
         </>
       )}
     </div>
+  );
+}
+
+/** The CoreScope (`meshcoretomqtt`) disclosure inside the MeshCore section.
+ *
+ * A second session on the MeshCore broker above — same URL, credential,
+ * QoS and keepalive — so this card holds only its own topic levels,
+ * cadence and client id, and its own Save posting only
+ * `{meshcore: {corescope: …}}`. The fields seed from the file's
+ * sub-table (`mqtt_file`), the preview from the resolved `corescope`
+ * row in `mqtt_effective`; neither is inferred from the other. There is
+ * no live row for it yet: the session reports only through the event
+ * ring, so this card says what the *file* will arm and nothing about the
+ * socket. */
+interface CoreScopeDraft {
+  enabled: boolean;
+  region: string;
+  observer_id: string;
+  origin: string;
+  status_interval_s: string;
+  client_id: string;
+}
+
+function CoreScopeSection({
+  file,
+  eff,
+  afterWrite,
+}: {
+  file: MqttFile;
+  eff: CoreScopeEffective | undefined;
+  afterWrite: () => void;
+}) {
+  const cs = file.meshcore?.corescope;
+  const seed = useMemo<CoreScopeDraft>(
+    () => ({
+      enabled: cs?.enabled === true,
+      region: cs?.region ?? "",
+      observer_id: cs?.observer_id ?? "",
+      origin: cs?.origin ?? "",
+      status_interval_s: String(cs?.status_interval_s ?? eff?.status_interval_s ?? 60),
+      client_id: cs?.client_id ?? "",
+    }),
+    [cs, eff],
+  );
+  const [d, setD] = useState(seed);
+  const [base, setBase] = useState(seed);
+  const dirty = useMemo(() => JSON.stringify(d) !== JSON.stringify(base), [d, base]);
+  useEffect(() => {
+    if (!dirty) {
+      setD(seed);
+      setBase(seed);
+    }
+    // Only the seed's arrival re-seeds, like the sections above.
+  }, [seed]);
+  const [busy, setBusy] = useState(false);
+  const [outcome, setOutcome] = useState<WriteOutcomeProps | null>(null);
+
+  const set = <K extends keyof CoreScopeDraft>(key: K, value: CoreScopeDraft[K]) =>
+    setD((prev) => ({ ...prev, [key]: value }));
+
+  /** Only what moved, in the object form the route accepts. A blank
+   * `observer_id` / `origin` / `client_id` is a real edit: `""` removes
+   * the key and the daemon's fallback answers again. */
+  function body(): { corescope: CoreScopeWrite } | null {
+    const out: CoreScopeWrite = {};
+    if (d.enabled !== base.enabled) out.enabled = d.enabled;
+    if (d.region.trim() !== base.region.trim()) out.region = d.region.trim();
+    if (d.observer_id.trim() !== base.observer_id.trim())
+      out.observer_id = d.observer_id.trim();
+    if (d.origin.trim() !== base.origin.trim()) out.origin = d.origin.trim();
+    if (d.status_interval_s.trim() !== base.status_interval_s.trim()) {
+      const v = whole(d.status_interval_s);
+      if (v !== undefined) out.status_interval_s = v;
+    }
+    if (d.client_id.trim() !== base.client_id.trim()) out.client_id = d.client_id.trim();
+    return Object.keys(out).length === 0 ? null : { corescope: out };
+  }
+
+  const save = async () => {
+    const inner = body();
+    if (!inner) return;
+    setBusy(true);
+    setOutcome(null);
+    try {
+      const written = d;
+      setOutcome(await describe(await postMqtt({ meshcore: inner }), afterWrite));
+      setBase(written);
+    } catch (e) {
+      const err = e as ApiError;
+      setOutcome({
+        kind: "err",
+        title: err.code ? `Refused · ${err.code}` : "Refused",
+        line: err.message ?? "the write failed",
+        details: ["Nothing was written."],
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const preview = eff?.topic_root;
+  return (
+    <details className="inline-help mqtt-adv">
+      <summary>
+        CoreScope (meshcoretomqtt) — {d.enabled ? "on" : "off"}
+      </summary>
+      <div className="mqtt-adv-body">
+        <label className="mqtt-toggle">
+          <input
+            type="checkbox"
+            checked={d.enabled}
+            onChange={(e) => set("enabled", e.target.checked)}
+          />
+          <span>
+            <b>Publish CoreScope packets</b>
+            <i>{d.enabled ? "raw MeshCore frames on the CoreScope tree" : "off"}</i>
+          </span>
+        </label>
+        <label className="field">
+          <span>Region</span>
+          <input
+            className="input mono"
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            value={d.region}
+            placeholder="EWR"
+            onChange={(e) => set("region", e.target.value)}
+          />
+        </label>
+        <label className="field">
+          <span>Observer ID</span>
+          <input
+            className="input mono"
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            value={d.observer_id}
+            placeholder={eff?.observer_id ?? "radio name"}
+            onChange={(e) => set("observer_id", e.target.value)}
+          />
+        </label>
+        <label className="field">
+          <span>Origin (display name)</span>
+          <input
+            className="input mono"
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            value={d.origin}
+            placeholder="observer ID"
+            onChange={(e) => set("origin", e.target.value)}
+          />
+        </label>
+        <label className="field">
+          <span>Status interval (seconds)</span>
+          <input
+            className="input mono"
+            type="text"
+            inputMode="numeric"
+            autoComplete="off"
+            value={d.status_interval_s}
+            onChange={(e) => set("status_interval_s", e.target.value)}
+          />
+        </label>
+        <label className="field">
+          <span>Client ID</span>
+          <input
+            className="input mono"
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            value={d.client_id}
+            placeholder={eff?.client_id ?? "rustrepeater-<radio>-corescope"}
+            onChange={(e) => set("client_id", e.target.value)}
+          />
+        </label>
+        <p className="n">
+          Uses the MeshCore broker, credential and QoS above.{" "}
+          {preview ? `Publishes on ${preview}.` : "Set a region and observer ID to see the topic."}
+        </p>
+        <div className="mqtt-foot">
+          {dirty ? (
+            <button
+              type="button"
+              className="btn ghost"
+              disabled={busy}
+              onClick={() => {
+                setD(seed);
+                setBase(seed);
+                setOutcome(null);
+              }}
+            >
+              Discard
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="btn primary"
+            disabled={busy || !dirty}
+            onClick={() => void save()}
+          >
+            <Save size={15} />
+            {busy ? "Saving…" : "Save CoreScope settings"}
+          </button>
+        </div>
+        {outcome ? <WriteOutcome {...outcome} /> : null}
+      </div>
+    </details>
   );
 }
 
@@ -673,6 +899,10 @@ function AirSection({
           </label>
         </div>
       </details>
+
+      {air === "meshcore" ? (
+        <CoreScopeSection file={file} eff={eff?.corescope} afterWrite={afterWrite} />
+      ) : null}
 
       <div className="mqtt-foot">
         {dirty || pw !== "" ? (
