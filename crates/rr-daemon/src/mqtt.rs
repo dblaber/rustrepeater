@@ -1741,13 +1741,9 @@ fn corescope_session(
 ) -> Result<CoreScopeSession> {
     let cs = &cfg.mqtt.meshcore.corescope;
     Ok(CoreScopeSession {
-        root: format!(
-            "meshcore/{}/{}/",
-            cs.region.trim(),
-            cs.observer_id(radio)
-        )
-        .trim_end_matches('/')
-        .to_string(),
+        root: format!("meshcore/{}/{}/", cs.region.trim(), cs.observer_id(radio))
+            .trim_end_matches('/')
+            .to_string(),
         client_id: cs.client_id_for(radio, cfg.fabric),
         username: cfg.mqtt.username_for(Air::Meshcore).map(str::to_string),
         broker: format!("{}:{}", broker.host, broker.port),
@@ -1876,10 +1872,10 @@ impl CoreScopeSession {
         }
         let now = Instant::now();
         if self.keepalive_s > 0 && now >= self.next_ping {
-            w.write_all(&proto::PingReq.encode()).context("sending PINGREQ")?;
+            w.write_all(&proto::PingReq.encode())
+                .context("sending PINGREQ")?;
             w.flush().ok();
-            self.next_ping =
-                now + Duration::from_secs(u64::from(self.keepalive_s) / 2).max(TICK);
+            self.next_ping = now + Duration::from_secs(u64::from(self.keepalive_s) / 2).max(TICK);
         }
         self.publish_packets(w, r)?;
         if now >= self.next_status {
@@ -1915,7 +1911,13 @@ impl CoreScopeSession {
         self.snoop = cursor;
         for row in rows {
             if let Some(body) = corescope_packet_payload(&row, &self.origin) {
-                self.publish(w, r, &format!("{}/packet", self.root), body.as_bytes(), false)?;
+                self.publish(
+                    w,
+                    r,
+                    &format!("{}/packet", self.root),
+                    body.as_bytes(),
+                    false,
+                )?;
             }
         }
         Ok(())
@@ -1976,7 +1978,10 @@ fn corescope_status_payload(shared: &Shared, origin: &str, radio: &str) -> Strin
         "tx_air_secs": mc.iter().map(|s| s.tx_ms).sum::<u64>() / 1000,
     });
     if let Some(floor) = corescope_noise_floor(shared) {
-        stats_obj.as_object_mut().unwrap().insert("noise_floor".into(), json!(floor));
+        stats_obj
+            .as_object_mut()
+            .unwrap()
+            .insert("noise_floor".into(), json!(floor));
     }
     json!({
         "origin": origin,
@@ -2011,7 +2016,9 @@ fn corescope_noise_floor(shared: &Shared) -> Option<i64> {
         .iter()
         .filter(|s| s.protocol.eq_ignore_ascii_case("meshcore"))
         .find_map(|s| {
-            (s.noise.source == "rssi_inst").then_some(s.noise.floor_dbm?).map(i64::from)
+            (s.noise.source == "rssi_inst")
+                .then_some(s.noise.floor_dbm?)
+                .map(i64::from)
         })
 }
 
@@ -2153,8 +2160,7 @@ fn corescope_session_connect(
     ses.inflight.clear();
     ses.pid = 0;
     ses.next_status = Instant::now();
-    ses.next_ping =
-        Instant::now() + Duration::from_secs(u64::from(ses.keepalive_s) / 2).max(TICK);
+    ses.next_ping = Instant::now() + Duration::from_secs(u64::from(ses.keepalive_s) / 2).max(TICK);
     let body = corescope_status_payload(&ses.shared, &ses.origin, &ses.radio);
     ses.publish(
         &mut writer,
@@ -3012,9 +3018,12 @@ cr = 5
     #[test]
     fn the_corescope_status_says_only_what_is_measured() {
         let shared = Arc::new(Shared::new("primary", Vec::new()));
-        let body: serde_json::Value =
-            serde_json::from_str(&corescope_status_payload(&shared, "rr-directional", "primary"))
-                .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&corescope_status_payload(
+            &shared,
+            "rr-directional",
+            "primary",
+        ))
+        .unwrap();
         assert_eq!(body["origin"], json!("rr-directional"));
         assert_eq!(body["status"], json!("online"));
         assert_eq!(body["role"], json!("repeater"));
@@ -3203,10 +3212,7 @@ observer_id = "rr-alone"
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let (rows, _) = shared.events_after(0, 256, Some("mqtt"));
-            if rows
-                .iter()
-                .any(|e| e.line.contains("corescope: connected"))
-            {
+            if rows.iter().any(|e| e.line.contains("corescope: connected")) {
                 break;
             }
             assert!(

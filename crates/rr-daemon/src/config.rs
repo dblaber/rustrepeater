@@ -5292,7 +5292,9 @@ impl Config {
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_ascii_uppercase())
-                || !region.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                || !region
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
             {
                 anyhow::bail!(
                     "[mqtt.meshcore.corescope] region {region:?} is not a 3–8 character \
@@ -5313,9 +5315,7 @@ impl Config {
                 );
             }
             if cs.origin(&self.radio.name).len() > 128 {
-                anyhow::bail!(
-                    "[mqtt.meshcore.corescope] origin is longer than 128 characters"
-                );
+                anyhow::bail!("[mqtt.meshcore.corescope] origin is longer than 128 characters");
             }
             if cs.status_interval_s == Some(0) {
                 anyhow::bail!(
