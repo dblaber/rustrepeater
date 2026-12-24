@@ -1355,6 +1355,22 @@ pointer. Desktop 1440×900 unchanged, sidebar's own `Install app` present. Also
 measured: `isSecureContext` true on `127.0.0.1`, false on `http://<bench-host>:8110`,
 where the sheet states the https/LAN boundary instead of offering a dead button.
 
+**The mobile install prompt was missed, and the fix is eager wiring (2026-12-24,
+operator: "I see 'no install prompt yet.' on mobile").** `useInstall()` wired its
+`beforeinstallprompt` listener on the *first subscriber*, and on the phone the
+only subscriber is the More sheet's `InstallApp`, which mounts only when the
+sheet opens — so the one-shot event fired while the sheet was closed and the
+store never saw it (headless Chrome over CDP on a sim daemon at 390×844 proved
+it: `beforeinstallprompt` fired, the worker was active, and the sheet still said
+"no prompt"). The listener is now wired at module load (`wireOnce()` called at
+the bottom of `pwa.ts`, before the page's `load` event, which is when Chromium
+checks installability), so the event is captured whether or not the sheet is
+open and the Install button appears the moment it fires. The no-prompt fallback
+is no longer "No install prompt yet": a Chromium secure-context browser with no
+event yet gets the honest menu route (`browser menu ▸ Add to Home screen`), and
+the manual branch names the platform (iPhone/iPad Share ▸ Add to Home Screen;
+Mac Safari File ▸ Add to Dock; other browsers menu ▸ Add to Home screen).
+
 **Identity generation and one Live screen landed 2026-12-13 (operator round:
 "revamp the identity section … easy to generate an identity from the UI …
 merge snoop and events … airframes renamed Mesh Protocol").** The two halves:

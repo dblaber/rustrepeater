@@ -64,21 +64,46 @@ export function InstallApp({ variant }: { variant: "bar" | "sheet" }) {
   // `http://192.0.2.10:8099/` gets the LAN sentence, never a manual instruction
   // that would fail.
   if (manual || !window.isSecureContext) {
-    return window.isSecureContext ? (
+    if (!window.isSecureContext) {
+      return (
+        <p className="install-say">
+          <b>Install:</b> installation requires <code>https</code> or <code>localhost</code>; the browser then
+          offers the install control.
+        </p>
+      );
+    }
+    // No prompt event exists in this browser. The sheet is the phone surface, so
+    // the route is named for the platform it is on: iOS Safari has Share ▸ Add to
+    // Home Screen; Safari on a Mac has File ▸ Add to Dock; every other browser
+    // that ships no prompt (Firefox Android) installs from its own menu.
+    const ua = navigator.userAgent;
+    if (/iPhone|iPad|iPod/i.test(ua)) {
+      return (
+        <p className="install-say">
+          <b>Install:</b> iPhone/iPad — Share ▸ <b>Add to Home Screen</b>.
+        </p>
+      );
+    }
+    if (/Macintosh|Mac OS X/i.test(ua) && /Safari/i.test(ua) && !/(Chrome|Chromium|Edg|Firefox)/i.test(ua)) {
+      return (
+        <p className="install-say">
+          <b>Install:</b> Mac Safari — File ▸ <b>Add to Dock</b>.
+        </p>
+      );
+    }
+    return (
       <p className="install-say">
-        <b>Install:</b> iPhone/iPad — Share ▸ <b>Add to Home Screen</b>; Mac Safari — File ▸ <b>Add to Dock</b>.
-      </p>
-    ) : (
-      <p className="install-say">
-        <b>Install:</b> installation requires <code>https</code> or <code>localhost</code>; the browser then
-        offers the install control.
+        <b>Install:</b> browser menu ▸ <b>Add to Home screen</b>.
       </p>
     );
   }
+  // Chromium in a secure context, but no prompt event has fired yet (Chrome's
+  // engagement heuristic can delay it; the listener above stays wired, so the
+  // Install button appears the moment the event does). Until then the browser's
+  // own menu route is the honest instruction, not "no prompt yet".
   return (
     <p className="install-say">
-      No install prompt yet. Chrome's menu ▸ <b>Install rustrepeater</b> works
-      on <code>https</code> or <code>localhost</code>.
+      <b>Install:</b> browser menu ▸ <b>Add to Home screen</b>.
     </p>
   );
 }

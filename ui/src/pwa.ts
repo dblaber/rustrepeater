@@ -71,9 +71,16 @@ function readDisplay(): boolean {
   return isStandaloneApp();
 }
 
-/** Wired once, on the first subscriber — the listener count only ever grows,
- *  which is fine for a single-page app whose shell lives as long as the tab. */
+/** Wired once, eagerly at module load — **not** on the first subscriber.
+ *  The phone's only InstallApp lives inside the More sheet, which is unmounted
+ *  until opened; wiring lazily meant the one-shot `beforeinstallprompt` event
+ *  fired while the sheet was closed and the store never saw it (the sheet then
+ *  said "no install prompt yet" on a browser that had already offered one).
+ *  The module loads before the page's `load` event, which is when Chromium
+ *  checks installability, so this listener exists before the event can fire. */
 function wireOnce() {
+  if (wired) return;
+  wired = true;
   window.addEventListener("beforeinstallprompt", (e) => {
     // Chrome's own install banner would cover the dashboard's header; the page
     // holds the event and offers the install from its own buttons instead.
@@ -96,13 +103,11 @@ function wireOnce() {
 
 let wired = false;
 function subscribe(fn: () => void): () => void {
-  if (!wired) {
-    wired = true;
-    wireOnce();
-  }
   listeners.add(fn);
   return () => listeners.delete(fn);
 }
+
+wireOnce();
 
 /** Open the browser's prompt. Resolves to what the person chose, or `failed`
  *  when the browser refuses to prompt (a dismissed prompt cannot be re-shown). */
