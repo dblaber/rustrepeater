@@ -913,7 +913,15 @@ pub fn doc(claims: &[Credential]) -> Value {
                         "status_interval_s": {"type": "integer", "minimum": 1, "description": "How often **this session** re-publishes its retained `status`; must be > 0, because the Last Will already says this node is offline once it stops."},
                         "metrics_interval_s": {"type": "integer", "minimum": 0, "description": "How often this session publishes `metrics`; 0 is that topic off, for this protocol alone."},
                         "topic_root": {"type": "string", "description": "First level(s) of every topic this protocol publishes. Defaults to `rustrepeater/meshcore`, deliberately not under `msh/`."},
-                        "client_id": {"type": "string", "description": "Defaults to `rustrepeater-<radio>-mc`; a fabric appends `-{radio}` per member."}
+                        "client_id": {"type": "string", "description": "Defaults to `rustrepeater-<radio>-mc`; a fabric appends `-{radio}` per member."},
+                        "corescope": {"type": "object", "description": "The CoreScope (`meshcoretomqtt`) publisher's `[mqtt.meshcore.corescope]` sub-table: a second session on this broker, with its own client id and the `meshcore/<region>/<observer_id>/` tree. No broker keys — it reuses this slice's. `enabled` is its own gate, not `[mqtt] enabled`.", "properties": {
+                            "enabled": {"type": "boolean", "description": "Publish raw MeshCore frames as hex and a non-retained status. Default off."},
+                            "region": {"type": "string", "description": "3–8 uppercase characters, IATA-style (`EWR`). Required when enabled."},
+                            "observer_id": {"type": "string", "description": "One topic level, 1–128 chars; stable across restarts. `''` removes it and the radio name answers instead."},
+                            "origin": {"type": "string", "description": "Display name, ≤128 chars. `''` removes it and the observer id answers instead."},
+                            "status_interval_s": {"type": "integer", "minimum": 1, "description": "Non-retained status cadence; must be > 0. Default 60."},
+                            "client_id": {"type": "string", "description": "Defaults to `rustrepeater-<radio>-corescope` plus a per-run token. `''` removes the override."}
+                        }}
                     }}
                 }
             }}}},

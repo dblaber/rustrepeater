@@ -252,8 +252,13 @@ identifier. It is gated on its own `enabled`, not on `[mqtt] enabled`: a
 run may publish only the CoreScope feed. `Config::validate` refuses a
 region that is not 3–8 uppercase characters, an `observer_id` that is not
 one topic level of 1–128 characters, a zero `status_interval_s`, or an
-enabled table with no MeshCore broker URL. There is no dashboard control
-for it yet: edit the file (or `POST /api/config/apply`) and restart.
+enabled table with no MeshCore broker URL. The `/config` MeshCore section
+carries a **CoreScope (meshcoretomqtt)** disclosure with its own Save
+(`{"meshcore": {"corescope": {...}}}` through `POST /api/config/mqtt`):
+it writes only the sub-table and applies itself, like every other config
+write. It shows the file's values and the resolved topic preview — there
+is no live row for this session yet, so it does not claim the socket is
+up.
 
 | topic | retained | one message is |
 | --- | --- | --- |

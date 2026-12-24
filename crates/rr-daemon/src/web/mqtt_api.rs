@@ -202,6 +202,39 @@ struct AirBody {
     /// The gateway node id for firmware's `2/e/` topics — Meshtastic slice only.
     #[serde(default)]
     gateway_id: Option<String>,
+    /// The CoreScope (`meshcoretomqtt`) publisher's `[mqtt.meshcore.corescope]`
+    /// sub-table — MeshCore slice only. It is a second session on this
+    /// airframe's broker, so it carries no broker key of its own; only its
+    /// topic levels, cadence and client id are written here.
+    #[serde(default)]
+    corescope: Option<CoreScopeBody>,
+}
+
+/// The `[mqtt.meshcore.corescope]` sub-table of the body: the
+/// `meshcoretomqtt` publisher's own keys. Every key is optional — an
+/// omitted key keeps the file's text, and `""` removes it so the daemon's
+/// fallback (radio name for `observer_id`, observer id for `origin`)
+/// answers again.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoreScopeBody {
+    #[serde(default)]
+    enabled: Option<bool>,
+    /// 3–8 uppercase characters, IATA-style (`EWR`).
+    #[serde(default)]
+    region: Option<String>,
+    /// One topic level, 1–128 chars. `""` removes it.
+    #[serde(default)]
+    observer_id: Option<String>,
+    /// Display name, ≤128 chars. `""` removes it.
+    #[serde(default)]
+    origin: Option<String>,
+    /// Non-retained `status` cadence, seconds; must be > 0.
+    #[serde(default)]
+    status_interval_s: Option<i64>,
+    /// This session's client id. `""` removes it.
+    #[serde(default)]
+    client_id: Option<String>,
 }
 
 /// One key to move, with the text it will be shown as in a warning.
@@ -211,8 +244,11 @@ struct Edit {
 }
 
 /// One airframe's key to move: which `[mqtt.<air>]` table it lands in.
+/// `sub` names one level deeper — `"corescope"` for
+/// `[mqtt.meshcore.corescope]`, `None` for the slice itself.
 struct AirEdit {
     air: &'static str,
+    sub: Option<&'static str>,
     key: &'static str,
     value: Tv,
 }
@@ -691,6 +727,7 @@ fn plan_air(
     let mut set = |key: &'static str, value: Tv| {
         air_edits.push(AirEdit {
             air: name,
+            sub: None,
             key,
             value,
         });
@@ -853,7 +890,141 @@ fn plan_air(
         );
     }
 
+    // The CoreScope publisher is a MeshCore-only sub-table: it is a second
+    // session on the MeshCore broker, so it belongs under `[mqtt.meshcore]`
+    // and nowhere else — a Meshtastic slice carrying it is refused by name,
+    // the same shape as the refusals above. It runs last so the `set`
+    // closure's last use precedes it (it borrows `air_edits`).
+    if let Some(cs) = &body.corescope {
+        if air != Air::Meshcore {
+            return Err(
+                "[mqtt.meshtastic] has no `corescope`: the CoreScope publisher is a \
+                 second MeshCore session on the MeshCore broker. Send it inside \
+                 \"meshcore\" — {\"meshcore\": {\"corescope\": {\"enabled\": true, ...}}}."
+                    .into(),
+            );
+        }
+        plan_corescope(cs, air_edits, removals)?;
+    }
+
     Ok(())
+}
+
+/// Validate the CoreScope sub-table against [`Config::validate`]'s rules and
+/// queue its edits under `[mqtt.meshcore.corescope]`. `""` removes a key so
+/// the daemon's fallback answers again (radio name for `observer_id`,
+/// observer id for `origin`) — the same removal shape as every other key
+/// this route writes.
+fn plan_corescope(
+    body: &CoreScopeBody,
+    air_edits: &mut Vec<AirEdit>,
+    removals: &mut BTreeSet<&'static str>,
+) -> Result<(), String> {
+    let mut set = |key: &'static str, value: Tv| {
+        air_edits.push(AirEdit {
+            air: "meshcore",
+            sub: Some("corescope"),
+            key,
+            value,
+        });
+    };
+    if let Some(v) = body.enabled {
+        set("enabled", Tv::from(v));
+    }
+    if let Some(region) = body.region.as_deref() {
+        let region = region.trim();
+        if region.is_empty() {
+            return Err(
+                "[mqtt.meshcore.corescope] region is required when CoreScope is enabled: \
+                 a 3–8 character uppercase code (e.g. \"EWR\"). It is the first level of \
+                 every `meshcore/<region>/…` topic, so it cannot be left blank."
+                    .into(),
+            );
+        }
+        if !(3..=8).contains(&region.len())
+            || !region
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase())
+            || !region
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        {
+            return Err(format!(
+                "[mqtt.meshcore.corescope] region {region:?} is not a 3–8 character \
+                 uppercase code (e.g. \"EWR\")"
+            ));
+        }
+        set("region", Tv::from(region.to_string()));
+    }
+    if let Some(observer) = body.observer_id.as_deref() {
+        let observer = observer.trim();
+        if observer.is_empty() {
+            removals_corescope(removals, "observer_id");
+        } else if observer.len() > 128
+            || observer.contains(['/', '+', '#', '\0'])
+            || observer.contains(char::is_whitespace)
+        {
+            return Err(format!(
+                "[mqtt.meshcore.corescope] observer_id {observer:?} is not one topic \
+                 level of 1–128 characters: it may not contain `/`, `+`, `#` or whitespace"
+            ));
+        } else {
+            set("observer_id", Tv::from(observer.to_string()));
+        }
+    }
+    if let Some(origin) = body.origin.as_deref() {
+        let origin = origin.trim();
+        if origin.is_empty() {
+            removals_corescope(removals, "origin");
+        } else if origin.len() > 128 {
+            return Err("[mqtt.meshcore.corescope] origin is longer than 128 characters".into());
+        } else {
+            set("origin", Tv::from(origin.to_string()));
+        }
+    }
+    if let Some(v) = body.status_interval_s {
+        if v < 1 {
+            return Err(
+                "[mqtt.meshcore.corescope] status_interval_s must be > 0: the non-retained \
+                 status is the liveness signal, so it has to be refreshed on a timer \
+                 (60 s default)"
+                    .into(),
+            );
+        }
+        set("status_interval_s", Tv::from(v));
+    }
+    if let Some(id) = body.client_id.as_deref() {
+        let id = id.trim();
+        if id.is_empty() {
+            removals_corescope(removals, "client_id");
+        } else if id.contains('\0') || id.chars().any(char::is_whitespace) {
+            return Err(
+                "[mqtt.meshcore.corescope] client_id may not contain whitespace: the broker \
+                 may reject a CONNECT whose identifier it cannot parse"
+                    .into(),
+            );
+        } else {
+            set("client_id", Tv::from(id.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// Removals of a CoreScope key, keyed by its full dotted path.
+fn removals_corescope(removals: &mut BTreeSet<&'static str>, key: &'static str) {
+    match key {
+        "observer_id" => {
+            removals.insert("mqtt.meshcore.corescope.observer_id");
+        }
+        "origin" => {
+            removals.insert("mqtt.meshcore.corescope.origin");
+        }
+        "client_id" => {
+            removals.insert("mqtt.meshcore.corescope.client_id");
+        }
+        _ => unreachable!("CoreScope removals carry exactly these keys"),
+    };
 }
 
 /// Removals are keyed by the full dotted path, so two airframes can each drop a
@@ -1033,6 +1204,22 @@ fn is_env_name(text: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Remove the last segment of a dotted path under `table`, descending one
+/// table per segment. A path that does not resolve to a table is already
+/// gone, which is the state the removal wanted.
+fn remove_path(table: &mut toml_edit::Table, path: &[&str]) {
+    let Some((head, rest)) = path.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        table.remove(head);
+        return;
+    }
+    if let Some(Item::Table(sub)) = table.get_mut(head) {
+        remove_path(sub, rest);
+    }
+}
+
 /// Move the keys the body carried, keep every other byte. A missing `[mqtt]` block
 /// is created with all of them at once, which is the only text this adds; the two
 /// airframe slices are sub-tables of it.
@@ -1063,25 +1250,21 @@ fn rewrite(
         advert_api::put(mqtt, e.key, &e.value);
     }
     for key in removals {
-        if let Some((top, rest)) = key.split_once('.') {
-            // A dotted path removes from a sub-table: `mqtt.meshtastic.client_id`.
-            if top != "mqtt" {
-                continue;
-            }
-            if let Some((air, sub)) = rest.split_once('.') {
-                if let Some(Item::Table(t)) = mqtt.get_mut(air) {
-                    t.remove(sub);
-                }
-            }
-        } else {
-            mqtt.remove(key);
+        // A dotted path walks down from `[mqtt]`: `mqtt.meshcore.air.client_id`
+        // or `mqtt.meshcore.corescope.observer_id`. A path that does not
+        // resolve to a table is already gone, which is the state the removal
+        // wanted.
+        let path: Vec<&str> = key.split('.').collect();
+        if path.first() != Some(&"mqtt") || path.len() < 2 {
+            continue;
         }
+        remove_path(mqtt, &path[1..]);
     }
     for e in air_edits {
         // `topic_root` and `client_id` live in the `[mqtt.<air>.air]` sub-table
         // (`MqttAir`), the airframe's own keys beside it; everything else the
-        // slice may move lands in `[mqtt.<air>]` itself.
-        let sub = matches!(e.key, "topic_root" | "client_id");
+        // slice may move lands in `[mqtt.<air>]` itself. A `sub` edit lands
+        // one level deeper still — `[mqtt.meshcore.corescope]`.
         let mut table = mqtt
             .entry(e.air)
             .or_insert_with(|| Item::Table(Table::new()))
@@ -1089,13 +1272,22 @@ fn rewrite(
             .ok_or_else(|| {
                 format!("[mqtt.{}] is not a table in the file on disk", e.air).to_string()
             })?;
-        if sub {
+        if matches!(e.key, "topic_root" | "client_id") && e.sub.is_none() {
             table = table
                 .entry("air")
                 .or_insert_with(|| Item::Table(Table::new()))
                 .as_table_mut()
                 .ok_or_else(|| {
                     format!("[mqtt.{}.air] is not a table in the file on disk", e.air).to_string()
+                })?;
+        }
+        if let Some(sub) = e.sub {
+            table = table
+                .entry(sub)
+                .or_insert_with(|| Item::Table(Table::new()))
+                .as_table_mut()
+                .ok_or_else(|| {
+                    format!("[mqtt.{}.{sub}] is not a table in the file on disk", e.air).to_string()
                 })?;
         }
         advert_api::put(table, e.key, &e.value);
@@ -1217,6 +1409,32 @@ pub(crate) fn mqtt_view(text: &str, mqtt: &Mqtt) -> Value {
                             }
                         }
                     }
+                    // The CoreScope sub-table, answered nested as it sits in
+                    // the file: the editor seeds from what the file *states*,
+                    // and the resolved fallbacks (radio name, observer id)
+                    // are `bus_effective`'s answer, not this one's. Absent
+                    // when the file has no `[mqtt.meshcore.corescope]`.
+                    if name == "meshcore" {
+                        if let Some(Item::Table(c)) = t.get("corescope") {
+                            let mut cs = serde_json::Map::new();
+                            for (key, kv) in c.iter() {
+                                let Some(value) = kv.as_value() else {
+                                    continue;
+                                };
+                                cs.insert(
+                                    key.to_string(),
+                                    match value {
+                                        Tv::String(s) => Value::String(s.value().to_string()),
+                                        Tv::Integer(i) => json!(i.value()),
+                                        Tv::Float(f) => json!(f.value()),
+                                        Tv::Boolean(b) => json!(b.value()),
+                                        other => json!(other.to_string()),
+                                    },
+                                );
+                            }
+                            slice.insert("corescope".into(), Value::Object(cs));
+                        }
+                    }
                 }
                 // The slice answers what the file will arm, even when the file has
                 // no table for it yet — the defaults are what a restart would use.
@@ -1320,6 +1538,27 @@ pub(crate) fn bus_effective(cfg: &Config) -> Value {
                     )),
                 );
             }
+        }
+        if air == Air::Meshcore {
+            // The CoreScope session's resolved shape, through the same
+            // helpers the publisher uses: what the file will arm, so the
+            // editor can seed its fields and preview its topic. `broker`
+            // stays the MeshCore session's — CoreScope dials the same one.
+            let cs = &mqtt.meshcore.corescope;
+            let observer = cs.observer_id(&cfg.radio.name);
+            let mut cs_row = json!({
+                "enabled": cs.enabled,
+                "region": cs.region.trim(),
+                "observer_id": observer,
+                "origin": cs.origin(&cfg.radio.name),
+                "status_interval_s": cs.status_interval_s(),
+                "client_id": cs.client_id_for(&cfg.radio.name, cfg.fabric),
+            });
+            if !cs.region.trim().is_empty() && !observer.is_empty() {
+                cs_row["topic_root"] =
+                    json!(format!("meshcore/{}/{}/packet", cs.region.trim(), observer));
+            }
+            obj.insert("corescope".into(), cs_row);
         }
         if obj.get("broker").is_none() {
             if let Ok(b) = mqtt.broker_for(air) {
@@ -2276,5 +2515,142 @@ listen = "127.0.0.1:0"
         assert_eq!(d["restarting"], false, "{d}");
         assert_eq!(run.bytes(), before, "untouched");
         assert_eq!(api.shared.take_restart(), None, "a no-op never reloads");
+    }
+
+    // ---------------------------------------------------------------------
+    // CoreScope: a sub-table of the MeshCore slice, with its own rules.
+    // ---------------------------------------------------------------------
+
+    /// The CoreScope write lands in `[mqtt.meshcore.corescope]` — not in
+    /// the slice itself — and the answer reads it back nested, resolved
+    /// through the publisher's own helpers.
+    #[tokio::test]
+    async fn a_corescope_write_lands_in_its_sub_table() {
+        let run = Run::new(BASE);
+        let (status, v, _) = post(
+            run.api(),
+            &serde_json::json!({
+                "meshcore": { "corescope": {
+                    "enabled": true,
+                    "region": "EWR",
+                    "observer_id": "rr-directional",
+                    "origin": "rr directional",
+                    "status_interval_s": 60,
+                    "client_id": "rr-corescope-1",
+                }}
+            })
+            .to_string(),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let written = run.text();
+        assert!(
+            written.contains("[mqtt.meshcore.corescope]"),
+            "the sub-table is what the file gains: {written}"
+        );
+        assert!(written.contains("region = \"EWR\""), "{written}");
+        assert!(
+            written.contains("observer_id = \"rr-directional\""),
+            "{written}"
+        );
+        // The read side answers the file's text nested, and the resolved
+        // preview names the topic the session will publish on.
+        assert_eq!(
+            v["data"]["mqtt_file"]["meshcore"]["corescope"]["region"],
+            json!("EWR")
+        );
+        assert_eq!(
+            v["data"]["mqtt_file"]["meshcore"]["corescope"]["enabled"],
+            json!(true)
+        );
+        assert_eq!(
+            v["data"]["effective"]["meshcore"]["corescope"]["topic_root"],
+            json!("meshcore/EWR/rr-directional/packet")
+        );
+        assert_eq!(
+            v["data"]["effective"]["meshcore"]["corescope"]["client_id"],
+            json!("rr-corescope-1")
+        );
+    }
+
+    /// Every CoreScope value rule is a 400 that names the key, and a
+    /// refused write leaves the file byte-identical.
+    #[tokio::test]
+    async fn corescope_writes_are_refused_by_name() {
+        for (body, why) in [
+            (
+                r#"{"meshcore":{"corescope":{"region":"ewr"}}}"#,
+                "lowercase region",
+            ),
+            (
+                r#"{"meshcore":{"corescope":{"region":"EW"}}}"#,
+                "region too short",
+            ),
+            (
+                r#"{"meshcore":{"corescope":{"observer_id":"rr/dir"}}}"#,
+                "observer id with a slash",
+            ),
+            (
+                r#"{"meshcore":{"corescope":{"status_interval_s":0}}}"#,
+                "zero status interval",
+            ),
+            (
+                r#"{"meshcore":{"corescope":{"bogus":1}}}"#,
+                "unknown corescope key",
+            ),
+            (
+                r#"{"meshtastic":{"corescope":{"enabled":true}}}"#,
+                "corescope on the Meshtastic slice",
+            ),
+        ] {
+            let run = Run::new(BASE);
+            let before = run.bytes();
+            let (status, v, _) = post(run.api(), body, local()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{why}: {v}");
+            // A parse-level refusal names the offending field instead of
+            // the table; every value-rule refusal names the table.
+            assert!(
+                v["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("corescope") || e.contains("bogus")),
+                "{why}: the refusal names the problem: {v}"
+            );
+            assert_eq!(run.bytes(), before, "{why}: nothing was written");
+        }
+    }
+
+    /// A blank `observer_id` removes the key, and the resolved preview
+    /// falls back to the radio name — the same fallback the publisher
+    /// uses, answered from `bus_effective` rather than invented on the page.
+    #[tokio::test]
+    async fn a_blank_observer_id_removes_the_key_and_falls_back() {
+        let run = Run::new(BASE);
+        let (status, _, _) = post(
+            run.api(),
+            r#"{"meshcore":{"corescope":{"enabled":true,"region":"EWR","observer_id":"rr-x"}}}"#,
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(run.text().contains("observer_id = \"rr-x\""));
+        let (status, v, _) = post(
+            run.api(),
+            r#"{"meshcore":{"corescope":{"observer_id":""}}}"#,
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(
+            !run.text().contains("observer_id"),
+            "the key is gone, not emptied: {}",
+            run.text()
+        );
+        let cfg: Config = toml::from_str(&run.text()).expect("the written file parses");
+        assert_eq!(
+            v["data"]["effective"]["meshcore"]["corescope"]["observer_id"],
+            json!(cfg.radio.name),
+            "the fallback is the radio name the publisher resolves"
+        );
     }
 }

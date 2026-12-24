@@ -178,6 +178,20 @@ export interface MqttAirSlice {
   encryption?: boolean;
   /** Meshtastic only — the node id the `2/e/` topics end with. */
   gateway_id?: string;
+  /** MeshCore only — the `[mqtt.meshcore.corescope]` sub-table as the file
+   * states it. Absent when the file has no sub-table. */
+  corescope?: CoreScopeFile;
+}
+
+/** The file's `[mqtt.meshcore.corescope]` sub-table, as `mqtt_view` answers
+ * it: only what the file states, never the resolved fallbacks. */
+export interface CoreScopeFile {
+  enabled?: boolean;
+  region?: string;
+  observer_id?: string;
+  origin?: string;
+  status_interval_s?: number;
+  client_id?: string;
 }
 
 /** The file's `[mqtt]` table.
@@ -304,6 +318,20 @@ export interface MqttAirWrite {
   encryption?: boolean;
   /** Meshtastic only; `""` removes the override. */
   gateway_id?: string;
+  /** MeshCore only — the `[mqtt.meshcore.corescope]` sub-table. */
+  corescope?: CoreScopeWrite;
+}
+
+/** A CoreScope write. Every key is optional: absent keeps the file's
+ * value; `""` removes `observer_id` / `origin` / `client_id` so the
+ * daemon's fallback answers again. */
+export interface CoreScopeWrite {
+  enabled?: boolean;
+  region?: string;
+  observer_id?: string;
+  origin?: string;
+  status_interval_s?: number;
+  client_id?: string;
 }
 
 /** What every config write answers about the daemon's **own** reload, beside
