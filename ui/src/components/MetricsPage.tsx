@@ -26,6 +26,7 @@ import {
   type MetricBucket,
   type MetricsData,
   type SlotRow,
+  type UsageRow,
 } from "../api";
 import { usePoll } from "../hooks/usePoll";
 import { useAuth } from "../context/AuthContext";
@@ -40,7 +41,7 @@ import {
   type ChartBin,
   type Series,
 } from "./TimeSeriesChart";
-import { dutyPct, freqMHz, ms, protocolLabel } from "../format";
+import { dutyPct, freqMHz, ms, period, protocolLabel, utilPct, utilWhy } from "../format";
 import "../styles/metrics.css";
 
 /** The windows the page offers. 720 is the ring's own capacity (`METRIC_CAP`),
@@ -101,6 +102,34 @@ function slotTotal(
   which: "rx" | "tx",
 ): number {
   return buckets.reduce((a, b) => a + (b.slots.find((s) => s.name === name)?.[which] ?? 0), 0);
+}
+
+/** One slot's channel-use cell in the Slots table. Per slot only — each slot is
+ * a different air, so no plan-wide figure exists on this page. The value comes
+ * from the same `/api/noise` answer the Channel conditions panel below prints,
+ * over that panel's window, and the window is printed in the column header. An
+ * unmeasured slot is an em dash, never 0 %. */
+function UtilCell({
+  usage,
+  scanMode,
+  windowS,
+}: {
+  usage?: UsageRow | null;
+  scanMode: string;
+  windowS?: number;
+}) {
+  return (
+    <td
+      className="num"
+      title={
+        usage
+          ? `${windowS ? `${period(windowS)} · ` : ""}${utilWhy(scanMode === "cad", usage.lower_bound)}`
+          : "no channel-use reading for this slot yet"
+      }
+    >
+      {utilPct(usage?.channel_util_pct, usage?.lower_bound)}
+    </td>
+  );
 }
 
 function ChartCard({
@@ -213,6 +242,10 @@ export function MetricsPage() {
   const unused = binMinutes(series, (i) => [series[i].dup, series[i].drop, series[i].errors]);
   const neighbours = one((b) => b.neighbours);
   const rxBySlot = slotSeries(series, order, "rx");
+  // Channel use is read per slot from the condition rings — the same answer the
+  // Channel conditions panel below prints, over that panel's own window.
+  const usageBySlot = new Map((noise.data?.slots ?? []).map((row) => [row.slot, row.usage]));
+  const scanMode = noise.data?.scan_mode ?? "";
 
   const short = data && data.window.retained_minutes < data.window.minutes;
   const otherTx = summary ? Math.max(0, summary.tx - summary.relayed) : 0;
@@ -510,6 +543,10 @@ export function MetricsPage() {
                 <th className="num">TX in window</th>
                 <th className="num">RX total</th>
                 <th className="num">TX total</th>
+                <th className="num">
+                  Channel util
+                  <div className="hist-label">{noise.data ? period(noise.data.window_s) : null}</div>
+                </th>
                 <th>Received-packet RSSI</th>
               </tr>
             </thead>
@@ -551,6 +588,7 @@ export function MetricsPage() {
                     {s.tx.toLocaleString()}
                     <div className="hist-label">{ms(s.tx_ms)} TX airtime</div>
                   </td>
+                  <UtilCell usage={usageBySlot.get(s.name) ?? null} scanMode={scanMode} windowS={noise.data?.window_s} />
                   <td>
                     <div className="slot-signal">
                       <SignalHistogram hist={s.signal.rssi_hist} />

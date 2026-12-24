@@ -23,7 +23,7 @@ import {
   type UsageRow,
 } from "../api";
 import { useRoute } from "../router";
-import { clock, formatNumber, freqMHz, ms, period, protocolLabel, relative, utilPct } from "../format";
+import { clock, formatNumber, freqMHz, ms, period, protocolLabel, relative, utilPct, utilWhy } from "../format";
 import "../styles/noise.css";
 
 /** The grid `server::dbm_hist` builds: 16 buckets, 4 dB wide, from −124 dBm.
@@ -299,17 +299,8 @@ function CadenceBlock({ row }: { row: CadenceRow }) {
   );
 }
 
-/** Why a utilization figure is (or is not) a floor, in the shape the daemon
- * answered. `null` is unmeasured, not a complete window. A measured CAD row is
- * a floor; a dwell row is one only beyond the daemon's edge tolerance. */
-function utilWhy(cad: boolean, lower: boolean | null | undefined): string {
-  if (lower === undefined) return "heard + TX airtime over the window; floor status unknown";
-  if (lower === null) return "heard + TX airtime over the window; unmeasured";
-  if (cad) return "heard + TX airtime over the window; a floor, because CAD samples the air";
-  return lower
-    ? "heard + TX airtime over the window; a floor — the plan did not hold it"
-    : "heard + TX airtime over the window; no floor marker after the edge tolerance";
-}
+/** A utilization figure's floor explanation lives in `format.ts::utilWhy`, so
+ * every surface that prints one says the same thing. */
 
 function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
   const probeBasis = row.basis === "cad";

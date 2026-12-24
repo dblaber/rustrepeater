@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { Radio, ArrowDownUp, Antenna, Timer, Network, HeartPulse, GitBranch, Gauge } from "lucide-react";
+import { Radio, ArrowDownUp, Antenna, Timer, Network, HeartPulse, GitBranch } from "lucide-react";
 import { StatCard } from "./StatCard";
 import { SlotCard, SlotIdentityRow, type SlotIdentity } from "./SlotCard";
 import { AirActivity } from "./AirActivity";
@@ -23,7 +23,7 @@ import {
   type Status,
 } from "../api";
 import { useAuth } from "../context/AuthContext";
-import { buildLine, dutyPct, formatNumber, ms, period, uptime, utilPct } from "../format";
+import { buildLine, dutyPct, formatNumber, ms, period, uptime } from "../format";
 import { useNow } from "../hooks/useNow";
 
 function Row({ label, hint }: { label: string; hint?: string }) {
@@ -152,30 +152,6 @@ function UnassignedIdentities({ identities }: { identities: SlotIdentity[] }) {
   );
 }
 
-/** The busiest air in the plan, as a channel-utilization figure.
- *
- * Utilization is a per-slot number: each slot is a different air, and a plan
- * that visits three of them is not listening to three channels at once, so a
- * plan-wide sum would describe a channel that does not exist. The busiest slot
- * is what answers the question Meshtastic's own `channelUtilizationPercent`
- * answers — how loaded is this channel — and it names which air that is.
- *
- * A slot that answers nothing at all (a dwell plan that has not watched this air
- * since the window opened) is skipped rather than treated as quiet: an
- * unmeasured air is not a silent one.
- */
-function busiestAir(
-  slots: ConditionView["slots"],
-): { slot: string; pct: number; lower: boolean | null | undefined } | null {
-  let best: { slot: string; pct: number; lower: boolean | null | undefined } | null = null;
-  for (const row of slots) {
-    const pct = row.usage.channel_util_pct;
-    if (typeof pct !== "number" || !Number.isFinite(pct)) continue;
-    if (!best || pct > best.pct) best = { slot: row.slot, pct, lower: row.usage.lower_bound };
-  }
-  return best;
-}
-
 export function Dashboard({ onShowBuild }: { onShowBuild: () => void }) {
   const credential = useAuth().version();
   // Neither poll needs a manual refresh any more: the identity cards that
@@ -192,12 +168,12 @@ export function Dashboard({ onShowBuild }: { onShowBuild: () => void }) {
   // The CRC card's top-source line reads the same tally the viewer's panel
   // shows; `n=1` keeps the payload small and the tally is ring-wide anyway.
   const { data: phy } = usePoll<PhyFailuresData>(() => getPhyFailures(1), 5000, [credential]);
-  // Channel conditions are read once for the whole page: the channel-use card and
-  // the brief inside Live activity are both served from this poll, so the two
-  // cannot disagree about the same window. It is slower than the counter poll on
-  // purpose — the daemon's rings hold one row a second, so asking more often
-  // cannot learn more — and `window_s` is left out so the answer is the daemon's
-  // own default window, which is the period the brief prints in its own header.
+  // Channel conditions are read once for the whole page: the slot cards under
+  // "Slots & identities" and the brief inside Live activity are both served from
+  // this poll, so the two cannot disagree about the same window. It is slower than
+  // the counter poll on purpose — the daemon's rings hold one row a second, so asking
+  // more often cannot learn more — and `window_s` is left out so the answer is the
+  // daemon's own default window, which is the period the brief prints in its own header.
   const noise = usePoll<ConditionView>(() => getNoise(), 10000, [credential]);
   const now = useNow();
   const [phyOpen, setPhyOpen] = useState(false);
@@ -217,7 +193,7 @@ export function Dashboard({ onShowBuild }: { onShowBuild: () => void }) {
   }
 
   if (!data) {
-    return <div className="stat-grid">{[...Array(7)].map((_, i) => <div key={i} className="stat" />)}</div>;
+    return <div className="stat-grid">{[...Array(6)].map((_, i) => <div key={i} className="stat" />)}</div>;
   }
 
   const stats = data.stats;
@@ -230,15 +206,10 @@ export function Dashboard({ onShowBuild }: { onShowBuild: () => void }) {
   // from the same stamp it computed the deadline with, so that is the clock.
   const clock = data.now ?? now;
   const phyTop = phy?.sources?.[0];
-  const air = noise.data ? busiestAir(noise.data.slots) : null;
-  // `lower_bound` is the daemon's own answer to "is this figure a floor": true
-  // for measured CAD rows and for dwell gaps beyond the edge tolerance. Null
-  // means unmeasured, and false is only the tolerance — not complete coverage.
-  // The marker mirrors that flag even at zero: `≥ 0.0 %` still says unobserved
-  // air may have been busy. An omitted flag from an older daemon is shown as
-  // `floor unknown`, never silently treated as false.
-  const airFloor = air?.lower === true;
-  const airFloorUnknown = air?.lower === undefined;
+  // Channel use stays at slot level: each slot is a different air, so no
+  // plan-wide figure is shown anywhere on this page. The same poll feeds the
+  // per-slot cards below and the Live activity brief.
+  const usageBySlot = new Map((noise.data?.slots ?? []).map((row) => [row.slot, row.usage]));
 
   return (
     <>
@@ -306,24 +277,6 @@ export function Dashboard({ onShowBuild }: { onShowBuild: () => void }) {
           icon={<ArrowDownUp size={13} />}
         />
         <StatCard k="Nodes" v={stats.neighbours} n={isFabric ? "multiple radios" : "one radio"} icon={<Network size={13} />} />
-        {/* Channel utilization, the Meshtastic arithmetic (heard + TX airtime over
-            the window), for the busiest air in the plan. It is a separate fact from
-            the duty-cycle card above: that counts this radio's own transmit budget,
-            this one how loaded the channel is — what we heard included. */}
-        <StatCard
-          k="Channel use"
-          v={air ? utilPct(air.pct, air.lower) : "—"}
-          n={
-            air
-              ? `${air.slot} · busiest air${airFloor ? " · floor" : airFloorUnknown ? " · floor unknown" : ""}`
-              : noise.error
-                ? "channel read failed"
-                : noise.data
-                  ? "nothing watched in this window"
-                  : "reading…"
-          }
-          icon={<Gauge size={13} />}
-        />
         <StatCard
           k="Duty cycle"
           v={dutyPctRadio}
@@ -361,7 +314,7 @@ export function Dashboard({ onShowBuild }: { onShowBuild: () => void }) {
 
       <Row
         label="Slots & identities"
-        hint={`${data.slots.length} configured · each slot shows its identities`}
+        hint={`${data.slots.length} configured · identities and channel use per slot`}
       />
       <div className="slot-grid">
         {data.slots.map((slot) => (
@@ -369,6 +322,9 @@ export function Dashboard({ onShowBuild }: { onShowBuild: () => void }) {
             key={slot.name}
             slot={slot}
             identities={identitiesForSlot(slot.name, effective, data.identity)}
+            usage={usageBySlot.get(slot.name) ?? null}
+            scan={effective?.scan}
+            windowS={noise.data?.window_s}
           />
         ))}
         <UnassignedIdentities
