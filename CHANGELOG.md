@@ -10,6 +10,22 @@ recipe is [`docs/publishing.md`](docs/publishing.md). A tag is immutable once
 pushed: a mistake is a new release, never a moved tag. Each version's full notes
 are in [`docs/releases/`](docs/releases/).
 
+## v0.3.1 — 2026-12-23
+
+The differences are stated against v0.3.0.
+
+- **Quick start: one command to a running repeater.** `bootstrap.sh` (the
+  `curl | bash` one-liner) clones or updates `~/rustrepeater` and hands off to
+  `scripts/quickstart.sh`, which detects Docker-vs-native and
+  USB / SPI / simulated radio, seeds a config, generates the admin password
+  and starts the dashboard in monitor mode — receive-only until you flip the
+  mode. An arrow-key setup menu on a terminal, flags (`--method`, `--radio`,
+  `--spi-slot`, `--bind`, `--dry-run`) for scripts, and the sign-in printed
+  last. README carries the same walk-through and the radio-law caveat.
+- **No library release.** No `rustmesh-*` crate changed since v0.3.0, so the
+  daemon keeps pinning `tag = "v0.3.0"` and the tool install lines keep naming
+  it.
+
 ## v0.3.0 — 2026-12-23
 
 The differences are stated against v0.1.1.
