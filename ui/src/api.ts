@@ -2064,13 +2064,16 @@ export interface UsageRow {
    * daemon older than this field. */
   tx_ms?: number;
   /** Meshtastic-style window occupancy: received + transmitted airtime / the
-   * window. In a dwell plan it is a lower bound when `lower_bound` is true;
-   * under the `cad` basis it is the probe hit rate instead. */
-  channel_util_pct?: number;
-  /** This radio's own TX airtime / the window. */
-  tx_util_pct?: number;
-  /** True when `channel_util_pct` is a floor. */
-  lower_bound?: boolean;
+   * window, under either scan basis. Absent when no RX watch, heard airtime, or
+   * TX airtime was recorded; probes alone do not measure it. */
+  channel_util_pct?: number | null;
+  /** This radio's own TX airtime / the window, on the same measurement gate. */
+  tx_util_pct?: number | null;
+  /** True for a measured CAD row and for a dwell gap beyond the one-bucket edge
+   * tolerance. False only suppresses that bookkeeping marker; null means the
+   * utilization itself is unmeasured. Undefined means an older daemon omitted
+   * the flag, so the UI reports it as unknown. */
+  lower_bound?: boolean | null;
   listened_ms: number;
   cad_probes?: number;
   cad_busy?: number;

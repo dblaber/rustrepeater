@@ -346,7 +346,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cad_plan_reports_the_probe_fraction_instead_of_the_frame_ratio() {
+    async fn a_cad_plan_reports_the_probe_fraction_and_the_airtime_sum_apart() {
+        // Two different facts about the same air, each with its own field: the
+        // probes' hit rate and the Meshtastic-style airtime occupancy. Collapsing
+        // them into one number made `channel_util_pct` mean one thing under a
+        // dwell plan and another under CAD.
         let api = api();
         api.shared.set_scan_mode(SCAN_MODE_CAD);
         for _ in 0..90 {
@@ -369,10 +373,14 @@ mod tests {
             "the fraction of probes that found a preamble"
         );
         assert_eq!(
-            u["channel_util_pct"], 10.0,
-            "the channel-util view reuses the probe fraction under cad"
+            u["channel_util_pct"], 0.25,
+            "760 ms of heard airtime over the 300 s window — the Meshtastic arithmetic, \
+             not the 10 % probe fraction above"
         );
-        assert_eq!(u["lower_bound"], false, "a probe estimate is not a floor");
+        assert!(
+            u["lower_bound"].as_bool().unwrap(),
+            "a CAD plan samples the air, so its occupancy is a floor"
+        );
         assert_eq!(u["occupied_ms"], 760, "still reported, as its own number");
         let caveats = text(&u["caveats"]);
         assert!(caveats.contains("not a completed packet"), "{caveats}");
@@ -445,6 +453,12 @@ mod tests {
         assert_eq!(u["cad_false_pre"], 0);
         assert_eq!(u["cad_late"], 0);
         assert_eq!(u["false_pct"], 0.0);
+        assert!(
+            u.get("channel_util_pct").is_none(),
+            "probes alone do not measure airtime: {u}"
+        );
+        assert!(u.get("tx_util_pct").is_none());
+        assert!(u["lower_bound"].is_null());
         let caveats = text(&u["caveats"]);
         assert!(
             caveats.contains("0 of 40 probes"),
@@ -522,7 +536,7 @@ mod tests {
         let mut c = ChannelCondition::default();
         c.note_watch(10);
         c.note_watch(20);
-        let v = c.view(unix_now(), 60, false, 250);
+        let v = c.view_plan(unix_now(), 60, false, 250, true);
         assert_eq!(v.usage.listened_ms, 30);
         assert_eq!(
             v.usage.busy_pct,
@@ -539,11 +553,11 @@ mod tests {
         // answered correctly would send an operator to `rspike` for nothing.
         let mut c = ChannelCondition::default();
         c.note_noise(Some(-95));
-        let in_window = c.view(unix_now(), 60, false, 250);
+        let in_window = c.view_plan(unix_now(), 60, false, 250, true);
         assert_eq!(in_window.noise.source, "rssi_inst");
         assert!(!in_window.noise.caveats.iter().any(|c| c.contains("0x15")));
 
-        let past = c.view(unix_now() + 10_000, 1, false, 250);
+        let past = c.view_plan(unix_now() + 10_000, 1, false, 250, true);
         assert_eq!(past.noise.source, "unavailable");
         assert_eq!(past.noise.samples, 0);
         let caveats = past.noise.caveats.join(" | ");

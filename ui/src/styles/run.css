@@ -41,12 +41,22 @@
   flex-direction: row;
   align-items: center;
   gap: 8px;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   width: auto;
+  flex-wrap: wrap;
 }
-.page-head .run-card .run-btn { width: auto; }
+.page-head .run-card .run-btn { width: auto; max-width: 100%; }
 .page-head .run-card .run-confirm { flex-wrap: nowrap; }
 .page-head .run-card .run-note { display: none; }
+
+/* A narrow desktop has the same problem as a phone: the head's controls must
+   get their own row and wrap inside it, never shrink below the 44 px target. */
+@media (min-width: 761px) and (max-width: 1000px) {
+  .page-head > div:last-child:not(:first-child) { flex: 1 1 100%; }
+  .page-head .run-card { width: 100%; justify-content: flex-end; }
+}
 
 @media (max-width: 760px) {
   /* A phone head has no room for a third cluster: the page's copy of the card

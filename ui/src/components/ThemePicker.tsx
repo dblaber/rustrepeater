@@ -8,10 +8,10 @@ import "../styles/theme.css";
  * carried by colour alone — is why each option is a word plus a glyph and the
  * chosen one carries `aria-pressed` and full weight, not just a tint.
  *
- * `compact` is the sidebar's shape (words only, no sentence); the sheet passes
- * nothing and gets the full three columns with the resolved answer under it,
- * because a phone user has no hover titles and needs to know what Auto resolved
- * to *now*.
+ * `compact` is the desk session bar's shape (one noun plus three words, no
+ * sentence, no glyph); the phone's More sheet passes nothing and gets the full
+ * three columns with the resolved answer under it, because a phone user has no
+ * hover titles and needs to know what Auto resolved to *now*.
  *
  * It is not a `<select>`: three short options deserve their targets visible at
  * once, and the control has to be reachable on every page without a menu.
@@ -32,12 +32,19 @@ export function ThemePicker({ compact, onPicked }: { compact?: boolean; onPicked
   ];
   return (
     <div className={`theme${compact ? " theme-compact" : ""}`}>
-      {!compact ? (
+      {compact ? (
+        /* The bar's copy is three words in a box, and a bare "Auto" beside
+           `Install` and `Logout` is a mystery: one noun names the group. The
+           group carries its own accessible label, so this one is decorative. */
+        <span className="theme-word" aria-hidden="true">
+          Theme
+        </span>
+      ) : (
         <p className="theme-lead">
           <b>Theme</b>
           <span>Auto follows this device’s theme; Dark and Light choose one.</span>
         </p>
-      ) : null}
+      )}
       <div className="theme-seg" role="group" aria-label="Theme">
         {options.map(({ id, label, Icon }) => {
           const on = choice === id;

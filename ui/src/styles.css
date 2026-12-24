@@ -249,18 +249,13 @@ input:focus-visible {
 .nav-link .kbd { margin-left: auto; color: var(--dim); font-family: var(--mono); font-size: 10px; letter-spacing: 0.05em; }
 .nav-section { margin-top: 14px; color: var(--dim); font-size: 10px; letter-spacing: 0.18em; text-transform: uppercase; padding: 0 12px 6px; }
 
-.sidebar-foot {
-  margin-top: auto; display: flex; flex-direction: column; gap: 10px;
-  border-top: 1px solid var(--border); padding-top: 14px;
-}
 /* Short desktop windows — a 1366×768 laptop, or 150 % scaling turning a 1080 p
    panel into 1280×720 — leave the nav's own scroll box about 180 px for eleven
    44 px rows: seven sections hid behind a thin scrollbar and the list read as
-   four items long, with the foot one clip away from being unreachable. Below
-   this height the sidebar becomes a single scroller (the nav's inner scroll is
-   released so there is one scrollbar, not two), and the live strip steps aside
-   exactly as it already does under 1200 px of width — every number it printed
-   is on /metrics. */
+   four items long. Below this height the sidebar becomes a single scroller (the
+   nav's inner scroll is released so there is one scrollbar, not two), and the
+   live strip steps aside exactly as it already does under 1200 px of width —
+   every number it printed is on /metrics. */
 @media (min-width: 761px) and (max-height: 800px) {
   .sidebar {
     overflow-y: auto;
@@ -277,9 +272,22 @@ input:focus-visible {
      the thing that scrolls. */
   .nav { overflow-y: visible; flex: none; }
   .side-metrics { display: none; }
+  /* Hiding the strip is not quite enough at 1280×720: with these four overrides
+     reverted, the rail's scrollHeight measures 753 px against a 720 px viewport —
+     33 px of chrome, not content (the rail's padding 14+10, the gap between its
+     three blocks, the nav's 3 px list gap over eleven links, the run card's
+     padding and inner gaps). The overrides take exactly that back: measured on the
+     built bundle the rail's scrollHeight is 720 against a 720 viewport, overflow 0,
+     its blocks sum to 687 px and the run card's bottom edge sits at 711 px.
+     What does NOT move is a control: every nav link and both run buttons still
+     measure 44 px, which is the design rule this file states and the one place a
+     short window must not buy its room from. The strip's own 114 px is the other
+     half of the arithmetic — with it shown the rail measures 879 px. */
+  .sidebar { padding: 8px 14px 6px; gap: 8px; }
+  .nav { gap: 2px; }
+  .sidebar > .run-card { padding: 8px 12px; gap: 6px; }
 }
 
-.sidebar-foot .meta { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--dim); padding: 0 6px; }
 .live-dot { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
 .live-dot .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
 .live-dot.live .pulse { background: var(--teal); box-shadow: 0 0 10px var(--accent-glow); animation: pulse 1.6s ease-in-out infinite; }
@@ -287,9 +295,9 @@ input:focus-visible {
 .live-dot.offline .pulse { background: var(--red); box-shadow: 0 0 10px var(--danger-glow); }
 .live-dot.offline { color: var(--red); }
 @keyframes pulse { 0%,100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.45); opacity: 0.55; } }
-/* The daemon's version and build line — the foot on a desk, the More sheet on
-   a phone. One rule for both surfaces so they cannot drift. */
-.sidebar-foot .version, .sheet-foot .version { color: var(--dim); font-family: var(--mono); font-size: 10.5px; padding: 0 6px; }
+/* The daemon's version and build line — the desk session bar, and the More
+   sheet on a phone. One rule for both surfaces so they cannot drift. */
+.session-bar .version, .sheet-foot .version { color: var(--dim); font-family: var(--mono); font-size: 10.5px; padding: 0 6px; }
 
 .main { flex: 1; min-width: 0; overflow-y: auto; }
 .main-inner { animation: page-in 0.18s ease-out; max-width: 1180px; margin: 0 auto; padding: 24px 28px 64px; display: flex; flex-direction: column; gap: 20px; }

@@ -23,7 +23,7 @@ import {
   type UsageRow,
 } from "../api";
 import { useRoute } from "../router";
-import { clock, formatNumber, freqMHz, ms, period, protocolLabel, relative } from "../format";
+import { clock, formatNumber, freqMHz, ms, period, protocolLabel, relative, utilPct } from "../format";
 import "../styles/noise.css";
 
 /** The grid `server::dbm_hist` builds: 16 buckets, 4 dB wide, from −124 dBm.
@@ -299,13 +299,28 @@ function CadenceBlock({ row }: { row: CadenceRow }) {
   );
 }
 
+/** Why a utilization figure is (or is not) a floor, in the shape the daemon
+ * answered. `null` is unmeasured, not a complete window. A measured CAD row is
+ * a floor; a dwell row is one only beyond the daemon's edge tolerance. */
+function utilWhy(cad: boolean, lower: boolean | null | undefined): string {
+  if (lower === undefined) return "heard + TX airtime over the window; floor status unknown";
+  if (lower === null) return "heard + TX airtime over the window; unmeasured";
+  if (cad) return "heard + TX airtime over the window; a floor, because CAD samples the air";
+  return lower
+    ? "heard + TX airtime over the window; a floor — the plan did not hold it"
+    : "heard + TX airtime over the window; no floor marker after the edge tolerance";
+}
+
 function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
-  const cad = row.basis === "cad";
-  const basisLabel = cad ? "probe rate" : "RX + TX ÷ window";
-  const basisTone = cad ? "teal" : row.basis === "heard_frames" ? "amber" : "dim";
-  const basisWhy = cad
-    ? "CAD detections on this slot over the probes made — a sampled estimate, not an airtime sum"
-    : "heard-frame airtime + this radio's TX airtime over the window; a lower bound while the plan scans";
+  const probeBasis = row.basis === "cad";
+  const cadMode = scanMode === "cad";
+  // The utilization is the same arithmetic under both bases now (airtime over the
+  // window, as Meshtastic reports it); what the basis still decides is whether the
+  // probe counters exist at all, so the badge names that, not the formula. The
+  // scan mode, not that fallback basis, decides the floor explanation.
+  const basisLabel = probeBasis ? "CAD probes too" : "airtime only";
+  const basisTone = probeBasis ? "teal" : row.basis === "heard_frames" ? "amber" : "dim";
+  const basisWhy = utilWhy(cadMode, row.lower_bound);
   const util = row.channel_util_pct;
   const tx = isNum(row.tx_ms) ? ms(row.tx_ms) : "—";
   return (
@@ -318,10 +333,7 @@ function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
         </span>
       </div>
 
-      <Readout
-        value={isNum(util) ? `${row.lower_bound ? "≥ " : ""}${util.toFixed(1)} %` : "—"}
-        term={cad ? "probes found a preamble" : "window occupied"}
-      />
+      <Readout value={utilPct(util, row.lower_bound)} term="window occupied" />
 
       <dl className="noise-lines">
         <Term
@@ -370,7 +382,7 @@ function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
           A late CAD is no verdict and a false hit is not the noise floor, so
           the three never share a column with the probe fractions above. Only
           a daemon that grades probes sends them; an older one hides the group. */}
-      {cad && (isNum(row.cad_false_hits) || isNum(row.cad_false_pre) || isNum(row.cad_late)) ? (
+      {probeBasis && (isNum(row.cad_false_hits) || isNum(row.cad_false_pre) || isNum(row.cad_late)) ? (
         <div className="noise-false">
           <div className="noise-false-cols" role="group" aria-label="CAD false-alarm accounting">
             <span
@@ -490,8 +502,8 @@ export function NoisePanel({ data, loading, error, askedS }: NoisePanelProps) {
           Noise floor = instantaneous RSSI while receiving, with no frame pending — not packet RSSI; both use dBm.
         </p>
         <p className="n">
-          Frame gaps = time between packets heard, including CRC/header failures. Channel use = CAD detections
-          over probes, or frame airtime over listening time.
+          Frame gaps include CRC/header failures; channel use = heard-frame airtime + TX airtime over
+          the window, with CAD probes reported separately as busy_pct.
         </p>
       </details>
 
@@ -578,11 +590,8 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
           <tbody>
             {data.slots.map((row) => {
               const src = SOURCES[row.noise.source] ?? UNKNOWN_SOURCE;
-              const cad = row.usage.basis === "cad";
               const utilKnown = isNum(row.usage.channel_util_pct);
-              const utilWhy = cad
-                ? "CAD probes that found a preamble — a sampled estimate, not an airtime sum"
-                : "heard-frame airtime + this radio's TX airtime / the window; a lower bound while scanning";
+              const utilHint = utilWhy(data.scan_mode === "cad", row.usage.lower_bound);
               const histMax = Math.max(1, ...row.noise.hist.map((b) => b.n));
               const histTotal = row.noise.hist.reduce((a, b) => a + b.n, 0);
               return (
@@ -598,9 +607,9 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
                     {isNum(row.cadence.median_gap_ms) ? ms(row.cadence.median_gap_ms) : "—"}
                   </td>
                   <td>{formatNumber(row.cadence.frames)}</td>
-                  <td className={utilKnown ? "" : "na"} title={utilWhy}>
-                    {utilKnown ? `${row.usage.lower_bound ? "≥ " : ""}${row.usage.channel_util_pct!.toFixed(1)}%` : "—"}
-                    <span className="nb-use-k"> {cad ? "probes" : "RX+TX"}</span>
+                  <td className={utilKnown ? "" : "na"} title={utilHint}>
+                    {utilPct(row.usage.channel_util_pct, row.usage.lower_bound)}
+                    <span className="nb-use-k"> RX+TX</span>
                   </td>
                   <td>
                     {histTotal > 0 ? (

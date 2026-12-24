@@ -6,7 +6,7 @@ import { useAuth } from "./context/AuthContext";
 import { gateOpen, observeNeeded } from "./authStore";
 import { get } from "./api";
 import { NAV, TAB_ROUTES, tabOf } from "./nav";
-import { BuildAboutDialog, BuildVersionButton } from "./components/BuildAboutDialog";
+import { BuildAboutDialog } from "./components/BuildAboutDialog";
 import { Dashboard } from "./components/Dashboard";
 import { LivePage } from "./components/LivePage";
 import { ScanPage } from "./components/ScanPage";
@@ -20,9 +20,8 @@ import { ChannelsPage } from "./components/ChannelsPage";
 import { ConfigPage } from "./components/ConfigPage";
 import { RunControls } from "./components/RunControls";
 import { SidebarMetrics } from "./components/SidebarMetrics";
-import { ThemePicker } from "./components/ThemePicker";
+import { SessionBar } from "./components/SessionBar";
 import { MoreSheet } from "./components/MoreSheet";
-import { InstallApp, Logout } from "./components/InstallApp";
 import { useMedia } from "./hooks/useMedia";
 
 
@@ -235,30 +234,24 @@ function Shell() {
             </button>
           ))}
         </nav>
+        {/* What is left in the rail is the run: the section list, the mode
+            control and the six counters. The session rows that used to sit
+            below them — theme, install, Logout, the build line — are the bar
+            over the page now: on a 1366×768 laptop that stack is what pushed
+            the run card off the bottom of the screen. */}
         {phone ? null : <RunControls />}
         {phone ? null : <SidebarMetrics />}
-        <div className="sidebar-foot">
-          <div className="meta live-dot">
-            <span className={`live-dot ${dotClass}`}><span className="pulse" /></span>
-            <span>{dotLabel}</span>
-          </div>
-          {/* The credential kind is not printed here: the gate and this sidebar's
-              own Forget button are the places that say what is held, and a
-              second copy in the footer was the redundant one. */}
-          {/* The theme is a property of *this browser*, so it belongs beside
-              Logout in the foot and not in the sidebar's constant chrome. Three
-              words, one row; the tooltip carries which one is in effect. */}
-          <ThemePicker compact />
-          {/* The install control sits *above* the credential line: forgetting a
-              credential is a re-entry, install is a one-time action, and the
-              two never read as one stack. */}
-          <InstallApp variant="foot" />
-          <Logout auth={auth} />
-          <BuildVersionButton build={hello} onOpen={openBuild} />
-        </div>
       </aside>
 
       <main className="main">
+        {phone ? null : (
+          <SessionBar
+            build={hello}
+            dotClass={dotClass}
+            dotLabel={dotLabel}
+            onShowBuild={openBuild}
+          />
+        )}
         <div className="main-inner">{page}</div>
       </main>
 
