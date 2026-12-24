@@ -10,6 +10,37 @@ recipe is [`docs/publishing.md`](docs/publishing.md). A tag is immutable once
 pushed: a mistake is a new release, never a moved tag. Each version's full notes
 are in [`docs/releases/`](docs/releases/).
 
+## v0.4.0 — 2026-12-24
+
+The differences are stated against v0.3.1.
+
+- **Channel utilization follows Meshtastic firmware's arithmetic**
+  (`AirTime::channelUtilizationPercent`): heard airtime plus this radio's TX
+  airtime over the window, under either scan basis, reported **per slot** —
+  the Overview's slot cards, the Metrics slots table and the noise panel
+  share one explanation of the figure and its `≥` floor marker. The CAD
+  probe fraction is no longer reported as channel use (it stays `busy_pct`);
+  probe-only or unmeasured rows answer `null`, never a fabricated 0 %. The
+  Overview's busiest-air card is gone — channel use is a per-slot figure.
+- **Opt-in CoreScope (`meshcoretomqtt`) MeshCore publisher**:
+  `[mqtt.meshcore.corescope]` reuses the MeshCore broker, credential, QoS and
+  keepalive and publishes every hearing's complete frame as hex on
+  `meshcore/<REGION>/<OBSERVER_ID>/packet`, plus a non-retained 60 s
+  `status`; the existing `rustrepeater/meshcore/*` feed is untouched.
+  Configured from the MeshCore section on /config;
+  `examples/config.corescope.toml` is the template. Off by default.
+- **The phone install prompt is captured**: `beforeinstallprompt` was wired
+  when the More sheet's install card mounted, so the one-shot event fired
+  while the sheet was closed and was missed; it is now wired at module load,
+  and the no-prompt fallback names the platform's own install route.
+- **Session bar**: the sidebar's session rows (live, Theme, Install, Logout,
+  build chip) moved to a sticky bar above every page; the rail keeps brand,
+  nav, run card and metrics, and the layout fits 1280×720 without shrinking
+  a control.
+- **No library release.** No `rustmesh-*` crate changed since v0.3.0, so the
+  daemon keeps pinning `tag = "v0.3.0"` and the tool install lines keep
+  naming it.
+
 ## v0.3.1 — 2026-12-23
 
 The differences are stated against v0.3.0.
