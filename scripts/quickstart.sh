@@ -149,12 +149,19 @@ ask() { # ask <prompt> <default> — interactive only; non-tty keeps the default
 # Runs only on a tty: a bare `quickstart.sh` on a terminal, or `--tui`.
 # It fills the same globals the flags do, then the normal flow takes over.
 
-tui_menu() { # tui_menu <title> <initial-index> <option>... -> prints the index
+# TUI results are globals, never $(...) captures: a subshell cannot hand a
+# keystroke typed ahead back to its parent, and the menus read single bytes
+# while the text prompts read lines — the byte the menu's Enter swallows
+# (the LF half of a CR+LF Enter) and the byte a fast typist races ahead with
+# both have to survive in the same shell.
+TUI_SEL=""      # index chosen by tui_menu
+TUI_ANS=""      # value read by tui_text / tui_yesno
+TUI_PENDING=""  # one byte read ahead by a menu, to be the next line's first char
+
+tui_menu() { # tui_menu <title> <initial-index> <option>... -> sets TUI_SEL
     local title=$1 sel=$2 key seq i
     shift 2
     local opts=("$@") n=${#opts[@]}
-    # Draw to stderr: this function is called via $(...), so stdout is a pipe
-    # holding only the chosen index — a draw on stdout would be discarded.
     while :; do
         printf '\033[H\033[2J\033[1m%s\033[0m\n\n' "$title" >&2
         for i in "${!opts[@]}"; do
@@ -164,62 +171,70 @@ tui_menu() { # tui_menu <title> <initial-index> <option>... -> prints the index
         printf '\n  ↑/↓ or j/k · Enter to choose · q to quit\n' >&2
         IFS= read -rsn1 key || return 1
         case "$key" in
-            $'\x1b') IFS= read -rsn1 seq || seq=""          # '['
-                     IFS= read -rsn1 seq || seq=""          # A or B
-                     case "$seq" in A) sel=$(( (sel + n - 1) % n )) ;; B) sel=$(( (sel + 1) % n )) ;; esac ;;
+            $'\x1b')
+                # Arrow keys arrive as ESC [ A/B, or ESC O A/B in
+                # application cursor mode — accept both shapes.
+                IFS= read -rsn1 seq || seq=""
+                case "$seq" in
+                    '['|'O') IFS= read -rsn1 seq || seq="" ;;
+                esac
+                case "$seq" in A) sel=$(( (sel + n - 1) % n )) ;; B) sel=$(( (sel + 1) % n )) ;; esac ;;
             j) sel=$(( (sel + 1) % n )) ;;
             k) sel=$(( (sel + n - 1) % n )) ;;
             q) return 1 ;;
             ''|$'\r')
-                # Enter. Swallow the LF half of a CR+LF Enter right here,
-                # before the next screen exists — a following line prompt
-                # must never see it as an empty answer. One attempt only:
-                # a real keystroke typed ahead is not ours to discard.
-                IFS= read -rsn1 -t 0.05 _ || true
-                printf '%s\n' "$sel"; return 0 ;;
+                # Enter. One look at what follows: the LF half of a
+                # CR+LF Enter is discarded here, before the next screen
+                # exists; a real byte typed ahead is stashed for it.
+                if IFS= read -rsn1 -t 0.05 seq; then
+                    case "$seq" in $'\r'|'') : ;; *) TUI_PENDING=$seq ;; esac
+                fi
+                TUI_SEL=$sel; return 0 ;;
         esac
     done
 }
 
-tui_line() { # read one line byte by byte; prints it, no trailing newline
+tui_line() { # read one line byte by byte; sets TUI_ANS
     # Byte-by-byte on purpose: mixing the menu's single-byte raw reads with
     # a line read lets a CR+LF Enter's second half leak into the next
     # prompt as an empty answer, skipping it entirely (the menu swallows
-    # it on Enter; this read never has to guess).
-    local ch line=""
+    # it on Enter; this read never has to guess). A byte a menu read
+    # ahead is the line's first character.
+    local ch line="${TUI_PENDING:-}"
+    TUI_PENDING=""
     while IFS= read -n1 ch; do
         case "$ch" in
-            $'\r'|'') printf '%s' "$line"; return 0 ;;  # Enter (LF arrives as empty)
+            $'\r'|'') TUI_ANS=$line; return 0 ;;  # Enter (LF arrives as empty)
             $'\x7f'|$'\x08') line=${line%?} ;;
             *) line+="$ch" ;;
         esac
     done
-    printf '%s' "$line"
+    TUI_ANS=$line
 }
 
 tui_hidden() { # like tui_line, but with echo off (passwords)
-    local ch line=""
+    local ch line="${TUI_PENDING:-}"
+    TUI_PENDING=""
     while IFS= read -rsn1 ch; do
         case "$ch" in
-            $'\r'|'') printf '%s' "$line"; return 0 ;;
+            $'\r'|'') TUI_ANS=$line; return 0 ;;
             $'\x7f'|$'\x08') line=${line%?} ;;
             *) line+="$ch" ;;
         esac
     done
-    printf '%s' "$line"
+    TUI_ANS=$line
 }
 
-tui_text() { # tui_text <prompt> <default> -> prints the value (default on empty)
+tui_text() { # tui_text <prompt> <default> -> sets TUI_ANS
     printf '\033[H\033[2J\n  %s [%s] ' "$1" "$2" >&2
-    local ans
-    ans=$(tui_line)
-    printf '%s\n' "${ans:-$2}"
+    tui_line
+    TUI_ANS=${TUI_ANS:-$2}
 }
 
 tui_yesno() { # tui_yesno <question> <default y|n> -> 0 for yes, 1 for no
     printf '\033[H\033[2J\n  %s  [%s] ' "$1" "$([ "$2" = y ] && echo 'Y/n' || echo 'y/N')"
-    local ans
-    ans=$(tui_line)
+    tui_line
+    local ans=$TUI_ANS
     case "${ans,,}" in
         y|yes) return 0 ;;
         n|no) return 1 ;;
@@ -235,32 +250,36 @@ tui_run() {
     usb_n=$(usb_adapter_count)
     spidev=$(first_spidev); gpiochip=$(first_gpiochip)
 
-    idx=$(tui_menu "rustrepeater — how should it run?" \
+    tui_menu "rustrepeater — how should it run?" \
         "$([ "$METHOD" = docker ] && echo 0 || echo 1)" \
         "Docker — container, recommended on SBCs" \
-        "Native — build from source on this machine") || die "setup cancelled"
+        "Native — build from source on this machine" || die "setup cancelled"
+    idx=$TUI_SEL
     [ "$idx" = 0 ] && METHOD=docker || METHOD=native
 
-    idx=$(tui_menu "Which radio?" \
+    tui_menu "Which radio?" \
         "$(case "$RADIO" in usb) echo 0 ;; spi) echo 1 ;; *) echo 2 ;; esac)" \
         "USB radio (CH341 / MeshToad)${usb_n:+ — $usb_n adapter(s) found}" \
         "SPI hat${spidev:+ — $spidev found}" \
-        "Simulated air — no hardware, no RF") || die "setup cancelled"
+        "Simulated air — no hardware, no RF" || die "setup cancelled"
+    idx=$TUI_SEL
     case "$idx" in 0) RADIO=usb ;; 1) RADIO=spi ;; *) RADIO=sim ;; esac
 
     if [ "$RADIO" = spi ]; then
-        idx=$(tui_menu "SPI hat — which slot?" "$([ "$SPI_SLOT" = 1 ] && echo 0 || echo 1)" \
+        tui_menu "SPI hat — which slot?" "$([ "$SPI_SLOT" = 1 ] && echo 0 || echo 1)" \
             "Slot 1 — verified (RAK6421 + RAK13302)" \
-            "Slot 2 — as reported, unverified") || die "setup cancelled"
+            "Slot 2 — as reported, unverified" || die "setup cancelled"
+        idx=$TUI_SEL
         [ "$idx" = 0 ] && SPI_SLOT=1 || SPI_SLOT=2
-        SPI_DEVICE=$(tui_text "SPI device" "${SPI_DEVICE:-$spidev}")
-        SPI_CHIP=$(tui_text "GPIO chip" "${SPI_CHIP:-$gpiochip}")
+        tui_text "SPI device" "${SPI_DEVICE:-$spidev}"; SPI_DEVICE=$TUI_ANS
+        tui_text "GPIO chip" "${SPI_CHIP:-$gpiochip}"; SPI_CHIP=$TUI_ANS
     fi
 
-    idx=$(tui_menu "Where can the dashboard be reached from?" \
+    tui_menu "Where can the dashboard be reached from?" \
         "$([ "$BIND" = 0.0.0.0 ] && echo 1 || echo 0)" \
         "This machine only (127.0.0.1)" \
-        "My LAN (0.0.0.0) — cleartext HTTP, password only") || die "setup cancelled"
+        "My LAN (0.0.0.0) — cleartext HTTP, password only" || die "setup cancelled"
+    idx=$TUI_SEL
     if [ "$idx" = 1 ]; then
         if tui_yesno "The dashboard will be reachable on the LAN over cleartext HTTP. The password authenticates but does not encrypt. Continue?" n; then
             BIND=0.0.0.0
@@ -270,19 +289,20 @@ tui_run() {
     else
         BIND=127.0.0.1
     fi
-    PORT=$(tui_text "Dashboard port" "$PORT")
+    tui_text "Dashboard port" "$PORT"; PORT=$TUI_ANS
     case "$PORT" in (*[!0-9]*|"") PORT=8081 ;; esac
 
-    idx=$(tui_menu "Admin password" 0 \
+    tui_menu "Admin password" 0 \
         "Generate one for me (printed once)" \
-        "I'll type my own") || die "setup cancelled"
+        "I'll type my own" || die "setup cancelled"
+    idx=$TUI_SEL
     if [ "$idx" = 1 ]; then
         local pw1 pw2 tries=0
         while [ $tries -lt 2 ]; do
             printf '\033[H\033[2J\n  Password (hidden): '
-            pw1=$(tui_hidden); printf '\n'
+            tui_hidden; pw1=$TUI_ANS; printf '\n'
             printf '  Again, to confirm: '
-            pw2=$(tui_hidden); printf '\n'
+            tui_hidden; pw2=$TUI_ANS; printf '\n'
             if [ -n "$pw1" ] && [ "$pw1" = "$pw2" ]; then PASSWORD=$pw1; break; fi
             tries=$((tries + 1))
             [ $tries -lt 2 ] && printf '\033[H\033[2J\n  The two entries did not match — try again.\n' && sleep 1
@@ -326,7 +346,7 @@ if [ "$DRY_RUN" = 1 ]; then
 quickstart plan (dry run — nothing written):
   method:    $METHOD
   radio:     $RADIO$( [ "$RADIO" = spi ] && printf ' (slot %s, %s on %s)' "$SPI_SLOT" "$SPI_DEVICE" "$SPI_CHIP" )
-  dashboard: http://$BIND:$PORT/   (user: admin, password: generated unless --password)
+  dashboard: http://$BIND:$PORT/   (user: admin, password: $( [ -n "$PASSWORD" ] && echo "set" || echo "generated unless --password" ))
   install:   ${INSTALL_DIR:-<this checkout, or ./rustrepeater>}
   start:     $( [ "$NO_START" = 1 ] && echo "no (--no-start)" || echo "yes, monitor (RX-only)" )
 EOF
