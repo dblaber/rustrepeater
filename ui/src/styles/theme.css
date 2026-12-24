@@ -80,8 +80,24 @@
 
 .theme-state b { color: var(--text); font-weight: 650; }
 
-/* The sidebar is 132 px wide inside its own padding, so the three words do not
-   fit beside three glyphs: the glyph is dropped there and the word carries it,
-   which is what `compact` is for. The sheet gets the full control. */
-.theme-compact .theme-pick { font-size: 11.5px; padding: 4px 2px; }
+/* The session bar's copy: one line of chrome, so the noun sits beside the three
+   words instead of above them, and the glyph is dropped (`compact` already drops
+   it) because three words in one row are the label. */
+.theme-compact {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.theme-word {
+  color: var(--dim);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+/* And the glyph goes: the word is the label, and three glyphs beside it are the
+   width the build chip wants. */
+.theme-compact .theme-pick { min-width: 44px; font-size: 11.5px; padding: 4px 6px; }
 .theme-compact .theme-pick svg { display: none; }

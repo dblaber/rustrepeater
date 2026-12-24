@@ -138,6 +138,29 @@ export function msTrim(n: number | null | undefined): string | null {
   return n == null ? null : String(Math.round(n * 10) / 10);
 }
 
+/**
+ * One channel-utilization figure, in one shape everywhere it is printed.
+ *
+ * The daemon's `channel_util_pct` / `tx_util_pct` are a **floor** only when
+ * `lower_bound` is true: measured CAD rows, or a dwell row with more than the
+ * edge tolerance unaccounted for. A floor is printed as one, because a percentage
+ * without it is a claim the run did not make.
+ * A floor keeps its marker even at zero: `≥ 0.0 %` says the observed airtime
+ * was zero, while unobserved air may still have been busy.
+ *
+ * `null` is unmeasured — this run has no airtime for that slot yet — and it is an
+ * em dash, never 0 %. `lowerBound: false` only suppresses the marker within the
+ * daemon's edge tolerance; it is not a claim of complete coverage. An undefined
+ * flag from an older daemon is unknown, not false.
+ */
+export function utilPct(
+  pct: number | null | undefined,
+  lowerBound?: boolean | null,
+): string {
+  if (typeof pct !== "number" || !Number.isFinite(pct)) return "—";
+  return lowerBound === true ? `≥ ${pct.toFixed(1)} %` : `${pct.toFixed(1)} %`;
+}
+
 export function snrDba(snr4: number): string {
   return `${(snr4 / 4).toFixed(1)} dB`;
 }

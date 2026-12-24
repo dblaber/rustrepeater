@@ -53,11 +53,6 @@
   gap: 8px;
 }
 
-/* The sidebar's foot is a stack of full-width rows (`Logout`, `Install app`),
- * so a button that is inline-width among full-width ones was the one that read
- * as a stray. Same shape as the run buttons: full width, label left. */
-.sidebar-foot .btn { width: 100%; justify-content: flex-start; }
-
 /* ── Phone: header row over a painted tab bar ─────────────────────────── */
 
 @media (max-width: 760px) {
@@ -118,10 +113,11 @@
   }
 
   /* Everything the rail held moved into the sheet: the sections, the run card
-     and the credential line. */
+     and the credential line. The desk session bar is not rendered at all here
+     (App keeps it behind the same `phone` test), so there is no second copy of
+     a session fact to hide. */
   .sidebar .nav,
-  .sidebar .run-card,
-  .sidebar .sidebar-foot { display: none; }
+  .sidebar .run-card { display: none; }
 
   /* The bar is painted, so the shell reserves its height and the page's own
      bottom gutter is the bar's height plus air. */

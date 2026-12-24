@@ -115,9 +115,9 @@ pub async fn metrics(State(api): State<Arc<Api>>, Query(q): Query<MetricsQ>) -> 
         "condition": {
             "oldest_epoch": api.shared.condition_oldest_epoch(),
             "caveats": [
-                "noise_dbm, median_gap_ms, busy_pct, channel_util_pct and tx_util_pct come from the shorter history GET /api/noise reads (about 15 minutes): null means the daemon has not measured that minute, not a 0 dBm floor or an idle channel",
-                "busy_pct is a LOWER BOUND with dwell because a frame that starts during another slot's receive window is not counted. With cad, it is the probe hit rate",
-                "channel_util_pct is heard-frame airtime plus this radio's TX airtime over the minute; it is a LOWER BOUND with dwell (see channel_util_lower_bound) and the probe hit rate with cad. tx_util_pct is only this radio's TX airtime",
+                "noise_dbm, median_gap_ms, busy_pct, channel_util_pct and tx_util_pct come from the shorter /api/noise history (~15 min): null is no measurement that minute, not a floor or idle air",
+                "busy_pct is a LOWER BOUND with dwell because a frame that starts while this slot was not receiving is not counted. With cad, it is the probe hit rate",
+                "channel_util_pct is heard-frame airtime plus this radio's TX airtime over the minute; channel_util_lower_bound is null when unmeasured, true for measured CAD minutes, and a floor for larger dwell gaps",
                 "noise_dbm is a median of GetRssiInst reads taken in RX with no frame pending. If those reads fail or are rejected, no noise-floor column is shown",
                 "cad_false_hits, cad_false_pre and cad_late are per-minute sums, not gauges, and are null when the minute has no CAD observations; cad_late counts CAD commands that did not confirm, so they are excluded from both percentage denominators"
             ],
@@ -304,6 +304,35 @@ mod tests {
             "the metrics caveat has to name the new column: {}",
             v["data"]["condition"]["caveats"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_probe_only_cad_minute_does_not_invent_utilization() {
+        let api = shared();
+        api.shared.set_slots(vec![slot("longfast-us", 0, 0)]);
+        // Put the ring's oldest row in the previous minute so the current
+        // bucket is not skipped by the condition-ring reachability check.
+        api.shared.note_frame(
+            0,
+            crate::server::Stamp {
+                epoch: unix_now() - 70,
+                at: Instant::now() - Duration::from_secs(70),
+            },
+            None,
+            0,
+        );
+        api.shared.set_scan_mode(crate::server::SCAN_MODE_CAD);
+        api.shared.note_cad(0, false);
+
+        let v = read(&api, "/api/metrics?minutes=5").await;
+        let s = &v["data"]["series"].as_array().unwrap().last().unwrap()["slots"][0];
+        assert_eq!(s["busy_pct"], 0.0, "the probe fraction is measured");
+        assert!(
+            s["channel_util_pct"].is_null(),
+            "probes are not airtime: {s}"
+        );
+        assert!(s["tx_util_pct"].is_null());
+        assert!(s["channel_util_lower_bound"].is_null());
     }
 
     #[tokio::test]
