@@ -6779,6 +6779,10 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
                 server::SnoopEntry::new("meshcore", &cfg.scan_plan()[slot].name, frame.len())
                     .signal(rssi, snr4);
             e.kind = "frame".into();
+            // The bytes as received, for the CoreScope publisher: it needs
+            // the complete frame exactly as the radio delivered it, even for
+            // a frame this daemon cannot parse.
+            e.raw = Some(frame.to_vec());
             s.push_snoop(e);
         }
         return;
@@ -6790,6 +6794,11 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     let on = cfg.scan_plan()[slot].name.clone();
     let pt = f.payload_type();
     let mut sn = server::SnoopEntry::new("meshcore", &on, frame.len()).signal(rssi, snr4);
+    // The complete frame as received — header, transport code, path and
+    // payload — retained for the CoreScope publisher, which publishes it
+    // verbatim. Set before the dedup gate so a duplicate hearing keeps its
+    // bytes too: CoreScope wants every hearing, not one per packet hash.
+    sn.raw = Some(frame.to_vec());
     // Which node this frame is *attributable* to, when the frame says: only an
     // advert carries an identity (fact 19), so this stays `None` for every group
     // text and path bytes heard on a text belong to the relay table alone.

@@ -194,7 +194,21 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
                 bus_view_off(&cfg.mqtt, cfg, cfg.fabric, air),
             );
         }
-        return Ok(None);
+        // The CoreScope publisher is gated on its own `enabled`, not on
+        // `[mqtt] enabled`: a run may want only the `meshcoretomqtt` feed.
+        // It is still one handle the exit path waits on, so it joins the
+        // same `Publisher` shape rather than a second one.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut handles = Vec::new();
+        if let Some(handle) = try_spawn_corescope(cfg, &shared, &stop, done_tx) {
+            handles.push(handle);
+        }
+        return Ok((!handles.is_empty()).then_some(Publisher {
+            radio: cfg.radio.name.clone(),
+            done: done_rx,
+            handles,
+            sessions: 1,
+        }));
     }
 
     // One entry per session that could resolve a broker and a credential: the
@@ -304,13 +318,6 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
         sessions.push((ses, broker, password));
     }
 
-    if sessions.is_empty() {
-        // Every air this plan scans was refused above, and each refusal is its
-        // own row with its own sentence: there is no session to run and no
-        // goodbye owed on a connection that was never made.
-        return Ok(None);
-    }
-
     // One line per session, same words the old single-session banner used —
     // with each session's **own** broker, because two airframes may now dial
     // two different hosts.
@@ -357,9 +364,8 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
         );
     }
 
-    let sessions_n = sessions.len();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let mut handles = Vec::with_capacity(sessions_n);
+    let mut handles = Vec::with_capacity(sessions.len() + 1);
     for (ses, broker, password) in sessions {
         let done_tx = done_tx.clone();
         let air = ses.air.as_str().to_string();
@@ -376,12 +382,88 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
                 .with_context(|| format!("spawning the MQTT publisher thread ({air})"))?,
         );
     }
-    Ok(Some(Publisher {
+    // The CoreScope session rides the same handle set: `Publisher::finish`
+    // waits for every thread, and a second publisher that outlives the exit
+    // path would publish into a process that has already said goodbye.
+    if let Some(handle) = try_spawn_corescope(cfg, &shared, &stop, done_tx) {
+        handles.push(handle);
+    }
+    // Every air this plan scans was refused above and no CoreScope session
+    // spawned: each refusal is its own row, and there is no goodbye owed on
+    // a connection that was never made.
+    let sessions = handles.len();
+    Ok((sessions > 0).then_some(Publisher {
         radio: cfg.radio.name.clone(),
         done: done_rx,
         handles,
-        sessions: sessions_n,
+        sessions,
     }))
+}
+
+/// Spawn the CoreScope session, if the file arms it and a MeshCore broker
+/// resolves. A failure here is a line on stderr, not a refusal of the main
+/// sessions: one protocol's broken broker is not the other protocol's
+/// silence, and the `meshcoretomqtt` feed is a second reader, not the bus.
+///
+/// Returns the thread handle, or `None` when nothing was spawned. The
+/// caller owns `done_tx`'s original; the spawned thread clones it, so
+/// `Publisher::finish` counts this session exactly like a main one.
+fn try_spawn_corescope(
+    cfg: &Config,
+    shared: &Arc<Shared>,
+    stop: &Stop,
+    done_tx: std::sync::mpsc::Sender<()>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let cs = &cfg.mqtt.meshcore.corescope;
+    if !cs.enabled {
+        return None;
+    }
+    if !cfg.mqtt.has_meshcore(cfg) {
+        eprintln!("corescope: no MeshCore slot is configured — the CoreScope publisher stays off");
+        return None;
+    }
+    let broker = match cfg.mqtt.broker_for(Air::Meshcore) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("corescope: {e:#}");
+            return None;
+        }
+    };
+    let password = match cfg.mqtt.resolve_password_for(Air::Meshcore) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("corescope: {e:#}");
+            return None;
+        }
+    };
+    let radio = if cfg.radio.name.trim().is_empty() {
+        shared.radio.clone()
+    } else {
+        cfg.radio.name.clone()
+    };
+    let ses = match corescope_session(cfg, shared.clone(), stop.clone(), &radio, &broker) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("corescope: {e:#}");
+            return None;
+        }
+    };
+    println!(
+        "corescope: publishing to {} as {client:?} — {root}/packet, {root}/status \
+         (non-retained, every {interval} s) · qos {qos} · raw frames as heard",
+        ses.broker,
+        client = ses.client_id,
+        root = ses.root,
+        interval = ses.status_interval_s,
+        qos = ses.qos.as_u8(),
+    );
+    std::thread::Builder::new()
+        .name("rr-mqtt-corescope".to_string())
+        .spawn(move || {
+            run_corescope(ses, broker, password);
+            let _ = done_tx.send(());
+        })
+        .ok()
 }
 
 /// The row one airframe's run answers when it is not publishing.
@@ -1606,6 +1688,487 @@ fn connect(
     Ok((writer, reader))
 }
 
+// ─── CoreScope (`meshcoretomqtt`) ───────────────────────────────────────────
+//
+// A second, parallel publisher for the MeshCore airframe, in the wire format
+// CoreScope's Go ingestor reads: one JSON object per heard frame on
+// `meshcore/<REGION>/<OBSERVER_ID>/packet` carrying the complete frame as hex,
+// and a non-retained `…/status` every `status_interval_s` (default 60 s) that
+// marks the observer alive. It reuses the MeshCore session's broker,
+// credential, QoS and keepalive and dials with its own client id; it never
+// touches the `rustrepeater/meshcore/*` JSON feed, never dedupes (CoreScope
+// dedupes transmissions itself and stores per-observer observations), and
+// never publishes anything that was not on the air — no plaintext, no keys,
+// no decoded text.
+//
+// Like the main publisher it is a *reader*: it polls the snoop ring on its
+// own cursor, so a broker that is down costs the scan loop nothing. The
+// difference from [`Session`] is only the shape: there is no retained
+// status, no Last Will and no `tx`/`metrics` tree here, because CoreScope's
+// liveness is a fresh non-retained status and its packet feed is raw bytes.
+
+/// One CoreScope session's state: where it publishes, and where it is in the
+/// snoop ring.
+struct CoreScopeSession {
+    root: String,
+    client_id: String,
+    username: Option<String>,
+    broker: String,
+    radio: String,
+    origin: String,
+    status_interval_s: u64,
+    keepalive_s: u16,
+    shared: Arc<Shared>,
+    stop: Stop,
+    snoop: u64,
+    next_status: Instant,
+    next_ping: Instant,
+    qos: proto::Qos,
+    pid: u16,
+    inflight: BTreeSet<u16>,
+}
+
+/// Build the CoreScope session for one run. Resolution happens here, on the
+/// calling thread, exactly as [`Session::new`] does for the main sessions:
+/// the broker and credential come from [`Air::Meshcore`]'s chain, the topic
+/// levels from the resolved `region`/`observer_id`.
+fn corescope_session(
+    cfg: &Config,
+    shared: Arc<Shared>,
+    stop: Stop,
+    radio: &str,
+    broker: &MqttAddr,
+) -> Result<CoreScopeSession> {
+    let cs = &cfg.mqtt.meshcore.corescope;
+    Ok(CoreScopeSession {
+        root: format!(
+            "meshcore/{}/{}/",
+            cs.region.trim(),
+            cs.observer_id(radio)
+        )
+        .trim_end_matches('/')
+        .to_string(),
+        client_id: cs.client_id_for(radio, cfg.fabric),
+        username: cfg.mqtt.username_for(Air::Meshcore).map(str::to_string),
+        broker: format!("{}:{}", broker.host, broker.port),
+        radio: radio.to_string(),
+        origin: cs.origin(radio),
+        status_interval_s: cs.status_interval_s(),
+        keepalive_s: cfg.mqtt.keepalive_s_for(Air::Meshcore),
+        shared,
+        stop,
+        snoop: 0,
+        next_status: Instant::now(),
+        next_ping: Instant::now(),
+        qos: proto::Qos::try_from(cfg.mqtt.qos_for(Air::Meshcore))
+            .with_context(|| "qos for the corescope session")?,
+        pid: 0,
+        inflight: BTreeSet::new(),
+    })
+}
+
+impl CoreScopeSession {
+    /// Same write discipline as [`Session::publish`]: QoS 1 is capped at
+    /// [`MAX_INFLIGHT`] unacknowledged publishes, and a publish counts only
+    /// once the broker's socket has taken the bytes. Unlike the main
+    /// sessions it does not bump a `BusView` counter — there is no
+    /// CoreScope row on `/api/status` to keep honest.
+    fn publish(
+        &mut self,
+        w: &mut TcpStream,
+        r: &mut BufReader<TcpStream>,
+        topic: &str,
+        payload: &[u8],
+        retain: bool,
+    ) -> Result<()> {
+        if self.qos == proto::Qos::AtLeastOnce && self.inflight.len() >= MAX_INFLIGHT {
+            self.drain(w, r, Duration::from_secs(2))?;
+            if self.inflight.len() >= MAX_INFLIGHT {
+                anyhow::bail!(
+                    "broker has not acknowledged {} QoS 1 publishes — reconnecting",
+                    self.inflight.len()
+                );
+            }
+        }
+        let pid = if self.qos == proto::Qos::AtLeastOnce {
+            self.pid = if self.pid == u16::MAX {
+                1
+            } else {
+                self.pid + 1
+            };
+            self.inflight.insert(self.pid);
+            self.pid
+        } else {
+            0
+        };
+        let bytes = Publish {
+            topic,
+            payload,
+            qos: self.qos,
+            retain,
+            dup: false,
+            pid,
+        }
+        .encode()
+        .with_context(|| format!("encoding {topic}"))?;
+        w.write_all(&bytes)
+            .with_context(|| format!("publishing to {topic}"))?;
+        w.flush().ok();
+        Ok(())
+    }
+
+    /// Drain inbound packets. This client subscribes to nothing, so that is
+    /// CONNACK, PINGRESP and PUBACK; a broker-pushed QoS 1 PUBLISH is
+    /// acknowledged and reported, as in [`Session::drain`].
+    fn drain(
+        &mut self,
+        w: &mut TcpStream,
+        r: &mut BufReader<TcpStream>,
+        wait: Duration,
+    ) -> Result<()> {
+        r.get_mut().set_read_timeout(Some(wait)).ok();
+        loop {
+            match proto::decode(r) {
+                Ok(packet) => match packet {
+                    Packet::PubAck(pid) => {
+                        self.inflight.remove(&pid);
+                    }
+                    Packet::PingResp | Packet::ConnAck(_) => {}
+                    Packet::Publish(p) => {
+                        if let Some(pid) = p.pid {
+                            w.write_all(&proto::PubAck(pid).encode())
+                                .context("acking a broker-pushed PUBLISH")?;
+                            w.flush().ok();
+                        }
+                        eprintln!(
+                            "corescope: broker pushed {} bytes on {:?}; this daemon only publishes",
+                            p.payload.len(),
+                            p.topic
+                        );
+                    }
+                    Packet::Other { kind: 14 } => anyhow::bail!("broker sent DISCONNECT"),
+                    other => {
+                        eprintln!("corescope: unexpected inbound packet type {}", other.kind());
+                    }
+                },
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    anyhow::bail!("broker closed the connection")
+                }
+                Err(e) => return Err(e).context("reading from the MQTT broker"),
+            }
+        }
+    }
+
+    /// One tick: drain, keep the connection alive, publish what the ring
+    /// gained, and re-publish the non-retained status when due.
+    fn tick(&mut self, w: &mut TcpStream, r: &mut BufReader<TcpStream>) -> Result<bool> {
+        self.drain(w, r, READ_TIMEOUT)?;
+        if self.stop.requested() {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        if self.keepalive_s > 0 && now >= self.next_ping {
+            w.write_all(&proto::PingReq.encode()).context("sending PINGREQ")?;
+            w.flush().ok();
+            self.next_ping =
+                now + Duration::from_secs(u64::from(self.keepalive_s) / 2).max(TICK);
+        }
+        self.publish_packets(w, r)?;
+        if now >= self.next_status {
+            let body = corescope_status_payload(&self.shared, &self.origin, &self.radio);
+            self.publish(
+                w,
+                r,
+                &format!("{}/status", self.root),
+                body.as_bytes(),
+                false,
+            )?;
+            self.next_status = now + Duration::from_secs(self.status_interval_s.max(1));
+        }
+        Ok(true)
+    }
+
+    /// Every MeshCore hearing since the cursor, one `packet` publish each.
+    /// No dedup, no decoded-only gate: a duplicate hearing is a second
+    /// observation CoreScope wants, and an encrypted frame is still a raw
+    /// frame on the air. Rows without retained bytes (a ring row written
+    /// before raw retention, or a hand-built one) are skipped rather than
+    /// published with an invented `raw`.
+    fn publish_packets(&mut self, w: &mut TcpStream, r: &mut BufReader<TcpStream>) -> Result<()> {
+        if self.snoop >= self.shared.snoop_count() {
+            return Ok(());
+        }
+        let (rows, cursor, _truncated) = self.shared.snoop_rows(&SnoopFilter {
+            since: Some(self.snoop),
+            n: PAGE,
+            protocol: Some("meshcore".to_string()),
+            ..Default::default()
+        });
+        self.snoop = cursor;
+        for row in rows {
+            if let Some(body) = corescope_packet_payload(&row, &self.origin) {
+                self.publish(w, r, &format!("{}/packet", self.root), body.as_bytes(), false)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One heard MeshCore frame, in the `meshcoretomqtt` shape.
+///
+/// `raw` is the complete frame as received — header byte, transport code,
+/// path and payload — hex-encoded and otherwise untouched. `timestamp` is
+/// RFC 3339 UTC (epoch integers are not accepted by the ingestor). `snr` and
+/// `rssi` are present only when the chip measured them; a failed status read
+/// is absent, never `0`. Returns `None` for a non-MeshCore row or a row
+/// whose bytes were not retained.
+fn corescope_packet_payload(row: &SnoopEntry, origin: &str) -> Option<String> {
+    if row.protocol != "meshcore" {
+        return None;
+    }
+    let raw = row.raw.as_ref()?;
+    let mut body = json!({
+        "raw": crate::hex::encode(raw),
+        "timestamp": rfc3339_utc(row.ts),
+        "origin": origin,
+    });
+    if let Some(snr) = row.snr {
+        body.as_object_mut()?.insert("snr".into(), json!(snr));
+    }
+    if let Some(rssi) = row.rssi {
+        body.as_object_mut()?.insert("rssi".into(), json!(rssi));
+    }
+    Some(body.to_string())
+}
+
+/// The observer status document, in the `meshcoretomqtt` shape.
+///
+/// Non-retained and refreshed on a timer, so a fresh `timestamp` is the
+/// liveness signal; `status` is always `"online"` while this thread runs.
+/// Stats are only what this daemon measures: MeshCore-only packet and
+/// airtime counts from the slot rows, `packets_recv` as every MeshCore
+/// frame the PHY reported, `recv_errors` as the total PHY-failure counter
+/// (the same mapping the MeshCore `RepeaterStats` reply uses), and a
+/// `noise_floor` only when a MeshCore slot's idle-air `GetRssiInst` median
+/// exists. `rx_air_secs` and `battery_mv` are omitted: the condition rings
+/// hold only a window, not a cumulative total, and this daemon has no
+/// battery sensor — a guessed value would be read as a measurement.
+fn corescope_status_payload(shared: &Shared, origin: &str, radio: &str) -> String {
+    let stats = shared.stats();
+    let slots = shared.slots();
+    let mc: Vec<&crate::server::SlotRow> = slots
+        .iter()
+        .filter(|s| s.protocol.eq_ignore_ascii_case("meshcore"))
+        .collect();
+    let mut stats_obj = json!({
+        "uptime_secs": unix_now().saturating_sub(shared.started),
+        "recv_errors": stats.crc_err,
+        "packets_sent": mc.iter().map(|s| s.tx).sum::<u64>(),
+        "packets_recv": stats.mc_raw,
+        "tx_air_secs": mc.iter().map(|s| s.tx_ms).sum::<u64>() / 1000,
+    });
+    if let Some(floor) = corescope_noise_floor(shared) {
+        stats_obj.as_object_mut().unwrap().insert("noise_floor".into(), json!(floor));
+    }
+    json!({
+        "origin": origin,
+        "model": "rustrepeater",
+        "firmware": crate::buildinfo::VERSION,
+        "client_version": crate::buildinfo::VERSION,
+        "radio": radio,
+        "role": if shared.is_monitor() {
+            "monitor"
+        } else if shared.is_survey() {
+            "survey"
+        } else {
+            "repeater"
+        },
+        "status": "online",
+        "timestamp": rfc3339_utc(unix_now()),
+        "stats": stats_obj,
+    })
+    .to_string()
+}
+
+/// The first MeshCore slot's idle-air floor, when one was measured.
+///
+/// Only an `rssi_inst` floor counts: a `heard_frames` floor is a
+/// distribution of frames that arrived, not a measurement of the idle air,
+/// and CoreScope's `noise_floor` is the idle-air value (0 means
+/// uncalibrated there, which is why absence is preferred to a guess).
+fn corescope_noise_floor(shared: &Shared) -> Option<i64> {
+    shared
+        .condition_view(300)
+        .slots
+        .iter()
+        .filter(|s| s.protocol.eq_ignore_ascii_case("meshcore"))
+        .find_map(|s| {
+            (s.noise.source == "rssi_inst").then_some(s.noise.floor_dbm?).map(i64::from)
+        })
+}
+
+/// Unix seconds to an RFC 3339 UTC string (`…Z`), no clock dependency.
+///
+/// Howard Hinnant's civil-from-days algorithm; the epoch is a `u64`, so the
+/// day count is never negative and the era branch below is only a guard.
+fn rfc3339_utc(epoch: u64) -> String {
+    let days = (epoch / 86_400) as i64;
+    let secs = epoch % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// Connect, serve, and reconnect with backoff until the run stops. A
+/// failure here is a stderr line, not a `BusView` overwrite: the MeshCore
+/// row on `/api/status` belongs to the main session.
+fn run_corescope(mut ses: CoreScopeSession, broker: MqttAddr, password: Option<String>) {
+    let mut backoff = BACKOFF_START;
+    loop {
+        if ses.stop.requested() {
+            return;
+        }
+        match corescope_run(&mut ses, &broker, password.as_deref()) {
+            // `Ok` comes only from the clean-stop path: DISCONNECT was written.
+            Ok(()) => return,
+            Err(e) => {
+                if ses.stop.requested() {
+                    return;
+                }
+                eprintln!("corescope: {e:#} — reconnecting in {} s", backoff.as_secs());
+                if sleep_until_stop(&ses.stop, backoff) {
+                    return;
+                }
+                backoff = (backoff * 2).min(BACKOFF_MAX);
+            }
+        }
+    }
+}
+
+/// One connection: the tick loop, then DISCONNECT. A clean stop needs no
+/// goodbye: the status is non-retained, so liveness expires on its own.
+fn corescope_run(
+    ses: &mut CoreScopeSession,
+    broker: &MqttAddr,
+    password: Option<&str>,
+) -> Result<()> {
+    let (mut writer, mut reader) = corescope_session_connect(ses, broker, password)?;
+    while ses.tick(&mut writer, &mut reader)? {
+        std::thread::sleep(TICK);
+    }
+    let _ = writer.write_all(&proto::Disconnect.encode());
+    let _ = writer.flush();
+    Ok(())
+}
+
+/// One connection: CONNECT (clean session, no Last Will — the non-retained
+/// status is the liveness signal), CONNACK, the cursor parked at the
+/// newest row, and one status before any frames.
+fn corescope_session_connect(
+    ses: &mut CoreScopeSession,
+    broker: &MqttAddr,
+    password: Option<&str>,
+) -> Result<(TcpStream, BufReader<TcpStream>)> {
+    let stream = TcpStream::connect((broker.host.as_str(), broker.port))
+        .with_context(|| {
+            format!(
+                "connecting to the MQTT broker at {}:{}",
+                broker.host, broker.port
+            )
+        })
+        .map_err(|e| match e.downcast_ref::<std::io::Error>() {
+            Some(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+                anyhow::anyhow!(
+                    "{}:{} refused the connection — is the broker running?",
+                    broker.host,
+                    broker.port
+                )
+            }
+            _ => e,
+        })?;
+    stream.set_nodelay(true).ok();
+    let mut writer = stream.try_clone().context("cloning the MQTT socket")?;
+    let mut reader = BufReader::new(stream);
+    let connect = proto::Connect {
+        client_id: &ses.client_id,
+        keep_alive_s: ses.keepalive_s,
+        clean_session: true,
+        username: ses.username.as_deref(),
+        password,
+        will: None,
+    };
+    reader
+        .get_mut()
+        .set_read_timeout(Some(CONNECT_TIMEOUT))
+        .ok();
+    writer
+        .write_all(&connect.encode()?)
+        .context("sending CONNECT")?;
+    writer.flush().ok();
+    let ack = match proto::decode(&mut reader).context("waiting for CONNACK")? {
+        Packet::ConnAck(ack) => ack,
+        other => anyhow::bail!("broker answered CONNECT with packet type {}", other.kind()),
+    };
+    if ack.code != proto::ConnCode::Accepted {
+        anyhow::bail!(
+            "broker refused the connection: {} (code {})",
+            ack.code.explain(),
+            ack.code.as_u8()
+        );
+    }
+    // The one observable connection fact this session reports: the event
+    // ring, like the main sessions' `publisher: connected` line. There is
+    // no CoreScope `BusView` row, and a caller that wants to know the
+    // session is up reads this instead of guessing from a sleep.
+    ses.shared.push(
+        "mqtt",
+        &format!("corescope: connected to {}:{}", broker.host, broker.port),
+    );
+    // History is not republished as though it had just happened, exactly as
+    // the main sessions park their cursors at the newest row.
+    ses.snoop = ses.shared.snoop_count();
+    ses.inflight.clear();
+    ses.pid = 0;
+    ses.next_status = Instant::now();
+    ses.next_ping =
+        Instant::now() + Duration::from_secs(u64::from(ses.keepalive_s) / 2).max(TICK);
+    let body = corescope_status_payload(&ses.shared, &ses.origin, &ses.radio);
+    ses.publish(
+        &mut writer,
+        &mut reader,
+        &format!("{}/status", ses.root),
+        body.as_bytes(),
+        false,
+    )?;
+    // The status just went out, so the next one is one interval away — not
+    // the next tick, which would publish the same document twice.
+    ses.next_status = Instant::now() + Duration::from_secs(ses.status_interval_s.max(1));
+    Ok((writer, reader))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2382,6 +2945,288 @@ cr = 5
         assert_eq!(row["bus"]["gateway"], serde_json::Value::Null);
         assert_eq!(row["bus"]["skipped"]["no_gateway_id"], 4);
         assert_eq!(row["bus"]["skipped"]["meshcore"], 2);
+    }
+
+    /// The RFC 3339 conversion the ingestor requires (epoch integers are
+    /// not accepted), pinned on known epochs including a leap day.
+    #[test]
+    fn rfc3339_utc_names_the_right_day() {
+        assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_704_067_200), "2024-01-01T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_709_164_800), "2024-02-29T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_767_225_600), "2026-01-01T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_764_400_000), "2025-11-29T07:06:40Z");
+    }
+
+    /// A MeshCore snoop row becomes the `meshcoretomqtt` packet document:
+    /// the complete frame as hex, an RFC 3339 timestamp, and the measured
+    /// levels — nothing decoded, nothing invented.
+    #[test]
+    fn a_meshcore_row_becomes_a_raw_hex_packet() {
+        let mut row = SnoopEntry {
+            seq: 9,
+            ts: 1_767_225_600,
+            protocol: "meshcore".into(),
+            slot: "meshcore-us".into(),
+            kind: "text".into(),
+            decoded: true,
+            dup: false,
+            tried_default: false,
+            len: 5,
+            rssi: Some(-93),
+            snr: Some(-5.25),
+            text: Some("plaintext must not ride along".into()),
+            raw: Some(vec![0x15, 0x01, 0x4d, 0xaa, 0xbb]),
+            ..Default::default()
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(&corescope_packet_payload(&row, "rr-directional").unwrap())
+                .unwrap();
+        assert_eq!(body["raw"], json!("15014daabb"));
+        assert_eq!(body["timestamp"], json!("2026-01-01T00:00:00Z"));
+        assert_eq!(body["rssi"], json!(-93));
+        assert_eq!(body["snr"], json!(-5.25));
+        assert_eq!(body["origin"], json!("rr-directional"));
+        assert!(
+            body.get("text").is_none() && body.get("seq").is_none(),
+            "the packet document carries no decoded or snoop fields: {body}"
+        );
+        // Unmeasured levels are absent, never zero.
+        row.rssi = None;
+        row.snr = None;
+        let body: serde_json::Value =
+            serde_json::from_str(&corescope_packet_payload(&row, "rr-directional").unwrap())
+                .unwrap();
+        assert!(body.get("rssi").is_none() && body.get("snr").is_none());
+        // A row without retained bytes, or a Meshtastic row, is not a packet.
+        row.raw = None;
+        assert!(corescope_packet_payload(&row, "rr-directional").is_none());
+        row.raw = Some(vec![0x15]);
+        row.protocol = "meshtastic".into();
+        assert!(corescope_packet_payload(&row, "rr-directional").is_none());
+    }
+
+    /// The status document says only what the daemon measures: no battery,
+    /// no cumulative RX airtime (the condition rings hold a window only),
+    /// and `status: "online"` with a fresh RFC 3339 timestamp.
+    #[test]
+    fn the_corescope_status_says_only_what_is_measured() {
+        let shared = Arc::new(Shared::new("primary", Vec::new()));
+        let body: serde_json::Value =
+            serde_json::from_str(&corescope_status_payload(&shared, "rr-directional", "primary"))
+                .unwrap();
+        assert_eq!(body["origin"], json!("rr-directional"));
+        assert_eq!(body["status"], json!("online"));
+        assert_eq!(body["role"], json!("repeater"));
+        assert_eq!(body["radio"], json!("primary"));
+        assert_eq!(body["model"], json!("rustrepeater"));
+        assert!(body["firmware"].as_str().is_some_and(|v| !v.is_empty()));
+        assert!(
+            body["timestamp"].as_str().is_some_and(|t| t.ends_with('Z')),
+            "{body}"
+        );
+        assert_eq!(body["stats"]["packets_recv"], json!(0));
+        assert_eq!(body["stats"]["packets_sent"], json!(0));
+        assert_eq!(body["stats"]["tx_air_secs"], json!(0));
+        assert!(body["stats"].get("battery_mv").is_none());
+        assert!(body["stats"].get("rx_air_secs").is_none());
+        assert!(
+            body["stats"].get("noise_floor").is_none(),
+            "no idle-air measurement yet, so no floor is claimed: {body}"
+        );
+    }
+
+    /// End to end through a stub broker: two hearings of the same frame —
+    /// a duplicate, which the main MeshCore session would dedup — both go
+    /// out as `packet` publishes, non-retained, and the status goes out
+    /// non-retained too. The client id is the corescope one, not `…-mc`.
+    #[test]
+    fn corescope_publishes_every_hearing_and_a_non_retained_status() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("its address").port();
+        let broker = stub_broker(listener);
+        let shared = Arc::new(Shared::new("primary", Vec::new()));
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+name = "primary"
+backend = "sim"
+
+[radio.sim]
+medium = "corescope-test"
+node = 0
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[mqtt]
+url = "mqtt://127.0.0.1:{port}"
+
+[mqtt.meshcore.corescope]
+enabled = true
+region = "EWR"
+observer_id = "rr-directional"
+"#
+        ))
+        .expect("the test config parses");
+        let addr = crate::config::MqttAddr {
+            host: "127.0.0.1".into(),
+            port,
+        };
+        let mut ses = corescope_session(&cfg, shared.clone(), Stop::default(), "primary", &addr)
+            .expect("a corescope session");
+        assert!(
+            ses.client_id.starts_with("rustrepeater-primary-corescope-"),
+            "its own client id, distinct from the -mc session: {}",
+            ses.client_id
+        );
+        assert_eq!(ses.root, "meshcore/EWR/rr-directional");
+        let (mut writer, mut reader) =
+            corescope_session_connect(&mut ses, &addr, None).expect("a connection");
+
+        let hearing = |dup: bool| {
+            let mut row = SnoopEntry {
+                seq: 1,
+                ts: 1_767_225_600,
+                protocol: "meshcore".into(),
+                slot: "meshcore-us".into(),
+                kind: "text".into(),
+                decoded: false,
+                dup,
+                tried_default: false,
+                len: 5,
+                rssi: Some(-93),
+                snr: Some(-5.25),
+                raw: Some(vec![0x15, 0x01, 0x4d, 0xaa, 0xbb]),
+                ..Default::default()
+            };
+            if dup {
+                row.ts += 1;
+            }
+            row
+        };
+        shared.push_snoop(hearing(false));
+        shared.push_snoop(hearing(true));
+        ses.tick(&mut writer, &mut reader).expect("one tick");
+        writer
+            .write_all(&proto::Disconnect.encode())
+            .expect("the test ends the session");
+        writer.flush().ok();
+
+        let told = broker.join().expect("the stub broker");
+        let packets: Vec<_> = told
+            .published
+            .iter()
+            .filter(|(topic, ..)| topic == "meshcore/EWR/rr-directional/packet")
+            .collect();
+        assert_eq!(
+            packets.len(),
+            2,
+            "every hearing, duplicates included: {:?}",
+            told.published.iter().map(|(t, ..)| t).collect::<Vec<_>>()
+        );
+        assert!(
+            packets.iter().all(|(_, retain, _)| !retain),
+            "packets are never retained"
+        );
+        let first: serde_json::Value =
+            serde_json::from_slice(&packets[0].2).expect("a packet document");
+        assert_eq!(first["raw"], json!("15014daabb"));
+        let status = told.text("meshcore/EWR/rr-directional/status");
+        assert_eq!(status.len(), 1, "the connect-time status only");
+        assert!(!status[0].0, "the status is non-retained");
+        assert!(
+            status[0].1.contains("\"status\":\"online\""),
+            "{}",
+            status[0].1
+        );
+        assert!(
+            told.published
+                .iter()
+                .all(|(topic, ..)| !topic.starts_with("rustrepeater/")),
+            "nothing under the existing feed's tree: {:?}",
+            told.published.iter().map(|(t, ..)| t).collect::<Vec<_>>()
+        );
+    }
+
+    /// `start()` with `[mqtt]` off but corescope on still spawns the one
+    /// session: the opt-in is its own gate, and the existing feed stays
+    /// silent. Proven by the stub seeing a status and a DISCONNECT and
+    /// nothing else.
+    #[test]
+    fn start_spawns_corescope_alone_when_the_main_bus_is_off() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("its address").port();
+        let broker = stub_broker(listener);
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+name = "primary"
+backend = "sim"
+
+[radio.sim]
+medium = "corescope-alone-test"
+node = 0
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[mqtt]
+enabled = false
+url = "mqtt://127.0.0.1:{port}"
+
+[mqtt.meshcore.corescope]
+enabled = true
+region = "EWR"
+observer_id = "rr-alone"
+"#
+        ))
+        .expect("the test config parses");
+        let shared = Arc::new(Shared::new("primary", Vec::new()));
+        let stop = Stop::default();
+        let publisher = crate::mqtt::start(&cfg, shared.clone(), stop.clone())
+            .expect("a start")
+            .expect("a publisher: the corescope session alone");
+        // Wait until the thread has actually connected (its event-ring
+        // line) before stopping: stopping first would leave the stub
+        // waiting in `accept()` for a connection that never comes.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (rows, _) = shared.events_after(0, 256, Some("mqtt"));
+            if rows
+                .iter()
+                .any(|e| e.line.contains("corescope: connected"))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the corescope session never connected"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        stop.request();
+        assert!(publisher.finish(GOODBYE_GRACE), "the session ended");
+        let told = broker.join().expect("the stub broker");
+        assert!(told.saw_disconnect);
+        assert_eq!(
+            told.published.len(),
+            1,
+            "only the connect-time status: {:?}",
+            told.published.iter().map(|(t, ..)| t).collect::<Vec<_>>()
+        );
+        assert_eq!(told.published[0].0, "meshcore/EWR/rr-alone/status");
+        assert!(!told.published[0].1, "non-retained");
     }
 
     /// What a stub broker saw, in the order it arrived on the wire.

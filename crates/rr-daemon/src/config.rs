@@ -851,6 +851,11 @@ pub struct MqttMeshcore {
     pub broker: MqttBroker,
     /// The shared root and client id.
     pub air: MqttAir,
+    /// The CoreScope-compatible `meshcoretomqtt` publisher
+    /// (`[mqtt.meshcore.corescope]`), off by default. A second, parallel
+    /// session on this airframe's broker, under `meshcore/<REGION>/<OBSERVER>/…`
+    /// — it never touches the JSON rows above.
+    pub corescope: MqttCoreScope,
 }
 
 impl Default for MqttMeshcore {
@@ -864,7 +869,84 @@ impl Default for MqttMeshcore {
                 topic_root: "rustrepeater/meshcore".into(),
                 client_id: None,
             },
+            corescope: MqttCoreScope::default(),
         }
+    }
+}
+
+/// The CoreScope (`meshcoretomqtt`) publisher: a second session on the
+/// MeshCore broker, publishing the raw frames CoreScope's ingestor reads.
+///
+/// Off unless `enabled`. It reuses [`Mqtt::broker_for`], the credential chain
+/// and the QoS/keepalive of [`Air::Meshcore`] — it is a second connection to
+/// the broker the MeshCore session dials, with its own client id — and it
+/// writes only under `meshcore/<REGION>/<OBSERVER_ID>/`, never under
+/// `rustrepeater/` or `msh/`. See [`crate::mqtt`] for the wire shape and
+/// `docs/mqtt.md` for the contract.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct MqttCoreScope {
+    /// Publish the CoreScope feed. Default off: the existing
+    /// `rustrepeater/meshcore/*` feed is unchanged either way.
+    pub enabled: bool,
+    /// 3–8 character uppercase code, IATA-style (e.g. `EWR`). Required when
+    /// `enabled`; keep it stable, because it is the first level of every
+    /// CoreScope topic this run publishes.
+    pub region: String,
+    /// Stable observer id (≤128 chars, one topic level). `None` falls back to
+    /// the radio name, which is stable for a given config; a 64-hex public key
+    /// is preferred where CoreScope matches nodes on it. Must not change
+    /// across restarts.
+    pub observer_id: Option<String>,
+    /// Observer display name (≤128 chars). `None` falls back to the resolved
+    /// `observer_id`.
+    pub origin: Option<String>,
+    /// How often the non-retained `status` document is published. Default 60 s.
+    pub status_interval_s: Option<u64>,
+    /// MQTT client identifier for this session alone. `None` derives
+    /// `rustrepeater-<radio>-corescope` plus a per-run token, so it cannot
+    /// collide with the `…-mc` session on the same broker.
+    pub client_id: Option<String>,
+}
+
+impl MqttCoreScope {
+    /// The observer id this run publishes under: the file's, or the radio name.
+    pub fn observer_id(&self, radio: &str) -> String {
+        self.observer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| radio.trim())
+            .to_string()
+    }
+
+    /// The observer display name: the file's, or the resolved observer id.
+    pub fn origin(&self, radio: &str) -> String {
+        match self
+            .origin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(origin) => origin.to_string(),
+            None => self.observer_id(radio),
+        }
+    }
+
+    /// The `status` cadence: the file's, or 60 s.
+    pub fn status_interval_s(&self) -> u64 {
+        self.status_interval_s.unwrap_or(60)
+    }
+
+    /// The client identifier for this session. Delegates to [`MqttAir`]'s
+    /// derivation with the `corescope` suffix, so the per-run token and the
+    /// fabric radio level behave exactly as for the `mt`/`mc` sessions.
+    pub fn client_id_for(&self, radio: &str, shared_bus: bool) -> String {
+        MqttAir {
+            topic_root: String::new(),
+            client_id: self.client_id.clone(),
+        }
+        .client_id_for(radio, shared_bus, "corescope")
     }
 }
 
@@ -5196,6 +5278,68 @@ impl Config {
                 }
             }
         }
+        // The CoreScope publisher is gated on its own `enabled`, not on
+        // `[mqtt] enabled`: it is a second session on the MeshCore broker,
+        // and a run may want only the `meshcoretomqtt` feed. It still needs a
+        // MeshCore broker to dial, and its topic levels are the same kind of
+        // fact as the other roots — a bad one is a startup refusal, not a
+        // publisher that connects and is dropped by the broker.
+        if self.mqtt.meshcore.corescope.enabled {
+            let cs = &self.mqtt.meshcore.corescope;
+            let region = cs.region.trim();
+            if !(3..=8).contains(&region.len())
+                || !region
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase())
+                || !region.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            {
+                anyhow::bail!(
+                    "[mqtt.meshcore.corescope] region {region:?} is not a 3–8 character \
+                     uppercase code (e.g. \"EWR\"): it is the first level of every \
+                     `meshcore/<region>/…` topic"
+                );
+            }
+            let observer = cs.observer_id(&self.radio.name);
+            if observer.is_empty()
+                || observer.len() > 128
+                || observer.contains(['/', '+', '#', '\0'])
+                || observer.contains(char::is_whitespace)
+            {
+                anyhow::bail!(
+                    "[mqtt.meshcore.corescope] observer_id {observer:?} is not one topic \
+                     level of 1–128 characters: set a stable slug (or the node's 64-hex \
+                     public key) that never contains `/`, `+`, `#` or whitespace"
+                );
+            }
+            if cs.origin(&self.radio.name).len() > 128 {
+                anyhow::bail!(
+                    "[mqtt.meshcore.corescope] origin is longer than 128 characters"
+                );
+            }
+            if cs.status_interval_s == Some(0) {
+                anyhow::bail!(
+                    "[mqtt.meshcore.corescope] status_interval_s must be > 0 (the \
+                     non-retained status is the liveness signal; 60 s is the default)"
+                );
+            }
+            if !matches!(self.mqtt.qos_for(Air::Meshcore), 0 | 1) {
+                anyhow::bail!(
+                    "[mqtt.meshcore.corescope] publishes at the MeshCore session's QoS, \
+                     which must be 0 or 1"
+                );
+            }
+            // A URL that does not parse is a refusal here, as for the main
+            // sessions; with no URL at all the second session has nowhere to
+            // dial, which is the same sentence `[mqtt] enabled` gives.
+            if self.mqtt.url_for(Air::Meshcore).is_none() {
+                anyhow::bail!(
+                    "[mqtt.meshcore.corescope] is enabled but MeshCore has no broker URL: \
+                     set [mqtt.meshcore] url or [mqtt] url, or set corescope enabled = false"
+                );
+            }
+            self.mqtt.broker_for(Air::Meshcore)?;
+        }
         let radios = self.radios();
         let names: Vec<&str> = radios.iter().map(|r| r.name.as_str()).collect();
         for (i, n) in names.iter().enumerate() {
@@ -6681,6 +6825,97 @@ url = "mqtt://127.0.0.1:1883"
             typo.is_err(),
             "a typo under a slice must not deserialize silently"
         );
+    }
+
+    /// The CoreScope publisher is opt-in and off by default, and its
+    /// topic levels are validated like any other root: a bad region or an
+    /// observer id that is not one level is a startup refusal, not a
+    /// publisher the broker drops.
+    #[test]
+    fn corescope_is_off_by_default_and_validates_its_topic_levels() {
+        assert!(!MqttCoreScope::default().enabled);
+        assert_eq!(MqttCoreScope::default().status_interval_s(), 60);
+        assert_eq!(
+            MqttCoreScope::default().observer_id("up"),
+            "up",
+            "an unnamed observer falls back to the radio name, which is stable"
+        );
+        assert_eq!(
+            MqttCoreScope::default().origin("up"),
+            "up",
+            "and the display name follows the resolved observer id"
+        );
+        let named = MqttCoreScope {
+            enabled: true,
+            region: "EWR".into(),
+            observer_id: Some("rr-directional".into()),
+            origin: Some("rr directional".into()),
+            ..Default::default()
+        };
+        assert_eq!(named.observer_id("up"), "rr-directional");
+        assert_eq!(named.origin("up"), "rr directional");
+        assert!(
+            named
+                .client_id_for("up", false)
+                .starts_with("rustrepeater-up-corescope-"),
+            "the default id carries the corescope suffix and a per-run token"
+        );
+        assert_ne!(
+            named.client_id_for("up", false),
+            named.client_id_for("down", false),
+            "two radios must not derive the same identifier"
+        );
+
+        let good = test_config(
+            "[mqtt]\nurl = \"mqtt://127.0.0.1:1883\"\n\
+             [mqtt.meshcore.corescope]\nenabled = true\nregion = \"EWR\"\n\
+             observer_id = \"rr-directional\"\n",
+        );
+        assert!(
+            good.validate().is_ok(),
+            "corescope alone needs no [mqtt] enabled: {:?}",
+            good.validate().err()
+        );
+        for (extra, why) in [
+            (
+                "[mqtt]\nurl = \"mqtt://127.0.0.1:1883\"\n\
+                 [mqtt.meshcore.corescope]\nenabled = true\nregion = \"ewr\"\n",
+                "lowercase region",
+            ),
+            (
+                "[mqtt]\nurl = \"mqtt://127.0.0.1:1883\"\n\
+                 [mqtt.meshcore.corescope]\nenabled = true\nregion = \"EW\"\n",
+                "region too short",
+            ),
+            (
+                "[mqtt]\nurl = \"mqtt://127.0.0.1:1883\"\n\
+                 [mqtt.meshcore.corescope]\nenabled = true\nregion = \"EWR/1\"\n",
+                "region with a slash",
+            ),
+            (
+                "[mqtt]\nurl = \"mqtt://127.0.0.1:1883\"\n\
+                 [mqtt.meshcore.corescope]\nenabled = true\nregion = \"EWR\"\n\
+                 observer_id = \"rr/dir\"\n",
+                "observer id with a slash",
+            ),
+            (
+                "[mqtt.meshcore.corescope]\nenabled = true\nregion = \"EWR\"\n",
+                "no broker url anywhere",
+            ),
+            (
+                "[mqtt]\nurl = \"mqtt://127.0.0.1:1883\"\n\
+                 [mqtt.meshcore.corescope]\nenabled = true\nregion = \"EWR\"\n\
+                 status_interval_s = 0\n",
+                "zero status interval",
+            ),
+        ] {
+            let cfg = test_config(extra);
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("corescope"),
+                "{why}: the refusal names the table: {err}"
+            );
+        }
     }
 
     /// Slot ownership: in a fabric the identity is assigned by the slot that

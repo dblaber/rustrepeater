@@ -227,6 +227,84 @@ password field, and no third place to type an address.
 
 `crates/rr-daemon/examples/config.mqtt-split.toml` is the two-broker template.
 
+## CoreScope (`meshcoretomqtt`)
+
+A third session, opt-in and off by default, for CoreScope (the MeshCore
+packet analyzer): it publishes the wire format CoreScope's Go ingestor
+reads, in parallel with — never instead of — the `rustrepeater/meshcore/*`
+JSON feed the existing collectors consume. Nothing about the two existing
+sessions changes when it is enabled.
+
+```toml
+[mqtt.meshcore.corescope]
+enabled = true
+region = "EWR"              # 3–8 uppercase chars; pick one and keep it stable
+observer_id = "rr-directional"   # stable across restarts; 64-hex pubkey preferred
+# origin = "rr-directional"  # display name; defaults to observer_id
+# status_interval_s = 60     # non-retained liveness status cadence
+# client_id = "…"            # default: rustrepeater-<radio>-corescope-<token>
+```
+
+It dials the **MeshCore** broker (`[mqtt.meshcore] url`, else `[mqtt] url`)
+with the MeshCore credential chain, QoS and keepalive, but with its own
+client id, so the broker never drops one session for the other's
+identifier. It is gated on its own `enabled`, not on `[mqtt] enabled`: a
+run may publish only the CoreScope feed. `Config::validate` refuses a
+region that is not 3–8 uppercase characters, an `observer_id` that is not
+one topic level of 1–128 characters, a zero `status_interval_s`, or an
+enabled table with no MeshCore broker URL. There is no dashboard control
+for it yet: edit the file (or `POST /api/config/apply`) and restart.
+
+| topic | retained | one message is |
+| --- | --- | --- |
+| `meshcore/<REGION>/<OBSERVER_ID>/packet` | no | one heard MeshCore frame, as hex |
+| `meshcore/<REGION>/<OBSERVER_ID>/status` | no | the observer's liveness and stats |
+
+```json
+{"raw":"15014daabb","timestamp":"2026-01-01T00:00:00Z","snr":-5.25,"rssi":-93,"origin":"rr-directional"}
+```
+
+`raw` is the complete frame byte slice exactly as the radio delivered it —
+header byte, transport code, path hashes and payload — hex-encoded and
+otherwise untouched: encrypted payloads stay encrypted (CoreScope
+decrypts with its own channel-key config). `timestamp` is RFC 3339 UTC
+(epoch integers are not accepted); `snr`/`rssi` are present only when the
+chip measured them. Every hearing is published once per hearing,
+duplicates included — CoreScope dedupes transmissions by content hash and
+stores per-observer observations, so pre-deduping here would discard the
+multi-hearing evidence it exists to collect. The snoop ring retains the
+MeshCore frame bytes for this publisher (`SnoopEntry::raw`, still
+`skip_serializing`, so the JSON feed is unchanged).
+
+```json
+{"origin":"rr-directional","model":"rustrepeater","firmware":"0.1.1",
+ "radio":"primary","role":"repeater","status":"online",
+ "timestamp":"2026-01-01T00:00:00Z",
+ "stats":{"uptime_secs":81648,"noise_floor":-95,"tx_air_secs":12,
+          "recv_errors":3,"packets_sent":100,"packets_recv":15535}}
+```
+
+The status is **non-retained** and re-published every `status_interval_s`
+(default 60 s): a fresh one is what marks the observer alive, while a
+retained one only refreshes metadata. Stats are only what this daemon
+measures — MeshCore slot packet and airtime counts, `packets_recv` as
+every MeshCore frame the PHY reported, `recv_errors` as the total
+PHY-failure counter, and a `noise_floor` only when a MeshCore slot's
+idle-air `GetRssiInst` median exists. `rx_air_secs` and `battery_mv` are
+omitted rather than invented: the condition rings hold only a window, not
+a cumulative total, and there is no battery sensor. The `neighbors`
+report is not published: CoreScope only uses entries with
+`status == "responded"`, and this daemon tracks hearings, not neighbour
+responses — publishing heard nodes as `responded` would be a claim it
+cannot support.
+
+The constraints are structural, not a list of promises: topics are built
+only as `meshcore/<REGION>/<OBSERVER_ID>/{packet,status}`, so nothing
+lands under `msh/`, `rustrepeater/` or `meshcore/client/…`; the payload
+is built only from the retained raw bytes, the measured levels and the
+counters above, so no channel key, plaintext or decoded text can ride
+along. `crates/rr-daemon/examples/config.corescope.toml` is the template.
+
 ## The firmware frame shape (the Meshtastic session)
 
 Meshtastic's own MQTT client — the one in firmware, and the one `meshtastic --mqtt-address`,
