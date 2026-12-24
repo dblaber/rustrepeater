@@ -2348,3 +2348,18 @@ moves the number (the arithmetic itself is graded by the unit tests, not by this
 rig). fadeface runs CAD, so its card is that witness once it has the image:
 `channel_util_pct` is absent from an older daemon, in which case the Overview card
 says `—`, because an unmeasured value is never 0 %.
+
+**Follow-up — channel use is slot level only (operator: "the box with chutil …
+an aggregated total of all the chutil? … best to keep that at the slot level").**
+The top card was never an aggregate — `busiestAir()` picked the single busiest
+slot and named it in the caption — but a plan-level card was not wanted. It is
+gone from the Overview's stat grid. Channel use now lives **on each slot card**
+under "Slots & identities" (a `channel use` line beside the duty-cycle line,
+`≥` floor marker and em dash as everywhere else, the window and floor sentence
+on hover), and the Live activity brief keeps its own per-slot column. The
+`/slots` editor does not show it: a draft plan has no measurements, and the
+card renders that line only when a caller supplies a usage row. On **Metrics**,
+the Slots table gained a per-slot **Channel util** column reading the same
+`/api/noise` answer the Channel conditions panel prints, over that panel's own
+window (printed in the column header); the panel itself was already per-slot.
+`utilWhy()` moved to `format.ts` so every surface prints the same floor sentence.

@@ -1,6 +1,6 @@
 import { SignalHistogram } from "./SignalHistogram";
-import { dutyPct, freqMHz, ms, protocolLabel } from "../format";
-import type { SlotRow } from "../api";
+import { dutyPct, freqMHz, ms, period, protocolLabel, utilPct, utilWhy } from "../format";
+import type { SlotRow, UsageRow } from "../api";
 
 /** One identity entity assigned to a slot, flattened for the card. */
 export interface SlotIdentity {
@@ -41,13 +41,27 @@ export function SlotIdentityRow({ identity }: { identity: SlotIdentity }) {
 
 /** One slot's card: armed plan, identity, counters, duty, and what the air has
  * sounded like. The identity block is what the `/slots` file assignment
- * carries; an unassigned identity is listed beside the slots, not here. */
+ * carries; an unassigned identity is listed beside the slots, not here.
+ *
+ * Channel use is a **per-slot** figure — each slot is a different air, and a
+ * plan-wide number would describe a channel that does not exist. It is shown
+ * only when the caller supplies `usage` (the Overview does, from its
+ * `/api/noise` poll; the `/slots` editor does not, because a draft plan has no
+ * measurements). `null` means the daemon answered but this slot has no figure
+ * yet: an em dash, never 0 %. */
 export function SlotCard({
   slot,
   identities = [],
+  usage,
+  scan,
+  windowS,
 }: {
   slot: SlotRow;
   identities?: SlotIdentity[];
+  /** `undefined` = not this surface; `null` = asked, nothing measured yet. */
+  usage?: UsageRow | null;
+  scan?: string;
+  windowS?: number;
 }) {
   const duty = Math.min(100, (slot.duty_used_ms / Math.max(1, slot.duty_budget_ms)) * 100);
   const over = slot.duty_used_ms > slot.duty_budget_ms && slot.duty_budget_ms > 0;
@@ -118,6 +132,21 @@ export function SlotCard({
         <div className={`duty-bar${over ? " over" : ""}`}><div style={{ width: `${duty}%` }} /></div>
         <div className="duty-label"><span>duty cycle</span><span>{dutyPct(slot.duty_used_ms, slot.duty_budget_ms)}</span></div>
       </div>
+
+      {usage === undefined ? null : (
+        <div className="duty-label">
+          <span>channel use</span>
+          <span
+            title={
+              usage === null
+                ? "no channel-use reading for this slot in the window yet"
+                : `${windowS ? `${period(windowS)} window · ` : ""}${utilWhy(scan === "cad", usage.lower_bound)}`
+            }
+          >
+            {utilPct(usage?.channel_util_pct, usage?.lower_bound)}
+          </span>
+        </div>
+      )}
 
       <div className="signal-block">
         <div className="signal-row">

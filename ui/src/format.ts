@@ -161,6 +161,20 @@ export function utilPct(
   return lowerBound === true ? `≥ ${pct.toFixed(1)} %` : `${pct.toFixed(1)} %`;
 }
 
+/** Why a utilization figure is (or is not) a floor, in the shape the daemon
+ * answered. Shared by every surface that prints one (NoisePanel, the Overview's
+ * slot cards, the Metrics slots table) so the sentence cannot drift between
+ * them. `null` is unmeasured, not a complete window. A measured CAD row is a
+ * floor; a dwell row is one only beyond the daemon's edge tolerance. */
+export function utilWhy(cad: boolean, lower: boolean | null | undefined): string {
+  if (lower === undefined) return "heard + TX airtime over the window; floor status unknown";
+  if (lower === null) return "heard + TX airtime over the window; unmeasured";
+  if (cad) return "heard + TX airtime over the window; a floor, because CAD samples the air";
+  return lower
+    ? "heard + TX airtime over the window; a floor — the plan did not hold it"
+    : "heard + TX airtime over the window; no floor marker after the edge tolerance";
+}
+
 export function snrDba(snr4: number): string {
   return `${(snr4 / 4).toFixed(1)} dB`;
 }
