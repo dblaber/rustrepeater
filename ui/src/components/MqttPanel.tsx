@@ -433,77 +433,79 @@ function CoreScopeSection({
       <summary>
         CoreScope (meshcoretomqtt) — {d.enabled ? "on" : "off"}
       </summary>
-      <div className="mqtt-adv-body">
-        <label className="mqtt-toggle">
-          <input
-            type="checkbox"
-            checked={d.enabled}
-            onChange={(e) => set("enabled", e.target.checked)}
-          />
-          <span>
-            <b>Publish CoreScope packets</b>
-            <i>{d.enabled ? "raw MeshCore frames on the CoreScope tree" : "off"}</i>
-          </span>
-        </label>
-        <label className="field">
-          <span>Region</span>
-          <input
-            className="input mono"
-            type="text"
-            autoComplete="off"
-            spellCheck={false}
-            value={d.region}
-            placeholder="EWR"
-            onChange={(e) => set("region", e.target.value)}
-          />
-        </label>
-        <label className="field">
-          <span>Observer ID</span>
-          <input
-            className="input mono"
-            type="text"
-            autoComplete="off"
-            spellCheck={false}
-            value={d.observer_id}
-            placeholder={eff?.observer_id ?? "radio name"}
-            onChange={(e) => set("observer_id", e.target.value)}
-          />
-        </label>
-        <label className="field">
-          <span>Origin (display name)</span>
-          <input
-            className="input mono"
-            type="text"
-            autoComplete="off"
-            spellCheck={false}
-            value={d.origin}
-            placeholder="observer ID"
-            onChange={(e) => set("origin", e.target.value)}
-          />
-        </label>
-        <label className="field">
-          <span>Status interval (seconds)</span>
-          <input
-            className="input mono"
-            type="text"
-            inputMode="numeric"
-            autoComplete="off"
-            value={d.status_interval_s}
-            onChange={(e) => set("status_interval_s", e.target.value)}
-          />
-        </label>
-        <label className="field">
-          <span>Client ID</span>
-          <input
-            className="input mono"
-            type="text"
-            autoComplete="off"
-            spellCheck={false}
-            value={d.client_id}
-            placeholder={eff?.client_id ?? "rustrepeater-<radio>-corescope"}
-            onChange={(e) => set("client_id", e.target.value)}
-          />
-        </label>
+      <div className="mqtt-cs-body">
+        <div className="mqtt-grid">
+          <label className="mqtt-toggle">
+            <input
+              type="checkbox"
+              checked={d.enabled}
+              onChange={(e) => set("enabled", e.target.checked)}
+            />
+            <span>
+              <b>Publish CoreScope packets</b>
+              <i>{d.enabled ? "raw MeshCore frames on the CoreScope tree" : "off"}</i>
+            </span>
+          </label>
+          <label className="field">
+            <span>Region</span>
+            <input
+              className="input mono"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              value={d.region}
+              placeholder="EWR"
+              onChange={(e) => set("region", e.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>Observer ID</span>
+            <input
+              className="input mono"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              value={d.observer_id}
+              placeholder={eff?.observer_id ?? "radio name"}
+              onChange={(e) => set("observer_id", e.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>Origin (display name)</span>
+            <input
+              className="input mono"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              value={d.origin}
+              placeholder="observer ID"
+              onChange={(e) => set("origin", e.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>Status interval (seconds)</span>
+            <input
+              className="input mono"
+              type="text"
+              inputMode="numeric"
+              autoComplete="off"
+              value={d.status_interval_s}
+              onChange={(e) => set("status_interval_s", e.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>Client ID</span>
+            <input
+              className="input mono"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              value={d.client_id}
+              placeholder={eff?.client_id ?? "rustrepeater-<radio>-corescope"}
+              onChange={(e) => set("client_id", e.target.value)}
+            />
+          </label>
+        </div>
         <p className="n">
           Uses the MeshCore broker, credential and QoS above.{" "}
           {preview ? `Publishes on ${preview}.` : "Set a region and observer ID to see the topic."}
