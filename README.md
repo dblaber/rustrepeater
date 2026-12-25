@@ -4,16 +4,16 @@
 
 # rustrepeater
 
-A Linux LoRa repeater for Meshtastic and MeshCore — including both protocols on
-one radio. It drives an SX1262 radio on a CH341 USB bridge or a Linux SPI hat,
-scans a plan of slots, and repeats traffic under the same rules the stock
-firmware uses. One binary carries the daemon, a web dashboard, and a
-REST/websocket API.
+One radio can act as a repeater on both Meshtastic and MeshCore, monitor packets
+and channels, and experimentally scan and discover other mesh presets, frequencies
+and spreading factors. Each protocol's channel keys, identity broadcasts and relay
+policy are handled independently. `monitor` and `survey` never key the transmitter;
+identity broadcasts stay off until you arm them.
 
-One radio can scan Meshtastic and MeshCore slots together, with each protocol's
-channel keys, identity broadcasts and relay policy handled independently.
-`monitor` and `survey` never key the transmitter; MeshCore forwarding is opt-in,
-and the identity broadcasts are off until you arm them.
+`rustrepeater` is a Linux LoRa repeater. It drives an SX1262 radio over a CH341 USB
+bridge or a Linux SPI hat, scans a slot plan, and repeats traffic under stock
+firmware's rules. One binary carries the daemon, web dashboard, and REST/websocket
+API.
 
 <p>
   <img src="assets/readme/overview-dark.png#gh-dark-mode-only" alt="The dashboard, dark theme" width="420" />
@@ -24,52 +24,66 @@ and the identity broadcasts are off until you arm them.
 
 ## The radio and supported hosts
 
-The radio backends support **CH341 USB LoRa radios with SX1262-class modules**
-and **SX1262 SPI hats**, including Raspberry Pi LoRa HATs through Linux `spidev`
-and GPIO. A **Raspberry Pi or other SBC** can use either path; a **Linux desktop
-or laptop** can use a CH341 USB adapter. The USB and SPI radio backends target
-Linux.
+The radio backends support **CH341 USB LoRa radios with SX1262-class modules** and
+**SX1262 SPI hats**, including Raspberry Pi LoRa HATs through Linux `spidev` and
+GPIO. A **Raspberry Pi or other SBC** can use either path; a **Linux desktop or
+laptop** can use a CH341 USB adapter. Both backends target Linux.
 
-The **MeshToad V3** is the only board hardware-tested here: a CH341 USB bridge
-with an SX1262 module, USB id `1a86:5512`. The
-[MtnMesh MeshToad product page](https://mtnme.sh/devices/MeshToad/) is the
-official maker’s page; in the US the board is sold by
-[Muzi Works](https://muzi.works/products/nullhop-meshtoad-v3).
+Two boards are hardware-tested here:
 
-Other **CH341 USB + SX1262** boards and compatible **SX1262 SPI hats** use the
-same drivers. The `spidev` backend has had its first field bring-up on a
-**RAK6421 + RAK13302** (2026-12-20): RX verified once the front end's enable
-pins were driven high (`en_pins` in `[radio.spi]`); its TX power through the
-SKY66122 is uncalibrated, and this bench has still never clocked a byte over
-SPI itself. If your board does not work, please open an issue in the project
-repository with the board and chip, USB VID:PID or SPI pin/control-line map,
-and the `rmesh` or `rspike` output.
+- **MeshToad V3** — a CH341 USB bridge with an SX1262 module, USB id `1a86:5512`.
+  The maker's page is [MtnMesh MeshToad](https://mtnme.sh/devices/MeshToad/); in
+  the US it is sold by [Muzi Works](https://muzi.works/products/nullhop-meshtoad-v3).
+- **RAK6421 + RAK13302 SPI hat** — the
+  [RAK6421 WisBlock adapter board for Raspberry Pi](https://store.rakwireless.com/products/wisblock-adapter-board-raspberry-pi-rak6421?variant=45533055942854)
+  carrying the [RAK13302 Meshtastic 1W LoRa module](https://store.rakwireless.com/products/rak13302-meshtastic-1w-lora-module).
+  RX verified on hardware (2026-12-20) once the front end's enable pins were driven
+  high (`en_pins` in `[radio.spi]`); TX power through the SKY66122 is uncalibrated,
+  and this bench has still never clocked a byte over SPI itself.
 
-[`hardware.md`](docs/hardware.md) has permissions, the pin map, and what a
-failing probe means.
+Other **CH341 USB + SX1262** boards and compatible **SX1262 SPI hats** use the same
+drivers. If your board does not work, open an issue naming the board and chip, USB
+VID:PID or SPI pin/control-line map, and the `rmesh` or `rspike` output.
+
+[`hardware.md`](docs/hardware.md) has permissions, the pin map, and what a failing
+probe means.
+
+## Use cases
+
+One radio can run any slot plan; these are the two the project has exercised:
+
+| Use case | Slot 1 | Slot 2 |
+|---|---|---|
+| **Meshtastic + MeshCore** | Meshtastic LongFast — US slot 20, 906.875 MHz (SF11, BW250 kHz, CR5) | MeshCore US/Canada standard — 910.525 MHz (SF7, BW62.5 kHz, CR5) |
+| **Meshtastic + Meshtastic** | Meshtastic LongFast — US slot 20, 906.875 MHz (SF11, BW250 kHz, CR5) | Meshtastic LongTurbo — US slot 14, 908.750 MHz (SF11, BW500 kHz, CR8) |
+
+The first plan repeats both nets on one radio, with each protocol's keys and relay
+policy handled independently. The second repeats two Meshtastic presets: LongTurbo
+is the newer US preset firmware's on-screen setup starts a new node on (a
+client-set US region leaves LongFast), and it sits 1.875 MHz and one coding rate
+away from LongFast — scanning both hears both nets. Both plans are editable on
+`/slots`; the presets are the rows `GET /api/config/presets` serves.
 
 ## Quick start
 
-One command detects the machine and the radio, seeds a config, generates an
-admin password, and starts the dashboard in **monitor** mode — receive-only,
-nothing transmits until you flip the mode in the dashboard. Docker is used
-when Docker + Compose are present, otherwise a native build; a CH341 USB
-adapter is used when one is plugged in, else an SPI hat, else a simulated
-air (no RF) so the dashboard still works with no hardware at all.
+One command detects the machine and radio, seeds a config, generates an admin
+password, and starts the dashboard in **monitor** mode — receive-only until you flip
+the mode. It uses Docker when Docker + Compose are present, otherwise a native build;
+a CH341 USB adapter when plugged in, else an SPI hat, else a simulated air (no RF) so
+the dashboard works without hardware.
 
-> **Know and abide by the radio laws of your country or region before you
-> transmit.** The seed plan is the US band plan — a starting point, not
-> compliance. See [`docs/legal.md`](docs/legal.md).
+> **Know and follow your local radio laws before transmitting.** The seed plan is
+> the US band plan — a starting point, not compliance. See
+> [`docs/legal.md`](docs/legal.md).
 
-The one-liner — `bootstrap.sh` clones the repository into
-`~/rustrepeater` (or updates an existing checkout there) and hands off to
-`scripts/quickstart.sh`:
+The one-liner clones the repository into `~/rustrepeater` (or updates an existing
+checkout there) and runs `scripts/quickstart.sh`:
 
 ```sh
 curl -fsSL https://gitlab.com/corruptedstack/rustrepeater/-/raw/main/bootstrap.sh | bash
 ```
 
-Prefer a checkout you control? Same script, from the clone:
+From your own clone:
 
 ```sh
 git clone https://gitlab.com/corruptedstack/rustrepeater.git
@@ -77,14 +91,13 @@ cd rustrepeater
 ./scripts/quickstart.sh
 ```
 
-Either way, on a terminal the script opens a **setup menu** (arrow keys):
-Docker or native, USB / SPI / simulated, LAN or local-only, port, and a
-generated or typed password — pre-filled with what it detected, so Enter
-through it is a valid setup. Pass flags instead (`--method docker
---radio usb`) and the menu never appears; that is the form scripts and
-agents use. `--dry-run` prints the plan and writes nothing.
+On a terminal the script opens a **setup menu** (arrow keys) for Docker or native,
+USB / SPI / simulated, LAN or local-only, port, and a generated or typed password,
+pre-filled from detection so Enter through it is a valid setup. Passing flags
+(`--method docker --radio usb`) skips the menu — the form scripts and agents use.
+`--dry-run` prints the plan and writes nothing.
 
-Either way, the last thing it prints is the sign-in:
+It ends by printing the sign-in:
 
 ```text
  Dashboard : http://127.0.0.1:8081/
@@ -95,27 +108,26 @@ Either way, the last thing it prints is the sign-in:
 
 Sign in at that URL (user `admin`, the printed password). Then, in order:
 
-1. **`/channels`** — add your channel key(s). The published default keys are
-   armed for RX out of the box, so the public channel decodes first.
-2. **`/slots`** — check the scan plan for your region (US presets ship by
-   default).
-3. Leave it in **monitor** until you have seen the frames you expect, then
-   flip the sidebar mode to relay.
+1. **`/channels`** — add your channel key(s). The published default keys are armed
+   for RX out of the box, so the public channel decodes first.
+2. **`/slots`** — check the scan plan for your region (US presets ship by default).
+3. Leave it in **monitor** until you have seen the frames you expect, then flip the
+   sidebar mode to relay.
 
-What the script does, and what it refuses to do:
+What the script does and refuses:
 
-- Seeds `config/config.toml` from the tested seed and adapts it: USB
-  auto-detect (one adapter), an SPI pin map for RAK6421 slot 1 or 2
-  (`--spi-slot`, with the `en_pins` front-end enables), or the sim seed.
-- Generates the admin password and stores it in `.env` (Docker) or as an
-  Argon2id hash in the config (native). Re-running **reuses** an existing
-  password — it never rotates one silently. `--password` sets one yourself.
-- Starts in monitor mode, waits until `/api/status` answers, and prints the
-  URL and password. It never adds a channel key, never enables relaying,
-  identity broadcasts or MQTT, and never writes a secret into a tracked file
-  (`config/` and `.env` are gitignored).
-- After a USB replug, re-run it: bus numbers move on every replug, and the
-  script re-resolves the device node and recreates the container.
+- Seeds `config/config.toml` from the tested seed and adapts it: USB auto-detect
+  (one adapter), an SPI pin map for RAK6421 slot 1 or 2 (`--spi-slot`, with the
+  `en_pins` front-end enables), or the sim seed.
+- Generates the admin password and stores it in `.env` (Docker) or as an Argon2id
+  hash in the config (native). Re-running reuses an existing password; `--password`
+  sets one yourself.
+- Starts in monitor mode, waits until `/api/status` answers, and prints the URL and
+  password. It never adds a channel key, enables relaying, identity broadcasts or
+  MQTT, and never writes a secret into a tracked file (`config/` and `.env` are
+  gitignored).
+- After a USB replug, re-run it: bus numbers move, and the script re-resolves the
+  device node and recreates the container.
 
 Useful flags (run `./scripts/quickstart.sh --help` for all):
 
@@ -129,16 +141,15 @@ Useful flags (run `./scripts/quickstart.sh --help` for all):
 ./scripts/quickstart.sh --dry-run                       # print the plan, write nothing
 ```
 
-`--bind 0.0.0.0` publishes the dashboard to the LAN: the password
-authenticates, it does not encrypt. Prefer `ssh -L 8081:127.0.0.1:8081 <host>`
-for remote access. SPI TX through a switched front end (RAK13302) is
-uncalibrated — monitor first and check conducted power before relaying
-([`hardware.md`](docs/hardware.md#spi-boards)).
+`--bind 0.0.0.0` publishes the dashboard to the LAN; the password authenticates but
+does not encrypt. Prefer `ssh -L 8081:127.0.0.1:8081 <host>` for remote access. SPI
+TX through a switched front end (RAK13302) is uncalibrated — monitor first and check
+conducted power before relaying ([`hardware.md`](docs/hardware.md#spi-boards)).
 
 ## Paste this to your agent
 
-Copy the block below into an AI coding agent (Claude Code, OpenCode, …) and
-it will set rustrepeater up on the machine it is running on:
+Copy the block below into an AI coding agent (Claude Code, OpenCode, …) to set up
+rustrepeater on the machine it runs on:
 
 ```text
 Set up rustrepeater (a Linux LoRa repeater for Meshtastic + MeshCore) on this machine.
@@ -179,22 +190,19 @@ Set up rustrepeater (a Linux LoRa repeater for Meshtastic + MeshCore) on this ma
 
 ## Getting started
 
-The manual path, for when you want to see each step. The
-[Quick start](#quick-start) above does all of this in one command.
+The manual path, for seeing each step; Quick start above does all of this in one
+command.
 
-> **Know and abide by the radio laws of your country or region before you
-> transmit.** This program drives a radio transmitter. The example configs and
-> presets here describe the **US** band plan — they are starting points, not
-> compliance. Which frequencies, power levels and duty cycles you may use, and
-> whether you need a licence at all, are decided by the regulator of the country
-> you operate in. Knowing and following those rules is your responsibility, not
-> this project's; the full statement is in [`docs/legal.md`](docs/legal.md).
+> **Know and follow your local radio laws before transmitting.** This program
+> drives a radio transmitter. The example configs and presets describe the **US**
+> band plan — starting points, not compliance. Frequencies, power levels, duty
+> cycles and licensing are decided by your regulator; following those rules is
+> your responsibility, not this project's. The full statement is in
+> [`docs/legal.md`](docs/legal.md).
 
-You need a Linux machine and a supported radio: a MeshToad V3, another CH341 +
-SX1262 board, or a compatible SPI SX1262 hat, with its antenna attached. Docker
-is needed for the container workflow below; SPI configuration is documented in
-[`hardware.md`](docs/hardware.md#spi-boards). For the USB container path, plug
-the adapter in, then:
+You need a Linux machine, a supported radio (MeshToad V3, another CH341 + SX1262
+board, or a compatible SPI SX1262 hat) with an antenna, and Docker for the container
+workflow below. For the USB path, plug the adapter in, then:
 
 ```sh
 # give the adapter a stable name, then replug it
@@ -211,20 +219,17 @@ eval "$(container/radio-node.sh)"   # the device node compose must be granted
 docker compose --profile radio up -d --build
 ```
 
-If `RR_ADMIN_PASSWORD` is missing, the API switches off and the scan keeps
-running; the container still reads `healthy`, because its healthcheck probes the
-companion socket. [`container/README.md`](container/README.md) has the failure
-modes: why the device node is resolved at `up` time, and what to do after a
-replug.
+If `RR_ADMIN_PASSWORD` is missing, the API switches off and the scan keeps running;
+the container still reads `healthy` because its healthcheck probes the companion
+socket. [`container/README.md`](container/README.md) covers the failure modes, why
+the device node is resolved at `up`, and what to do after a replug.
 
-For an **SPI hat** — the RAK6421 + RAK13302 the first field bring-up ran on,
-and the wiring
-[`config.spidev.toml`](crates/rr-daemon/examples/config.spidev.toml) ships —
-the same workflow with the device grants swapped: set `backend = "spidev"` and
+For the tested **SPI hat** — the RAK6421 + RAK13302, with wiring in
+[`config.spidev.toml`](crates/rr-daemon/examples/config.spidev.toml) — use the
+same workflow with the device grants swapped: set `backend = "spidev"` and
 the hat's pin map in `config/config.toml`
-([`hardware.md`](docs/hardware.md#spi-boards) has the pin table and the
-`en_pins` rule for front-end boards), then start with the SPI override instead
-of the USB node resolution:
+([`hardware.md`](docs/hardware.md#spi-boards) has the pin table and the `en_pins`
+rule), then start with the SPI override:
 
 ```sh
 mkdir -p config && cp container/config.example.toml config/config.toml
@@ -235,11 +240,11 @@ docker compose -f docker-compose.yml -f docker-compose.spi.yml --profile radio u
 ```
 
 The override grants the hat's `/dev/spidevX.Y` and `/dev/gpiochipN`
-(`RR_SPI_DEVICE`/`RR_SPI_CHIP` in `.env` when they are not the defaults). No
-udev rule and no node-resolution step: unlike a USB bus path, those names do
-not move on replug or reboot. TX on a switched-FEM board like the RAK13302 is
-uncalibrated — watch a monitor run first, and read
-[`hardware.md`](docs/hardware.md#spi-boards) before relaying on one.
+(`RR_SPI_DEVICE`/`RR_SPI_CHIP` in `.env` when they are not the defaults). No udev
+rule and no node-resolution step: unlike a USB bus path, those names do not move
+on replug or reboot. TX on a switched-FEM board like the RAK13302 is uncalibrated —
+watch a monitor run first, and read [`hardware.md`](docs/hardware.md#spi-boards)
+before relaying on one.
 
 Check the board before you trust a relay to it:
 
@@ -247,25 +252,24 @@ Check the board before you trust a relay to it:
 docker compose --profile radio run --rm --entrypoint rmesh rustrepeater probe
 ```
 
-It resets the chip and reads its mode. It transmits nothing.
+It resets the chip and reads its mode; it transmits nothing.
 
-Then open <http://127.0.0.1:8081> on the Docker host and sign in as `admin`
-with the password from `.env`. The run starts in **monitor** (RX-only) by
-default — it will not transmit until you tell it to; flip the sidebar's mode
-control to relay once your slot plan is set for your region. That choice is
-remembered: restarts and recreates resume relaying until you flip it back.
+Then open <http://127.0.0.1:8081> on the Docker host and sign in as `admin` with the
+password from `.env`. The run starts in **monitor** (RX-only) and will not transmit
+until you flip the sidebar's mode control to relay once your slot plan is set for
+your region. That choice is remembered: restarts and recreates resume relaying
+until you flip it back.
 
-From another machine, use the host's LAN address instead: `http://<pi-ip>:8081`,
-replacing `<pi-ip>` with your Raspberry Pi's IP. Compose publishes host loopback
-by default; to listen on the LAN, set `RR_WEB_BIND=0.0.0.0` in `.env` and
-recreate the container. The container's own `[web] listen` must be
-`0.0.0.0:8080` for the published port to work. Use a strong admin password:
-HTTP on a LAN does not encrypt the credential.
+From another machine, use `http://<pi-ip>:8081`. Compose publishes host loopback by
+default; to listen on the LAN, set `RR_WEB_BIND=0.0.0.0` in `.env` and recreate the
+container. The container's own `[web] listen` must be `0.0.0.0:8080` for the
+published port to work. Use a strong admin password: HTTP on a LAN does not encrypt
+the credential.
 
 ### What you are looking at
 
-These images are from a simulated two-slot run; the same pages are served by a
-real radio.
+These images are from a simulated two-slot run; the same pages are served by a real
+radio.
 
 <p>
   <img src="assets/readme/live-dark.png#gh-dark-mode-only" alt="The live event log, dark theme" width="420" />
@@ -275,44 +279,44 @@ real radio.
 </p>
 
 The dashboard edits the config through the API and reloads the run when a write
-needs it. The API answers the same views `ctl status` does. Neither one ever
-returns a key, and every field that is unknown is blank rather than guessed.
+changes it. The API answers the same views as `ctl status`; neither returns a key,
+and unknown fields are blank rather than guessed.
 
-**The first thing to set on a real run**, in this order:
+On a real run, set these in order:
 
 1. a channel key — `/channels` (`[channel]`, `[[mc_channels]]`). Both protocols'
    published default keys are armed for RX out of the box, so a run decodes the
    public channel before you add anything;
 2. the scan plan — `/slots`;
-3. leave it `monitor` until you have seen the frames you expect.
+3. stay in `monitor` until you see the frames you expect.
 
 ### The config file
 
-Everything lives in one TOML file; a slot is one protocol on one frequency,
-and the loop visits slots in order. The same keys are editable in the dashboard.
+Everything lives in one TOML file; a slot is one protocol on one frequency, and the
+loop visits slots in order. The same keys are editable in the dashboard.
 
 ```toml
 [device]
 name = "rustrepeater"
-node_id = "0xDEADBEEF"       # the id forwarded packets are stamped with
+node_id = "0xDEADBEEF"       # id forwarded packets are stamped with
 
 [radio]
 backend = "ch341"
 [radio.usb]
-port = "5-2.1"               # the physical socket: survives replugs and reboots
+port = "5-2.1"               # physical socket: survives replugs and reboots
 
 [[slots]]
 name = "longfast"
 protocol = "meshtastic"
 freq_hz = 906875000          # US LongFast
-# sf, bw_khz, cr, preamble, sync_word, dwell_ms: derived from `protocol` if unset
+# sf, bw_khz, cr, preamble, sync_word, dwell_ms: derived from protocol if unset
 
 [[slots]]
 name = "meshcore-us"
 protocol = "meshcore"
 freq_hz = 910525000          # US/Canada standard
 
-[channel]                    # the Meshtastic channel TX uses
+[channel]                    # Meshtastic channel TX uses
 name = "mychan"              # hashed with the PSK into the header byte
 psk_b64 = "<b64-psk>"
 
@@ -324,34 +328,33 @@ secret_b64 = "<b64-secret>"
 role = "client"              # firmware's rebroadcast timing
 
 [mc_relay]
-# enabled absent = ON: MeshCore forwarding is on by default, and dormant
-# until a MeshCore identity gives the stamp something to resolve to.
-path_hash = "auto"           # your identity's own bytes (the key absent reads
-                             # as "auto" while `enabled` is absent too)
-same_slot = true             # the single-radio shape: forward out the air
-                             # the frame arrived on
+# enabled absent = ON; dormant until a MeshCore identity gives the stamp
+# something to resolve to.
+path_hash = "auto"           # identity's own bytes; absent reads as "auto"
+                             # when enabled is absent too
+same_slot = true             # single-radio shape: forward out the air the
+                             # frame arrived on
 
 [web]
 listen = "0.0.0.0:8080"       # LAN dashboard; use 127.0.0.1:8080 for local-only
 admin_password_env = "RR_ADMIN_PASSWORD"
 ```
 
-The example listens on all interfaces so a Raspberry Pi dashboard is reachable
-from the LAN. For a local-only source install, use `127.0.0.1:8080` instead.
-Keep the admin credential and use a trusted network or HTTPS for a LAN bind.
+The example listens on all interfaces so a Raspberry Pi dashboard is reachable from
+the LAN; for a local-only source install, use `127.0.0.1:8080`. Keep the admin
+credential and use a trusted network or HTTPS for a LAN bind.
 
-`rustrepeater devices config/my.toml` parses and validates a file without
-touching the radio — add `--probe` to also reset each radio it names and read
-its status — and
-[`crates/rr-daemon/examples/`](crates/rr-daemon/examples/) has a working file
-per shape (relay, CAD scanner, survey, two brokers, fabric, SPI hat) — all of
-them parsed and validated by a test, so none of them is stale. The repository
-ships no config with secrets in it; a real one is gitignored.
-[`configuration.md`](docs/configuration.md) is the reference.
+`rustrepeater devices config/my.toml` parses and validates a file without touching
+the radio; add `--probe` to reset each named radio and read its status.
+[`crates/rr-daemon/examples/`](crates/rr-daemon/examples/) has a working file per
+shape (relay, CAD scanner, survey, two brokers, fabric, SPI hat), all parsed and
+validated by a test so none is stale. The repository ships no config with secrets;
+a real one is gitignored. [`configuration.md`](docs/configuration.md) is the
+reference.
 
 **Losing the identity keys matters.** The MeshCore and Meshtastic keypairs are
-created `0600` next to the `[state]` file and **never regenerated** — that key is
-the node peers know. Back it up; losing it makes you a different node.
+created `0600` next to the `[state]` file and never regenerated — that key is the
+node peers know. Back it up; losing it makes you a different node.
 
 ## Build from source
 
@@ -362,17 +365,16 @@ sudo apt-get install -y build-essential pkg-config libusb-1.0-0-dev
 cargo build --release -p rr-daemon -p rustmesh-cli
 ```
 
-That produces `target/release/rustrepeater` and `target/release/rmesh`. The rest
-of this page uses those short names, so put `target/release` on your `PATH` or
-call them by full path. With `npm` present the build embeds the dashboard in the
-binary; without it the API still answers.
-[`development.md`](docs/development.md) covers source builds, the repository
-layout, the tests and the project status.
+That produces `target/release/rustrepeater` and `target/release/rmesh`; put
+`target/release` on your `PATH` (or call them by full path) — the rest of this page
+uses those short names. With `npm` present the build embeds the dashboard in the
+binary; without it the API still answers. [`development.md`](docs/development.md)
+covers source builds, repository layout, tests and project status.
 
 ## Choosing a radio
 
-With one adapter, nothing to configure. Two adapters, or a board that is not
-answering, starts with the tool that lists and prods them:
+With one adapter, nothing to configure. With two adapters, or a board that is not
+answering, start with the tool that lists and probes them:
 
 ```console
 $ rmesh probe
@@ -386,24 +388,23 @@ USB adapters (0x1a86:0x5512):
 SPI: no /dev/spidev* nodes — no SPI radio can be attached here
 ```
 
-A listing only proves a USB bridge is present; `probe` resets the chip and reads
-its mode twice. `0x2a → 0x32` is the answer you want: the chip responded to its
-reset and its oscillator came up. `0x00` or `0xff` is a stuck MISO — no radio
-behind the bridge — and an unchanged status means the TCXO is unpowered, which
-makes every mode change the chip ignores. With two boards, name one by **port
-path** (`--usb port=5-2.1`, or `usb = { port = "5-2.1" }` in config), because the
+A listing only proves a USB bridge is present; `probe` resets the chip and reads its
+mode twice. `0x2a → 0x32` is the answer you want: the chip responded to its reset
+and its oscillator came up. `0x00` or `0xff` is a stuck MISO — no radio behind the
+bridge — and an unchanged status means the TCXO is unpowered, which makes every
+mode change the chip ignores. With two boards, name one by **port path**
+(`--usb port=5-2.1`, or `usb = { port = "5-2.1" }` in config), because the
 bus/address pair moves on every replug and every reboot.
 [`hardware.md`](docs/hardware.md#choosing-which-radio) has the table of what each
 failing read means.
 
 ## CLI tools — for scripts and one-shot radio work
 
-The [`rustmesh`](https://gitlab.com/corruptedstack/rustmesh) repository — primary on
-GitLab, with a [GitHub mirror](https://github.com/dblaber/rustmesh) — is the
-permissive library and tool repository: it contains the `rustmesh-*` radio and
-protocol crates, `rmesh` (`rustmesh-cli`) and `rspike` (`rustmesh-spike`). This
-repository is the GPL daemon and dashboard; the tools are independent and can be
-used in scripts.
+The [`rustmesh`](https://gitlab.com/corruptedstack/rustmesh) repository — primary
+on GitLab, with a [GitHub mirror](https://github.com/dblaber/rustmesh) — is the
+permissive library and tool repository: the `rustmesh-*` radio and protocol crates,
+`rmesh` (`rustmesh-cli`) and `rspike` (`rustmesh-spike`). This repository is the
+GPL daemon and dashboard; the tools are independent and usable in scripts.
 
 ```sh
 cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.3.0 rustmesh-cli
@@ -411,9 +412,9 @@ cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.3.0 rust
 ```
 
 `rmesh` initialises the radio, does one thing, and exits — no daemon or config
-file. `rspike` runs the hardware bring-up probe and prints `[PASS]`/`[FAIL]`.
-The defaults are the two nets this project has received on air, and every one of
-those parameters is also a flag.
+file. `rspike` runs the hardware bring-up probe and prints `[PASS]`/`[FAIL]`. The
+defaults are the two nets this project has received on air, and every one of those
+parameters is also a flag.
 
 ```sh
 # TX a Meshtastic text, and listen for it coming back off someone else's node
@@ -452,54 +453,48 @@ rustrepeater replay  config/my.toml capture.hexl --relay   # offline, no chip
 rustrepeater tx-test config/my.toml
 ```
 
-`monitor` is receive-only in code, not by convention: the mode is passed down,
-every TX site refuses, and the per-slot table stays at `tx = 0` while traffic is
-heard — which is how you tell a monitor run from a relay run that is idle.
+`monitor` is receive-only in code: the mode is passed down, every TX site refuses,
+and the per-slot table stays at `tx = 0` while traffic is heard — which tells a
+monitor run from an idle relay run.
 
-Two things worth knowing before a long unattended run:
+Before a long unattended run:
 
-* `--seconds` bounds a capture and makes the run flush `[state]` on the way out;
-  `timeout(1)` kills it before the flush, so don't wrap one in that.
-* `docker stop`, `systemctl stop` and Ctrl-C stop **cooperatively** (state
-  flushed, MQTT goodbye published). A *second* signal is the escape hatch and
-  leaves immediately without the flush.
+* `--seconds` bounds a capture and flushes `[state]` on exit; `timeout(1)` kills it
+  before the flush, so don't wrap one in that.
+* `docker stop`, `systemctl stop` and Ctrl-C stop **cooperatively** (state flushed,
+  MQTT goodbye published); a *second* signal leaves immediately without the flush.
 
-The dashboard's run controls and `rmesh ctl scan-start` switch modes by the same
-cooperative exit and `exec` the new one in the **same PID** on the same ports, so
-a supervisor sees one continuous process. [`daemon.md`](docs/daemon.md) is the
-reference: modes, the companion socket, capture and replay, and a radio that is
-unplugged mid-run.
+The dashboard's run controls and `rmesh ctl scan-start` switch modes through the
+same cooperative exit and `exec` the new mode in the **same PID** and ports, so a
+supervisor sees one continuous process. [`daemon.md`](docs/daemon.md) covers modes,
+the companion socket, capture and replay, and a radio unplugged mid-run.
 
 ## Two protocols, and the rules that keep a net alive
 
-* **Meshtastic** rebroadcast timing comes from firmware's `DeviceConfig` roles —
-  a `client` transmits in the late window and cancels its queued relay when
-  another node already sent the packet; a `router` goes early. `client_mute`
-  hears and never transmits. The startup banner prints the slot's modelled RX
-  **coverage** (`window / cycle`, frame size stated), because a dwell that is
-  shorter than the frame it expects is blind, and a longer one trades another
-  slot's share for it.
-* **MeshCore** forwarding is **on by default**: `[mc_relay] enabled` is
-  three-state and the key absent means on. What the default waits for is a
-  stamp — the forwarding node's stamp is its **own identity's key prefix** —
-  write `path_hash = "auto"` (or leave the key out) and the daemon derives it
-  from the MeshCore identity, so your repeats show up attributed to your node
-  rather than being dropped by every client's dedup table. With no identity
-  yet, the run starts **dormant** — it hears and decodes, repeats nothing, and
-  the startup banner says so — and generating the identity is the write that
-  arms it. `same_slot` (also on by default) is what makes a one-radio repeater
-  possible at all: it forwards back out of the channel the frame arrived on,
-  bounded by that stamp plus dedup recorded the instant a frame is heard.
-
-Adverts and node-info broadcasts make the radio a named node, and **all of them
-default to off**. They go out on the cadence you set, with MeshCore's
-strictly-increasing-timestamp rule preserved across a restart.
+* **Meshtastic** rebroadcast timing follows firmware's `DeviceConfig` roles:
+  `client` transmits in the late window and cancels its queued relay when another
+  node already sent the packet; `router` goes early; `client_mute` hears and never
+  transmits. The startup banner prints each slot's modelled RX coverage (`window /
+  cycle`, frame size stated), because a dwell shorter than the frame it expects is
+  blind, and a longer one trades another slot's share for it.
+* **MeshCore** forwarding is on by default: `[mc_relay] enabled` is three-state,
+  and the key absent means on. The forwarding stamp is the node's own identity key
+  prefix; `path_hash = "auto"` (or leaving the key out) derives it from the MeshCore
+  identity, so repeats are attributed to your node rather than dropped by clients'
+  dedup tables. With no identity, the run starts dormant — it hears and decodes,
+  repeats nothing, and the banner says so — and generating an identity arms it.
+  `same_slot` (also on by default) makes a one-radio repeater possible: it forwards
+  back out of the channel the frame arrived on, bounded by the stamp and dedup
+  recorded when a frame is heard.
+* Adverts and node-info broadcasts make the radio a named node, and all default to
+  off. They go out on the cadence you set; MeshCore's strictly-increasing-timestamp
+  rule is preserved across restarts.
 
 ## More than one radio
 
-A `[[radios]]` table runs one scan loop per member plus a bridge task with
-explicit guards: `mc_shift` off by default, `mt_require_channel` on by default,
-no frame we originated shifted at all.
+A `[[radios]]` table runs one scan loop per member plus a bridge task with explicit
+guards: `mc_shift` off by default, `mt_require_channel` on by default, and no frame
+we originated is shifted.
 
 ```toml
 [[radios]]
@@ -517,103 +512,101 @@ name = "meshtastic"
 radio = "up"
 ```
 
-The normal deployment is one radio scanning multiple presets. **Two physical
-boards running the fabric together have never been tested on air** — policy and
-fabric are verified offline and by live smoke test with the second adapter
-absent. [`fabric.md`](docs/fabric.md) is the bridge policy.
+The normal deployment is one radio scanning multiple presets. Two physical boards
+running the fabric together have never been tested on air — policy and fabric are
+verified offline and by live smoke test with the second adapter absent.
+[`fabric.md`](docs/fabric.md) is the bridge policy.
 
 ## Telemetry out
 
-`[mqtt]` publishes `status` (retained, with a Last Will), `rx`, `tx` and
-`metrics`. Off unless enabled. The bus is **per protocol**: one table, two
-sessions, two topic trees, and Meshtastic's is firmware's `ServiceEnvelope`
-contract byte for byte, so a stock meshmonitor or gateway UI ingests it
-unchanged. Each protocol may name its own broker and credential. A clean stop
-publishes its own goodbye before it disconnects, so a stopped run reads as
-`reason: "clean"` and a killed one as `connection-lost`. [`mqtt.md`](docs/mqtt.md).
+`[mqtt]` publishes `status` (retained, with a Last Will), `rx`, `tx` and `metrics`;
+off unless enabled. The bus is per protocol — one table, two sessions, two topic
+trees — and Meshtastic's is firmware's `ServiceEnvelope` contract byte for byte, so
+a stock meshmonitor or gateway UI ingests it unchanged. Each protocol may name its
+own broker and credential. A clean stop publishes its own goodbye before
+disconnecting, so a stopped run reads `reason: "clean"` and a killed one
+`connection-lost`. [`mqtt.md`](docs/mqtt.md).
 
 ## The container image
 
-The commands above build the image locally, for your architecture. CI also
-publishes `ghcr.io/dblaber/rustrepeater` as a multi-arch manifest list — amd64,
-arm64 and riscv64 — under four tags: `master` (the rolling build of `main`,
-published within minutes of every push), `latest` (the newest **release**, moved
-only when a release is certified), `v<version>` (an immutable release) and
-`dev-<branch>` (a feature branch published on purpose, pushed as its own
-branch on GitLab).
-**On an SBC, pulling is the recommended path**: a native build on a
-2 GB-class Pi is slow enough to be painful, and CI publishes within minutes, so
-`docker pull ghcr.io/dblaber/rustrepeater:master` (resolving to the image for
-your architecture) is usually the faster and equally current one — or the same
-pull without `:master` for the last release. The container reference — the device grant, the SPI override, the seeds,
-how each architecture is built, and the GPL §6 duty a published image carries —
-is [`containerization.md`](docs/containerization.md).
+The commands above build the image locally for your architecture. CI publishes
+`ghcr.io/dblaber/rustrepeater` as a multi-arch manifest list — amd64, arm64 and
+riscv64 — under four tags: `master` (rolling build of `main`, within minutes of
+every push), `latest` (newest release, moved only on certification), `v<version>`
+(immutable release) and `dev-<branch>` (feature branch published on purpose, pushed
+as its own branch on GitLab). On an SBC, pulling is recommended: a native build on a
+2 GB-class Pi is slow, and CI publishes within minutes, so
+`docker pull ghcr.io/dblaber/rustrepeater:master` (resolving to your architecture)
+is usually faster and equally current — or the same pull without `:master` for the
+last release. [`containerization.md`](docs/containerization.md) covers the device
+grant, SPI override, seeds, architecture builds, and the GPL §6 duty a published
+image carries.
 
 ## Documentation
 
 | Read | For |
 |---|---|
-| [`configuration.md`](docs/configuration.md) | every table, the examples, what is derived and why |
-| [`daemon.md`](docs/daemon.md) | modes, stop semantics, the companion socket, capture and replay |
-| [`cli.md`](docs/cli.md) | every `rmesh` command, both presets, the deafness checklist |
-| [`hardware.md`](docs/hardware.md) | boards, permissions, choosing a radio, what a bad `probe` means |
-| [`web-api.md`](docs/web-api.md) | every endpoint, the websocket, the one credential, the survey grid |
+| [`configuration.md`](docs/configuration.md) | every table, examples, what is derived and why |
+| [`daemon.md`](docs/daemon.md) | modes, stop semantics, companion socket, capture and replay |
+| [`cli.md`](docs/cli.md) | every `rmesh` command, both presets, deafness checklist |
+| [`hardware.md`](docs/hardware.md) | boards, permissions, choosing a radio, failing probe |
+| [`web-api.md`](docs/web-api.md) | every endpoint, websocket, credential, survey grid |
 | [`mqtt.md`](docs/mqtt.md) | topics, retained status and Last Will, per-protocol brokers |
-| [`containerization.md`](docs/containerization.md) | device grants, the seeds, deploying to an SBC |
-| [`fabric.md`](docs/fabric.md) | two radios and the bridge guards |
+| [`containerization.md`](docs/containerization.md) | device grants, seeds, deploying to an SBC |
+| [`fabric.md`](docs/fabric.md) | two radios and bridge guards |
 | [`development.md`](docs/development.md) | source build, repository layout, tests, project status |
-| [`testing.md`](docs/testing.md) | what CI runs, the live graders, `rspike` |
+| [`testing.md`](docs/testing.md) | CI, live graders, `rspike` |
 | [`low-level-radio.md`](docs/low-level-radio.md) | CH341/SX1262 transport behaviour, measured here |
-| [`protocol-adherence.md`](docs/protocol-adherence.md) | our codecs audited against firmware, cited by line |
-| [`legal.md`](docs/legal.md) | who answers for the regulator's rules, and what the code does about them |
-| [`publishing.md`](docs/publishing.md) | how this repository is published and mirrored |
+| [`protocol-adherence.md`](docs/protocol-adherence.md) | codecs audited against firmware, cited by line |
+| [`legal.md`](docs/legal.md) | regulator rules and what the code does |
+| [`publishing.md`](docs/publishing.md) | publishing and mirroring |
 
 ## Related projects
 
-Everything this project read, re-implemented and cited — with each licence and
-the commit it was read at — is
+Everything this project read, re-implemented and cited — with each licence and the
+commit it was read at — is
 [`third-party-licenses.md`](docs/third-party-licenses.md).
 
 | Project | What |
 |---|---|
-| [`rustmesh`](https://gitlab.com/corruptedstack/rustmesh) | the permissive library and CLI repository: the `rustmesh-*` crates, `rmesh` and `rspike` |
-| [Meshtastic firmware](https://github.com/meshtastic/firmware) | the protocol this repeats: every relay decision, rebroadcast window and packet field is cited to its source, gap by gap, in [`protocol-adherence.md`](docs/protocol-adherence.md) |
-| [MeshCore](https://github.com/meshcore-dev/meshcore) | the second protocol: frame layout, the group-channel rule and the advert timestamp rule |
-| [openhop_repeater](https://github.com/openhop-dev/openhop_repeater) | a Python repeater for the same hardware and an independent implementation of both protocols; its driver is this project's byte-level ground truth (`tools/openhop-lab/`), and its checked-in 868 MHz radio settings are stale for a US bench |
-| [RadioLib](https://github.com/stag57/RadioLib) | the SX1262 opcode and register constants, cross-checked against the datasheet and verified on hardware |
-| YayRF (`yaymesh-firmware`) | Arduino/ESP32 firmware for these radios. Four of its reliability behaviours are ported here behind opt-in flags: adaptive CAD detection peak, a wake-slot idle cadence, false-hit accounting, flood retries with overhear route learning |
-| yaymesh and `meshmonitor` | a MeshCore + Meshtastic client and its companion gateway: the gateway-side decrypt and decode path this daemon's MQTT uplink was cross-validated against, and the ingestion point for [`mqtt.md`](docs/mqtt.md) |
-| Ramble | yaymesh's companion chat client; the source of the relay-byte ranking rule `GET /api/nodes` uses |
-| [MeshToad V3 — MtnMesh’s official product page](https://mtnme.sh/devices/MeshToad/) | the board this project is developed and tested on; in the US it is sold by [Muzi Works](https://muzi.works/products/nullhop-meshtoad-v3). The schematic is in `docs/meshtoad/`, and the pin map in [`hardware.md`](docs/hardware.md) |
+| [`rustmesh`](https://gitlab.com/corruptedstack/rustmesh) | permissive library and CLI repository: the `rustmesh-*` crates, `rmesh` and `rspike` |
+| [Meshtastic firmware](https://github.com/meshtastic/firmware) | protocol this repeats: relay decisions, rebroadcast windows and packet fields cited to its source, gap by gap, in [`protocol-adherence.md`](docs/protocol-adherence.md) |
+| [MeshCore](https://github.com/meshcore-dev/meshcore) | second protocol: frame layout, group-channel rule and advert timestamp rule |
+| [openhop_repeater](https://github.com/openhop-dev/openhop_repeater) | Python repeater for the same hardware and an independent implementation of both protocols; its driver is this project's byte-level ground truth (`tools/openhop-lab/`), and its checked-in 868 MHz settings are stale for a US bench |
+| [RadioLib](https://github.com/stag57/RadioLib) | SX1262 opcode and register constants, cross-checked against the datasheet and verified on hardware |
+| YayRF (`yaymesh-firmware`) | Arduino/ESP32 firmware for these radios; four reliability behaviours ported here behind opt-in flags: adaptive CAD detection peak, wake-slot idle cadence, false-hit accounting, flood retries with overhear route learning |
+| yaymesh and `meshmonitor` | MeshCore + Meshtastic client and companion gateway: gateway-side decrypt/decode path this daemon's MQTT uplink was cross-validated against, and ingestion point for [`mqtt.md`](docs/mqtt.md) |
+| Ramble | yaymesh's companion chat client; source of the relay-byte ranking rule `GET /api/nodes` uses |
+| [MeshToad V3](https://mtnme.sh/devices/MeshToad/) | board this project is developed and tested on; in the US sold by [Muzi Works](https://muzi.works/products/nullhop-meshtoad-v3). Schematic in `docs/meshtoad/`, pin map in [`hardware.md`](docs/hardware.md) |
 
-YayRF, yaymesh/meshmonitor and Ramble are read from checkouts whose upstreams are
+YayRF, yaymesh/meshmonitor and Ramble come from checkouts whose upstreams are
 private or unpublished, so they are named, not linked — the same rule
 [`third-party-licenses.md`](docs/third-party-licenses.md) states for them. The
-MeshToad links above are the maker’s product page and the US retailer, not the
-software project’s upstream.
+MeshToad links are the maker's page and US retailer, not software upstreams.
 
 ## Workspace
 
-This repository is the **application**: `crates/rr-daemon` — the `rustrepeater`
-binary (`run` / `monitor` / `survey` / `tx-test`, the companion socket, the web API
-and the embedded dashboard, the `[mqtt]` publisher) — plus the dashboard sources in
-`ui/` and the docs, examples and container files around them. It is
-GPL-3.0-or-later.
+This repository is the application: `crates/rr-daemon` — the `rustrepeater` binary
+(`run` / `monitor` / `survey` / `tx-test`, companion socket, web API, embedded
+dashboard, `[mqtt]` publisher) — plus `ui/` and the docs, examples and container
+files. It is GPL-3.0-or-later.
 
 ## Where this repository lives
 
-[https://gitlab.com/corruptedstack/rustrepeater](https://gitlab.com/corruptedstack/rustrepeater) is the **primary** — the URL `Cargo.toml`'s
-`repository` names and the one to file issues against.
-[https://github.com/dblaber/rustrepeater](https://github.com/dblaber/rustrepeater) is a read-only mirror kept for CI and for
-people who live on GitHub; a push to it is the primary's mirror job, never
-a place to commit. The library half it builds on is [https://gitlab.com/corruptedstack/rustmesh](https://gitlab.com/corruptedstack/rustmesh),
+[https://gitlab.com/corruptedstack/rustrepeater](https://gitlab.com/corruptedstack/rustrepeater)
+is the primary — the URL `Cargo.toml`'s `repository` names and the one to file
+issues against.
+[https://github.com/dblaber/rustrepeater](https://github.com/dblaber/rustrepeater)
+is a read-only mirror kept for CI and GitHub readers; a push to it is the primary's
+mirror job, never a place to commit. The library half it builds on is
+[https://gitlab.com/corruptedstack/rustmesh](https://gitlab.com/corruptedstack/rustmesh),
 pinned to its `main` branch.
 
-Everything else it is built from is a **dependency**, taken from the library
-repository: the eight `rustmesh-*` libraries declared in `Cargo.toml`'s
-`[workspace.dependencies]`, dual MIT OR Apache-2.0, plus the two tool binaries
-they build — installed rather than linked, because a dependency's binary is not
-otherwise put on disk (see *One spelling changes between the two repositories*).
+Everything else is a dependency from the library repository: the eight `rustmesh-*`
+libraries in `Cargo.toml`'s `[workspace.dependencies]` (dual MIT OR Apache-2.0),
+plus the two tool binaries — installed rather than linked, because a dependency's
+binary is not otherwise put on disk (see *One spelling changes between the two
+repositories*).
 
 | Crate | Role | Licence |
 |---|---|---|
@@ -621,7 +614,7 @@ otherwise put on disk (see *One spelling changes between the two repositories*).
 | `rustmesh-sx1262` | SX126x driver on a bus trait: bring-up ops, sync word, RX/TX entry, IRQ/buffer/status reads | MIT OR Apache-2.0 |
 | `rustmesh-airtime` | LoRa time-on-air and symbol-time math, the bandwidth table, per-slot duty budgets | MIT OR Apache-2.0 |
 | `rustmesh-radio` | board layer: `open_radio` (verified bring-up), `enter_rx`, `tx_frame`, backend choice + adapter selectors | MIT OR Apache-2.0 |
-| `rustmesh-spidev` | `LoraBus` backend on `/dev/spidevX.Y` + `/dev/gpiochipN` (SBC SPI hats) — hardware bring-up not yet verified here | MIT OR Apache-2.0 |
+| `rustmesh-spidev` | `LoraBus` backend on `/dev/spidevX.Y` + `/dev/gpiochipN` (SBC SPI hats) — first field bring-up on RAK6421 + RAK13302 (RX verified; TX uncalibrated) | MIT OR Apache-2.0 |
 | `rustmesh-sim` | lab-only `LoraBus` backend: simulated chips on a shared in-process medium, so multi-radio behaviour is testable with zero hardware | MIT OR Apache-2.0 |
 | `rustmesh-meshtastic` | Meshtastic 2.x air frames: header codec, channel crypto (AES-CTR), rebroadcast verdicts | MIT OR Apache-2.0 |
 | `rustmesh-meshcore` | MeshCore air frames: framing, dedup hash, AES-128-ECB group channels + MAC, advert parse, flood loop-guard | MIT OR Apache-2.0 |
@@ -629,22 +622,21 @@ otherwise put on disk (see *One spelling changes between the two repositories*).
 | `rustmesh-spike` | the `rspike` binary: hardware lab notebook, full bring-up probe + `--cad`/`--noise`/`--scan-probe`. **Installed, not linked** | MIT OR Apache-2.0 |
 | `rr-daemon` | **this repository**: the daemon, its API and its dashboard | GPL-3.0-or-later |
 
-The line is provenance, not tidiness. Relay and rebroadcast policy read out of GPL
-firmware lives here; the drivers and codecs were written against the datasheet, MIT
+The line is provenance, not tidiness: relay and rebroadcast policy read out of GPL
+firmware lives here; drivers and codecs were written against the datasheet, MIT
 MeshCore and this bench's own measurements.
 [`docs/third-party-licenses.md`](docs/third-party-licenses.md) states which numbers
-in the permissive crates were transcribed from a GPL project's generated headers, so
-you can judge that line rather than trust it.
+in the permissive crates came from a GPL project's generated headers, so you can
+judge that line rather than trust it.
 
 **One spelling changes between the two repositories.** The commands in this README
-and in `AGENTS.md` are written `cargo run -p rustmesh-cli …` / `-p rustmesh-spike …`, which is
-how the development workspace (every crate a member) runs them. In this tree those
-two packages are *dependencies*, so `cargo run -p` cannot reach them and neither can
-`cargo build -p`: a dependency's binary is only put on disk by `cargo install`,
-which wants the **package** named, because a `--git` source is searched whole and
-holds two packages with binaries. The install lines name the newest **release**;
-this tree's own dependency pin follows the library's `main` branch between
-releases and is re-pinned to the release tag when a release is cut —
+and `AGENTS.md` are written `cargo run -p rustmesh-cli …` / `-p rustmesh-spike …`,
+how the development workspace runs them. In this tree those packages are
+dependencies, so `cargo run -p` and `cargo build -p` cannot reach them; `cargo
+install` puts their binaries on disk and needs the package named, because a `--git`
+source holds two packages with binaries. The install lines name the newest release;
+this tree's dependency pin follows the library's `main` branch between releases and
+re-pins to the release tag when one is cut:
 
 ```sh
 cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.3.0 rustmesh-cli   --locked
@@ -653,27 +645,25 @@ rmesh devices
 rspike
 ```
 
-`rustmesh-cli` ships the `rmesh` binary and `rustmesh-spike` the `rspike` one; both
-work with no daemon and no config file, and both are documented by the library
-workspace's own README. The container image does the same thing through
-`tools/build-bins.sh`, because its healthcheck runs `rmesh ctl`.
+`rustmesh-cli` ships `rmesh` and `rustmesh-spike` ships `rspike`; both work with no
+daemon or config file and are documented by the library workspace's README. The
+container image does the same through `tools/build-bins.sh`, because its healthcheck
+runs `rmesh ctl`.
 
 ## Transmitting
 
 This drives a radio transmitter. Nothing here checks, caps or validates your
-frequency, power or duty cycle against anyone's rules — a slot on a frequency
-your regulator does not allow transmits exactly as configured, and so does a
-repeater forwarding other people's traffic on it. The example configs describe
-the **US** band plan and are starting points, not compliance. Knowing and
-following the rules where you operate is on you;
-[`legal.md`](docs/legal.md) is the full statement, including what the daemon
-does and does not do about duty cycle.
+frequency, power or duty cycle against anyone's rules — a slot on a frequency your
+regulator does not allow transmits exactly as configured, and so does a repeater
+forwarding other people's traffic on it. The example configs describe the **US**
+band plan and are starting points, not compliance. Following the rules where you
+operate is your responsibility; [`legal.md`](docs/legal.md) is the full statement,
+including what the daemon does and does not do about duty cycle.
 
-If you want to see everything the daemon does before it keys the transmitter,
-run it in `monitor` or `survey` mode: both receive without ever transmitting.
-On a board whose radio sits behind a switched front end (the RAK13302's
-SKY66122, for one), conducted power is not calibrated per board — check it
-before leaning on one as a relay, per
+To see everything the daemon does before it keys the transmitter, run it in
+`monitor` or `survey` mode: both receive without transmitting. On a board with a
+switched front end (the RAK13302's SKY66122, for one), conducted power is not
+calibrated per board — check it before leaning on one as a relay, per
 [`hardware.md`](docs/hardware.md#spi-boards).
 
 ## License
@@ -685,35 +675,31 @@ Two licences, and this tree holds only one of them:
 | **This repository** — the repeater daemon in `crates/rr-daemon` and the dashboard in `ui/` | **GPL-3.0-or-later** ([`LICENSE`](LICENSE)) |
 | **The libraries it builds on** — [https://gitlab.com/corruptedstack/rustmesh](https://gitlab.com/corruptedstack/rustmesh) at `main`: the CH341/SX1262/spidev transports, the radio bring-up layer, the simulated chip, the LoRa airtime math, both protocol codecs, and the `rmesh` and `rspike` binaries | **MIT OR Apache-2.0** ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)) |
 
-The line is drawn by provenance, not by tidiness. The relay and rebroadcast
-policy in the daemon — a frame's eligibility to be repeated, the device-role
-contention windows, the shipped modem-preset table, MeshCore's overhear link
-model — was read out of GPL-licensed firmware, so it lives in the GPL crate. The
-driver and codec layers were written against the SX1262 datasheet, MIT-licensed
-MeshCore, MIT RadioLib and openhop, and one bench's own measurements, so they are
-permissive and they live in their own repository. Take `rustmesh-radio` or
-`rustmesh-meshtastic` out of it on its own under either permissive term —
-Apache-2.0 carries the patent grant, which is the one worth having for
-chip-control code.
+The line is drawn by provenance, not tidiness: relay and rebroadcast policy in the
+daemon (frame eligibility, device-role contention windows, modem-preset table,
+MeshCore's overhear link model) was read out of GPL firmware, so it lives in the
+GPL crate. Driver and codec layers were written against the SX1262 datasheet, MIT
+MeshCore, MIT RadioLib and openhop, and one bench's measurements, so they are
+permissive and live in their own repository. Take `rustmesh-radio` or
+`rustmesh-meshtastic` on its own under either permissive term — Apache-2.0 carries
+the patent grant, worth having for chip-control code.
 
-[`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE) are carried
-here because this program conveys them: the built binary links those crates, and a
-recipient gets every licence text that applies to what they received, in whichever
-repository they got it from. `LICENSE` covers everything in *this* tree.
+[`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE) are carried here
+because the built binary links those crates, and a recipient gets every licence text
+that applies to what they received. `LICENSE` covers everything in this tree.
 
 This project was developed against Meshtastic firmware and YayRF (GPL), MeshCore
 (MIT), `meshmonitor_reference` (BSD-3), Ramble (CC0) and openhop (MIT), reading
-their source for behaviour rather than taking their code.
-[`docs/third-party-licenses.md`](docs/third-party-licenses.md) states exactly
-which numbers were read off a GPL project's generated headers and which crate
-each rule ended up in, so you can judge it rather than trust it. The libraries
-carry their own record in [`NOTICE.md`](https://gitlab.com/corruptedstack/rustmesh/-/blob/main/NOTICE.md)
-in that repository.
+their source for behaviour rather than taking code.
+[`docs/third-party-licenses.md`](docs/third-party-licenses.md) states which numbers
+came from a GPL project's generated headers and which crate each rule ended up in;
+the libraries carry their own record in
+[`NOTICE.md`](https://gitlab.com/corruptedstack/rustmesh/-/blob/main/NOTICE.md).
 
 That file is also the notice: each reference's licence, what came out of it, the
-licences of the crates and npm packages that end up in the binary, and **what
-redistributing this program obliges you to do** — which, for a GPL program,
-includes shipping its source. The daemon embeds the dashboard and links the
-permissive crates, so **the built program goes out under GPL-3.0-or-later**, and
-a published container image owes Corresponding Source like any other GPL
-conveyance: name the commit it was built from and keep that source reachable.
+licences of crates and npm packages in the binary, and what redistributing this
+program obliges you to do — for a GPL program, shipping its source. The daemon
+embeds the dashboard and links the permissive crates, so the built program goes out
+under GPL-3.0-or-later, and a published container image owes Corresponding Source
+like any GPL conveyance: name the commit it was built from and keep that source
+reachable.
