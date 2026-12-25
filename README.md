@@ -7,8 +7,7 @@
 One radio can act as a repeater on both Meshtastic and MeshCore, monitor packets
 and channels, and experimentally scan and discover other mesh presets, frequencies
 and spreading factors. Each protocol's channel keys, identity broadcasts and relay
-policy are handled independently. `monitor` and `survey` never key the transmitter;
-identity broadcasts stay off until you arm them.
+policy are handled independently. Transmitting and relaying are optional.
 
 `rustrepeater` is a Linux LoRa repeater. It drives an SX1262 radio over a CH341 USB
 bridge or a Linux SPI hat, scans a slot plan, and repeats traffic under stock
