@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, ChevronDown, ChevronUp } from "lucide-react";
-import { get, post, postMcPathSize, postRelayScan, ApiError, type ChannelRow, type IdentityEntity, type McAdvertiseView, type NodeInfoView, type PositionFileView, type ReloadAnswer, type Status } from "../api";
+import { get, post, postMcPathSize, postRadioLed, postRelayScan, ApiError, type ChannelRow, type IdentityEntity, type McAdvertiseView, type NodeInfoView, type PositionFileView, type ReloadAnswer, type Status } from "../api";
 import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
 import { useRoute } from "../router";
@@ -16,6 +16,10 @@ interface EffectivePlan {
   device: { name?: string; node_id?: string | null };
   radios: string[];
   fabric: boolean;
+  /** The primary radio's LED pulse, as `POST /api/config/radio` writes it:
+   * the width the file names, and whether the backend has an `RXEN` to
+   * dip. Absent on a daemon older than the field: the row stays hidden. */
+  radio?: { backend: string; rx_led_pulse_ms: number; rx_led_supported: boolean } | null;
   monitor_only: boolean;
   scan: string;
   /** The mechanisms `POST /api/config/relay` accepts, as the daemon serves
@@ -186,7 +190,11 @@ export function ConfigPage() {
    * to — same reason as `scanResult`: a confirmation drawn in the closed
    * Advanced disclosure is a confirmation nobody sees. */
   const [pathResult, setPathResult] = useState<WriteOutcomeProps | null>(null);
-  const [busy, setBusy] = useState<"validate" | "apply" | "scan" | "path" | null>(null);
+  /** The RX LED write's own box, next to the row it belongs to — same
+   * reason as `scanResult`: a confirmation drawn in the closed Advanced
+   * disclosure is a confirmation nobody sees. */
+  const [ledResult, setLedResult] = useState<WriteOutcomeProps | null>(null);
+  const [busy, setBusy] = useState<"validate" | "apply" | "scan" | "path" | "led" | null>(null);
   /** What the operator touches stays open; the set-once facts and the paste box
    * fold into one Advanced disclosure (operator ask, 2026-12-11). */
   const [open, setOpen] = useState<Record<string, boolean>>({ plan: true, web: true, slots: true, bus: true, trouble: true, advanced: false });
@@ -261,6 +269,27 @@ export function ConfigPage() {
       void refresh();
     } catch (e) {
       setPathResult({ kind: "err", title: "Refused", line: e instanceof ApiError ? e.message : (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** The RX LED pulse is one key, `[radio] rx_led_pulse_ms`: a dip of
+   * `RXEN` after each received packet, so the MeshToad's green LED
+   * blinks instead of staying lit for the whole RX dwell. Enable writes
+   * 40 ms — long enough to see, short against a frame's airtime — and
+   * disable writes 0. The daemon refuses a non-zero width on any
+   * backend but CH341, which is why the row is gated on the served
+   * `rx_led_supported` instead of offering a switch that would 400. */
+  const runLedWrite = async (ms: number) => {
+    setBusy("led");
+    setLedResult(null);
+    try {
+      const res = await postRadioLed({ rx_led_pulse_ms: ms });
+      setLedResult(writeOutcome(res, () => void refresh()));
+      void refresh();
+    } catch (e) {
+      setLedResult({ kind: "err", title: "Refused", line: e instanceof ApiError ? e.message : (e as Error).message });
     } finally {
       setBusy(null);
     }
@@ -532,6 +561,47 @@ export function ConfigPage() {
           mono
         />
         {scanResult ? <WriteOutcome {...scanResult} /> : null}
+        {eff.radio ? (
+          <Row
+            k="RX LED"
+            v={
+              <>
+                {eff.radio.rx_led_supported
+                  ? eff.radio.rx_led_pulse_ms > 0
+                    ? `blinks ${eff.radio.rx_led_pulse_ms} ms per packet`
+                    : "off — steady while in RX"
+                  : `not available on ${eff.radio.backend}`}
+                {" "}
+                {eff.radio.rx_led_supported ? (
+                  <span role="group" aria-label="RX LED pulse">
+                    <button
+                      type="button"
+                      className={`btn sm${eff.radio.rx_led_pulse_ms > 0 ? " on" : ""}`}
+                      aria-pressed={eff.radio.rx_led_pulse_ms > 0}
+                      disabled={busy === "led"}
+                      title="Dip RXEN after each received packet, so the green LED blinks once per packet"
+                      onClick={() => void runLedWrite(40)}
+                    >
+                      on
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn sm${eff.radio.rx_led_pulse_ms === 0 ? " on" : ""}`}
+                      aria-pressed={eff.radio.rx_led_pulse_ms === 0}
+                      disabled={busy === "led"}
+                      title="Leave the green LED as a plain in-RX lamp"
+                      onClick={() => void runLedWrite(0)}
+                    >
+                      off
+                    </button>
+                  </span>
+                ) : null}
+              </>
+            }
+            mono
+          />
+        ) : null}
+        {ledResult ? <WriteOutcome {...ledResult} /> : null}
         <Row
           k="Channels"
           v={

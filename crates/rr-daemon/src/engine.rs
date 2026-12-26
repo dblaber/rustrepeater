@@ -129,6 +129,28 @@ fn apply_slot(
     enter_rx(radio, rxen, timeout_ms).context("slot rx")
 }
 
+/// Blink the MeshToad's green LED once for a received packet: dip `RXEN`
+/// low for `ms`, then raise it again.
+///
+/// The board has no LED pin — LED1 is gated by `RXEN` through Q1
+/// (schematic p2), so the only way to blink it is to take the FEM out of
+/// RX briefly and put it back. That is safe only **after** the frame is
+/// latched: the caller is the `IRQ_RX_DONE` branch, where `read_buffer`
+/// has already taken the bytes out of the chip's SRAM. A dip before or
+/// during a frame would disconnect the antenna mid-packet, and a CAD
+/// *hit* is not a frame (false alarms run 5–25% of visits), so nothing
+/// else calls this. Best-effort by design: a failed write must never
+/// cost the frame being handled, and the re-arm that follows (`enter_rx`
+/// in dwell mode, `apply_slot` after a CAD visit) raises `RXEN` again
+/// even if the restore here did not land. CH341 only — the gate is
+/// [`crate::config::Radio::rx_led_pulse`], which answers `None` for every
+/// other backend.
+fn pulse_rx_led(radio: &mut rustmesh_radio::Radio, rxen: u8, ms: u64) {
+    let _ = radio.bus().gpio_write(rxen, false);
+    std::thread::sleep(Duration::from_millis(ms));
+    let _ = radio.bus().gpio_write(rxen, true);
+}
+
 /// What one CAD visit answered — or that it answered nothing in time.
 ///
 /// The three outcomes stay apart because they mean different things (yayrf
@@ -3941,6 +3963,15 @@ pub fn relay_run_view(
             if len > 0 {
                 match radio.read_buffer(offset, len as usize) {
                     Ok(frame) => {
+                        // The frame is out of the chip's SRAM, so the LED
+                        // dip is safe now — and only now: a CAD hit, a
+                        // header error or a frame still on the air must
+                        // never take the FEM out of RX. CH341-only, and
+                        // `0` in the file means the LED stays a state
+                        // lamp (see `pulse_rx_led`).
+                        if let Some(ms) = cfg.radio.rx_led_pulse() {
+                            pulse_rx_led(&mut radio, rxen_pin, ms);
+                        }
                         run.stats.rx += 1;
                         run.counts[idx].rx += 1;
                         run.counts[idx].signal.note(rssi, snr4);
@@ -9239,6 +9270,43 @@ mod tests {
     fn a_stop_not_asked_for_is_never_requested() {
         let stop = Stop::default();
         assert!(!stop.requested(), "Stop::default() runs forever");
+    }
+
+    /// The RX LED pulse dips `RXEN` and raises it again — the whole
+    /// feature is that second write, because a dip that never restores
+    /// leaves the FEM out of RX and the run deaf. Graded against a
+    /// simulated board's bus: the pin is high before and after, and the
+    /// helper is what moved it. (The CH341-only gate is `validate`'s
+    /// and `Radio::rx_led_pulse`'s, both tested in `config.rs`.)
+    #[test]
+    fn a_rx_led_pulse_leaves_rxen_high() {
+        let cfg: Config = toml::from_str(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "rr-led-pulse"
+node = 0
+
+[slot]
+name = "s"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+"#,
+        )
+        .expect("parses");
+        let mut radio = open_radio(&cfg.radio_spec()).expect("sim radio opens");
+        let rxen = cfg.radio.pins.rxen;
+        radio.bus().gpio_write(rxen, true).expect("raise RXEN");
+        assert!(radio.bus().gpio_read(rxen).expect("read RXEN"));
+        pulse_rx_led(&mut radio, rxen, 1);
+        assert!(
+            radio.bus().gpio_read(rxen).expect("read RXEN after pulse"),
+            "the pulse must restore RXEN high, or the FEM stays out of RX"
+        );
     }
 
     /// The one-radio bench has no second receiver, so this is how it learns that

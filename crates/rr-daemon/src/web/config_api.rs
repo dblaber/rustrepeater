@@ -639,6 +639,15 @@ pub fn summary(cfg: &Config) -> Value {
         "device": {"name": cfg.device.name, "node_id": cfg.node_id().map(|id| format!("{id:08X}"))},
         "radios": cfg.radios().iter().map(|r| r.name.clone()).collect::<Vec<_>>(),
         "fabric": cfg.is_fabric(),
+        // The primary radio's LED pulse: the width the file names, and
+        // whether the backend has an RXEN to dip. `rx_led_supported` is
+        // the toggle's gate — a page that offered the switch on a sim
+        // run would write a key `validate` refuses at the next restart.
+        "radio": {
+            "backend": cfg.radio.backend,
+            "rx_led_pulse_ms": cfg.radio.rx_led_pulse_ms,
+            "rx_led_supported": cfg.radio.backend == "ch341",
+        },
         "scan": cfg.relay.scan,
         // The mechanisms this route accepts, so the page lists what the daemon
         // takes instead of keeping its own copy of two strings.

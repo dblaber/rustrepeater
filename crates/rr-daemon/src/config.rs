@@ -2441,6 +2441,28 @@ pub struct Radio {
     /// RadioLib writes the true SF and is heard fine.
     #[serde(default)]
     pub sf_bias: i8,
+    /// CH341 only: dip `RXEN` low for this many milliseconds after each
+    /// RX-Done, so the MeshToad's green LED — gated by `RXEN` through Q1
+    /// (schematic p2), with no LED pin of its own — blinks once per
+    /// received packet. `0` (the default) leaves the LED as the plain
+    /// "in RX" lamp. Refused by [`Config::validate`] on any other backend:
+    /// `spidev` hats have no `RXEN` to dip, and `sim` has no LED at all.
+    #[serde(default)]
+    pub rx_led_pulse_ms: u64,
+}
+
+impl Radio {
+    /// The pulse width this radio actually blinks, or `None` when the LED
+    /// stays a state lamp: off, or a backend that has no `RXEN` to dip.
+    /// The engine asks this rather than re-deriving the gate, so the
+    /// "CH341 only" rule has one spelling.
+    pub fn rx_led_pulse(&self) -> Option<u64> {
+        if self.backend == "ch341" && self.rx_led_pulse_ms > 0 {
+            Some(self.rx_led_pulse_ms)
+        } else {
+            None
+        }
+    }
 }
 
 /// Which CH341 adapter to claim. With one radio on the host all fields may
@@ -2598,6 +2620,8 @@ pub struct RadioDef {
     pub pins: Pins,
     pub tx_power_dbm: u8,
     pub sf_bias: i8,
+    /// See [`Radio::rx_led_pulse_ms`].
+    pub rx_led_pulse_ms: u64,
 }
 
 impl Default for RadioDef {
@@ -2611,6 +2635,7 @@ impl Default for RadioDef {
             pins: Pins::default(),
             tx_power_dbm: default_power(),
             sf_bias: 0,
+            rx_led_pulse_ms: 0,
         }
     }
 }
@@ -2627,6 +2652,7 @@ impl RadioDef {
             pins: self.pins.clone(),
             tx_power_dbm: self.tx_power_dbm,
             sf_bias: self.sf_bias,
+            rx_led_pulse_ms: self.rx_led_pulse_ms,
         }
     }
 }
@@ -3945,6 +3971,7 @@ impl Config {
             pins: self.radio.pins.clone(),
             tx_power_dbm: self.radio.tx_power_dbm,
             sf_bias: self.radio.sf_bias,
+            rx_led_pulse_ms: self.radio.rx_led_pulse_ms,
         };
         std::iter::once(primary)
             .chain(self.radios.iter().cloned())
@@ -4454,6 +4481,35 @@ impl Config {
                      pinout (cs and rxen stay optional; omit cs to use the \
                      spidev node's own hardware CS)",
                     missing.join(", ")
+                );
+            }
+        }
+        // The RX LED pulse dips the MeshToad's RXEN, which only the CH341
+        // backend drives: a spidev hat has no such pin and a simulated
+        // board has no LED, so arming the pulse there would be a knob
+        // that does nothing while the page says it blinks. Refused, not
+        // silently ignored — the same shape as a sync word that cannot
+        // receive its own airframe. Every radio in the fabric is checked,
+        // not just the primary.
+        for r in self.radios() {
+            if r.rx_led_pulse_ms > 0 {
+                anyhow::ensure!(
+                    r.backend == "ch341",
+                    "[radio] rx_led_pulse_ms = {} on radio {:?} (backend {:?}): \
+                     the RX LED pulse dips RXEN, which only the CH341 \
+                     (MeshToad) backend drives — set rx_led_pulse_ms = 0 or \
+                     backend = \"ch341\"",
+                    r.rx_led_pulse_ms,
+                    r.name,
+                    r.backend
+                );
+                anyhow::ensure!(
+                    r.rx_led_pulse_ms <= 1000,
+                    "[radio] rx_led_pulse_ms = {} on radio {:?} is longer than \
+                     a second: a dip that long disconnects the FEM for a \
+                     whole frame, which is a blind window, not a pulse",
+                    r.rx_led_pulse_ms,
+                    r.name
                 );
             }
         }
@@ -6484,6 +6540,55 @@ cr = 5
             }
             ref other => panic!("{other:?}"),
         }
+    }
+
+    /// The RX LED pulse is a CH341-only knob: the green LED is gated by
+    /// `RXEN`, which only the MeshToad backend drives. Arming it on any
+    /// other backend would be a switch that does nothing while the page
+    /// says the LED blinks, so it is refused, not ignored.
+    #[test]
+    fn the_rx_led_pulse_is_ch341_only_and_bounded() {
+        let base = r#"
+[radio]
+backend = "ch341"
+
+[slot]
+name = "s"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+"#;
+        // Absent: the default is off, and the predicate says so.
+        let cfg: Config = toml::from_str(base).expect("parses");
+        cfg.validate().expect("validates");
+        assert_eq!(cfg.radio.rx_led_pulse_ms, 0);
+        assert_eq!(cfg.radio.rx_led_pulse(), None);
+
+        let on = base.replace(
+            "backend = \"ch341\"",
+            "backend = \"ch341\"\nrx_led_pulse_ms = 40",
+        );
+        let cfg: Config = toml::from_str(&on).expect("parses");
+        cfg.validate().expect("validates");
+        assert_eq!(cfg.radio.rx_led_pulse(), Some(40));
+
+        // A sim run has no LED to blink.
+        let sim = on.replace("backend = \"ch341\"", "backend = \"sim\"");
+        let cfg: Config = toml::from_str(&sim).expect("parses");
+        let err = cfg.validate().expect_err("sim must refuse the pulse");
+        assert!(format!("{err:#}").contains("CH341"), "{err:#}");
+        assert_eq!(cfg.radio.rx_led_pulse(), None);
+
+        // A dip past a second is a blind window, not a pulse.
+        let long = base.replace(
+            "backend = \"ch341\"",
+            "backend = \"ch341\"\nrx_led_pulse_ms = 5000",
+        );
+        let cfg: Config = toml::from_str(&long).expect("parses");
+        let err = cfg.validate().expect_err("a 5 s dip must be refused");
+        assert!(format!("{err:#}").contains("blind window"), "{err:#}");
     }
 
     #[test]

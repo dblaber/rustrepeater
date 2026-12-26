@@ -10,6 +10,8 @@ backend = "ch341"
 sf_bias = 0
 # usb = { vid = 0x1a86, pid = 0x5512, bus = 3, address = 8 }  # auto-detect if omitted
 # pins default to the MeshToad V3 map: cs=0 reset=2 busy=4 irq=6 rxen=1
+# rx_led_pulse_ms = 40   # CH341 only: blink the green LED once per received
+#                        # packet (dip RXEN after RX-Done); 0 = steady in-RX lamp
 
 [slot]
 name = "longfast"

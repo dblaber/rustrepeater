@@ -1988,6 +1988,48 @@ export async function postMcPathSize(
   return unwrap(parsed) as McPathSizeWriteResult;
 }
 
+/** The body of `POST /api/config/radio`: the MeshToad RX LED pulse width.
+ * The rest of `[radio]` is a file edit this route deliberately does not
+ * make. `0` turns the blink off; the pulse exists only on the CH341
+ * backend, and the daemon refuses it anywhere else. */
+export interface RadioLedWrite {
+  rx_led_pulse_ms: number;
+}
+
+/** What `POST /api/config/radio` did. */
+export interface RadioLedWriteResult extends ReloadAnswer {
+  /** The width the file now carries. */
+  rx_led_pulse_ms: number;
+  written: string | null;
+  backup: string | null;
+  changed: boolean;
+  restart_required: boolean;
+  matches_running: boolean | null;
+  /** The `[radio]` table as the file holds it after the write. */
+  radio?: {
+    backend: string;
+    rx_led_pulse_ms: number;
+    rx_led_supported: boolean;
+  };
+  warnings?: string[];
+  note?: string;
+  new_toml?: string;
+  diff?: string;
+}
+
+/** `POST /api/config/radio` — blink the green LED once per received
+ * packet, or turn the blink off. Answers `restart_required`; the running
+ * loop arms it on its next start. */
+export async function postRadioLed(
+  body: RadioLedWrite,
+): Promise<RadioLedWriteResult> {
+  const parsed = await raw("/api/config/radio", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return unwrap(parsed) as RadioLedWriteResult;
+}
+
 /* ------------------------------------------------------------------ noise --- */
 
 /**
