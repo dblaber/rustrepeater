@@ -64,11 +64,15 @@ and CAD publish it after each frequency with `partial: true` and
 `expected_bins`; unmeasured frequencies stay absent rather than becoming zero.
 Partial snapshots have `seq = 0` and do not enter the completed-sweep ring or
 advance its cursor. The websocket sends them as `{"kind":"partial","event":…}`.
-The waterfall appends timestamped partial snapshots with a stable frequency
-axis, so it scrolls while a long sweep is running; the completed sweep is then
-appended as another row. Partial rows never enter the daemon's completed history
-or advance its cursor. Zero-valued experimental bins are drawn as baseline ticks,
-and the histogram labels bins 0, 8, 16, 24 and 32.
+The waterfall uses a fixed 32-row viewport with the newest snapshot at the
+bottom, so new rows move older history upward. RSSI/CAD partial snapshots have a
+stable frequency axis and appear as timestamped rows while a sweep is running;
+the completed sweep is then appended as another row. Partial rows never enter
+the daemon's completed history or advance its cursor. Experimental scans also
+have a waterfall for the selected center: its axis is power bins 0–32, not
+frequency, and colour shows sample counts. Zero counts are baseline ticks;
+missing values stay missing. The histogram and power-bin waterfall label bins
+0, 8, 16, 24 and 32.
 
 ## HTTP and websocket
 

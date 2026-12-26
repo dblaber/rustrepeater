@@ -7,7 +7,22 @@ import "../styles/spectrum.css";
 const W = 720;
 const TRACE_H = 220;
 const WATERFALL_ROWS = 32;
+const WATERFALL_HEIGHT = 180;
+const WATERFALL_ROW_HEIGHT = WATERFALL_HEIGHT / WATERFALL_ROWS;
+const POWER_BIN_COUNT = 33;
 const EXPERIMENTAL_NOTE = "Experimental volatile patch; power histogram, not calibrated dBm";
+
+/** Oldest to newest, with the newest snapshot at the bottom of a fixed viewport. */
+function recentWaterfallRows(sweeps: SpectrumSweep[]): SpectrumSweep[] {
+  return [...sweeps]
+    .sort((a, b) => a.ts_ms - b.ts_ms || a.sweep_id - b.sweep_id || a.seq - b.seq)
+    .slice(-WATERFALL_ROWS);
+}
+
+/** Fixed-height rows are bottom-aligned, so each arrival moves history upward. */
+function waterfallRowGeometry(row: number, count: number): [number, number] {
+  return [(WATERFALL_ROWS - count + row) * WATERFALL_ROW_HEIGHT, WATERFALL_ROW_HEIGHT - 0.25];
+}
 
 function dbm(v: number | null | undefined): string {
   return v === null || v === undefined ? "—" : `${v} dBm`;
@@ -160,14 +175,11 @@ function Trace({
 }
 
 function Waterfall({ sweeps, plan }: { sweeps: SpectrumSweep[]; plan?: SpectrumConf }) {
-  const rows = [...sweeps]
-    .sort((a, b) => a.ts_ms - b.ts_ms || a.sweep_id - b.sweep_id || a.seq - b.seq)
-    .slice(-WATERFALL_ROWS)
-    .reverse();
+  const rows = recentWaterfallRows(sweeps);
   const all = rows.flatMap((s) => validLevels(s.bins));
   const floor = all.length ? Math.min(...all) : -110;
   const ceiling = all.length ? Math.max(...all, floor + 20) : -70;
-  const height = 180;
+  const height = WATERFALL_HEIGHT;
   const frequencies = rows.flatMap((sweep) => sweep.bins.map((bin) => bin.freq_hz));
   const planned = plannedRange(plan);
   const hasPlan = plan !== undefined
@@ -187,8 +199,9 @@ function Waterfall({ sweeps, plan }: { sweeps: SpectrumSweep[]; plan?: SpectrumC
         role="img"
         aria-label={`Frequency by time waterfall${hasPartial ? "; includes a live partial sweep" : ""}`}
       >
-        <title>Newest sweep at the top; colour shows RSSI relative to the measured range; partial rows update live</title>
+        <title>Newest sweep at the bottom; colour shows RSSI relative to the measured range; new rows scroll history upward</title>
         {rows.map((sweep, row) => {
+          const [y, cellHeight] = waterfallRowGeometry(row, rows.length);
           const step = Math.max(1, sweep.step_hz || (span > 0 ? span / 120 : 1));
           const pitch = span === 0 ? W : Math.min(W, Math.max(1, (step / span) * W));
           const width = span === 0 ? W : Math.max(0.5, pitch - 0.25);
@@ -208,14 +221,16 @@ function Waterfall({ sweeps, plan }: { sweeps: SpectrumSweep[]; plan?: SpectrumC
               <rect
                 key={`${sweep.sweep_id}-${sweep.method}-${sweep.ts_ms}-${sweep.bins.length}-${b.freq_hz}`}
                 x={x(b.freq_hz).toFixed(2)}
-                y={(row * (height / Math.max(1, rows.length))).toFixed(2)}
+                y={y.toFixed(2)}
                 width={width.toFixed(2)}
-                height={(height / Math.max(1, rows.length) - 0.25).toFixed(2)}
+                height={cellHeight.toFixed(2)}
                 className={tone}
                 fillOpacity={opacity}
                 data-partial={sweep.partial ? "true" : undefined}
                 data-sweep={sweep.sweep_id}
                 data-snapshot={sweep.ts_ms}
+                data-waterfall="rssi"
+                data-row={row}
               >
                 <title>{`${sweep.partial ? "partial · " : ""}${timeOf(sweep)} · ${freqMHz(b.freq_hz)} MHz · ${dbm(value)}${b.detected === true ? " · CAD detected" : ""}`}</title>
               </rect>
@@ -225,8 +240,71 @@ function Waterfall({ sweeps, plan }: { sweeps: SpectrumSweep[]; plan?: SpectrumC
       </svg>
       <div className="spectrum-x" aria-hidden="true">
         <span>{freqMHz(lo)} MHz</span>
-        <span>{hasPartial ? "partial row live · newest at top" : "newest at top · older below"}</span>
+        <span>{hasPartial ? "partial row live · newest at bottom" : "newest at bottom · scrolls upward"}</span>
         <span>{freqMHz(hi)} MHz</span>
+      </div>
+    </div>
+  );
+}
+
+function PowerWaterfall({ sweeps, center }: { sweeps: SpectrumSweep[]; center: number | null }) {
+  const rows = recentWaterfallRows(sweeps);
+  const allValues = rows.flatMap((sweep) => sweep.power_bins ?? []);
+  const max = Math.max(1, ...allValues);
+  const hasPartial = rows.some((sweep) => sweep.partial);
+  const pitch = W / POWER_BIN_COUNT;
+  const centerLabel = center === null ? "" : ` at ${freqMHz(center)} MHz`;
+  return (
+    <div
+      className="spectrum-waterfall spectrum-power-waterfall"
+      role="img"
+      aria-label={`Experimental power-bin waterfall${centerLabel}; counts over time, not frequency or dBm`}
+    >
+      <svg viewBox={`0 0 ${W} ${WATERFALL_HEIGHT}`} preserveAspectRatio="none">
+        <title>Newest sweep at the bottom; colour shows power-bin sample counts; zero bins are baseline ticks; missing bins are not measured</title>
+        {rows.map((sweep, row) => {
+          const [rowY, rowHeight] = waterfallRowGeometry(row, rows.length);
+          const values = sweep.power_bins ?? [];
+          return Array.from({ length: POWER_BIN_COUNT }, (_, bin) => {
+            const value = values[bin];
+            const numericValue = typeof value === "number" ? value : null;
+            const zero = numericValue === 0;
+            const opacity = numericValue === null
+              ? 0.16
+              : zero ? 1 : Math.max(0.08, Math.min(0.95, numericValue / max));
+            const tone = numericValue === null
+              ? "spectrum-missing"
+              : zero ? "spectrum-power-zero" : "spectrum-water-power";
+            const rectY = zero ? rowY + rowHeight - 1 : rowY;
+            const rectHeight = zero ? 1 : rowHeight;
+            return (
+              <rect
+                key={`${sweep.sweep_id}-${sweep.method}-${sweep.ts_ms}-${bin}`}
+                x={(bin * pitch).toFixed(2)}
+                y={rectY.toFixed(2)}
+                width={Math.max(0.5, pitch - 0.25).toFixed(2)}
+                height={rectHeight.toFixed(2)}
+                className={tone}
+                fillOpacity={opacity}
+                data-partial={sweep.partial ? "true" : undefined}
+                data-sweep={sweep.sweep_id}
+                data-snapshot={sweep.ts_ms}
+                data-waterfall="power"
+                data-row={row}
+                data-bin={bin}
+                data-value={numericValue ?? undefined}
+              >
+                <title>{`${sweep.partial ? "partial · " : ""}${timeOf(sweep)} · bin ${bin}: ${numericValue === null ? "not measured" : `${numericValue} samples`}`}</title>
+              </rect>
+            );
+          });
+        })}
+      </svg>
+      <div className="spectrum-power-caption">
+        {centerLabel ? `${centerLabel} · ` : ""}power-bin counts over time · {hasPartial ? "partial row live · newest at bottom" : "newest at bottom · scrolls upward"}
+      </div>
+      <div className="spectrum-x spectrum-power-axis" aria-hidden="true">
+        <span>bin 0</span><span>bin 8</span><span>bin 16</span><span>bin 24</span><span>bin 32</span>
       </div>
     </div>
   );
@@ -237,7 +315,7 @@ function PowerHistogram({ sweep }: { sweep: SpectrumSweep }) {
   const max = Math.max(1, ...values);
   const center = sweep.center_freq_hz === null ? "" : ` at ${freqMHz(sweep.center_freq_hz)} MHz`;
   return (
-    <div className="spectrum-power" role="img" aria-label={`Experimental 33-bin power histogram${center}`}>
+    <div className="spectrum-power" role="img" aria-label={`Experimental ${POWER_BIN_COUNT}-bin power histogram${center}`}>
       <svg viewBox="0 0 660 180" preserveAspectRatio="none">
         <title>{`Power-bin counts${center}, not frequency and not calibrated dBm`}</title>
         {values.map((v, i) => {
@@ -258,7 +336,7 @@ function PowerHistogram({ sweep }: { sweep: SpectrumSweep }) {
           );
         })}
       </svg>
-      <div className="spectrum-power-caption">{center ? `${center} · ` : ""}33 power bins · counts, not dBm</div>
+      <div className="spectrum-power-caption">{center ? `${center} · ` : ""}{POWER_BIN_COUNT} power bins · counts, not dBm</div>
       <div className="spectrum-x spectrum-power-axis" aria-hidden="true">
         <span>bin 0</span><span>bin 8</span><span>bin 16</span><span>bin 24</span><span>bin 32</span>
       </div>
@@ -282,10 +360,6 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
     () => (view?.sweeps ?? []).filter((s) => s.method === method && !s.partial),
     [view?.sweeps, method],
   );
-  const waterfallSweeps = useMemo(
-    () => [...sweeps, ...partialSweeps.filter((partial) => partial.method === method)],
-    [sweeps, partialSweeps, method],
-  );
   const centers = useMemo(
     () => Array.from(new Set(sweeps.map((s) => s.center_freq_hz).filter((f): f is number => f !== null)))
       .sort((a, b) => a - b),
@@ -293,7 +367,13 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
   );
   const activeCenter = center !== null && centers.includes(center)
     ? center
-    : centers[centers.length - 1] ?? null;
+    // Keep the default stable so repeated scans accumulate one center's waterfall.
+    : centers[0] ?? null;
+  const waterfallSweeps = useMemo(() => {
+    const rows = [...sweeps, ...partialSweeps.filter((partial) => partial.method === method)];
+    if (method !== "spectral-scan" || activeCenter === null) return rows;
+    return rows.filter((sweep) => sweep.center_freq_hz === activeCenter);
+  }, [sweeps, partialSweeps, method, activeCenter]);
   const current = view?.current?.method === method ? view.current : undefined;
   const latest = method === "spectral-scan"
     ? sweeps.filter((s) => s.center_freq_hz === activeCenter).at(-1)
@@ -382,20 +462,25 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
         </span>
       </div>
       {method === "spectral-scan" ? (
-        <div className="spectrum-experimental-actions">
-          <button
-            type="button"
-            className="btn sm primary"
-            disabled={pending !== null || status === "offline" || experimentalRunning}
-            onClick={() => void api.tryExperimental()}
-          >
-            {pending === "experimental"
-              ? "Starting experimental…"
-              : experimentalRunning
-                ? "Experimental scan running"
-                : "Start experimental scan"}
-          </button>
-        </div>
+        <>
+          <div className="spectrum-experimental-actions">
+            <button
+              type="button"
+              className="btn sm primary"
+              disabled={pending !== null || status === "offline" || experimentalRunning}
+              onClick={() => void api.tryExperimental()}
+            >
+              {pending === "experimental"
+                ? "Starting experimental…"
+                : experimentalRunning
+                  ? "Experimental scan running"
+                  : "Start experimental scan"}
+            </button>
+          </div>
+          <p className="spectrum-experimental-note">
+            Research-only RX sweep; power-bin counts, not frequency or dBm.
+          </p>
+        </>
       ) : null}
       {error ? <div className="notice spectrum-error" role="status">{error}</div> : null}
       <div className="spectrum-stats">
@@ -416,7 +501,11 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
           {!latest && view ? <div className="chart-empty">No completed {methodName(method).toLowerCase()} yet. Start the analyzer or wait for the current run.</div> : null}
         </>
       )}
-      {method !== "spectral-scan" && waterfallSweeps.length > 0 ? <Waterfall sweeps={waterfallSweeps} plan={view?.plan} /> : null}
+      {method === "spectral-scan"
+        ? waterfallSweeps.some((sweep) => (sweep.power_bins?.length ?? 0) > 0)
+          ? <PowerWaterfall sweeps={waterfallSweeps} center={activeCenter} />
+          : null
+        : waterfallSweeps.length > 0 ? <Waterfall sweeps={waterfallSweeps} plan={view?.plan} /> : null}
       <div className="spectrum-foot">
         <span>{view?.note}</span>
         {methodMismatch ? <span className="spectrum-warning">{mismatchNote}</span> : null}
