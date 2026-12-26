@@ -64,9 +64,11 @@ and CAD publish it after each frequency with `partial: true` and
 `expected_bins`; unmeasured frequencies stay absent rather than becoming zero.
 Partial snapshots have `seq = 0` and do not enter the completed-sweep ring or
 advance its cursor. The websocket sends them as `{"kind":"partial","event":…}`.
-The waterfall includes those rows and updates them in place with a stable
-frequency axis; a completed sweep replaces its partial row. Partial rows never
-enter the daemon's completed history or advance its cursor.
+The waterfall appends timestamped partial snapshots with a stable frequency
+axis, so it scrolls while a long sweep is running; the completed sweep is then
+appended as another row. Partial rows never enter the daemon's completed history
+or advance its cursor. Zero-valued experimental bins are drawn as baseline ticks,
+and the histogram labels bins 0, 8, 16, 24 and 32.
 
 ## HTTP and websocket
 
@@ -90,11 +92,12 @@ reports a timeout rather than leaving the control disabled forever.
 ## Experimental patched spectral scan
 
 `method = "spectral-scan"` is an explicit research opt-in, never the default.
-The dashboard's **Experimental scan** button selects a result view. Use **Try
-experimental scan** for a confirmed, one-run override: the daemon starts
-`spectrum --method spectral-scan` without changing the saved config. To make the
-method permanent, set `method = "spectral-scan"` in `[spectrum]` and restart the
-analyzer. A config with no `[spectrum]` table uses the default `method = "rssi"`.
+The dashboard's **Experimental scan** tab selects a result view and shows its
+**Start experimental scan** button. That button starts a one-run override: the
+daemon starts `spectrum --method spectral-scan` without changing the saved
+config. To make the method permanent, set `method = "spectral-scan"` in
+`[spectrum]` and restart the analyzer. A config with no `[spectrum]` table uses
+the default `method = "rssi"`.
 
 It uploads RadioLib/Semtech's volatile 386-word patch and returns **33 power-bin
 counts**. Those values are not frequency bins, not an IQ/FFT spectrum and not

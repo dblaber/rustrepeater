@@ -42,27 +42,17 @@ function mergeSweeps(
 
 const PARTIAL_WATERFALL_CAP = 32;
 
-function upsertPartial(
+function appendPartial(
   rows: SpectrumSweep[],
   row: SpectrumSweep,
 ): SpectrumSweep[] {
+  const key = (sweep: SpectrumSweep) =>
+    `${sweep.sweep_id}:${sweep.method}:${sweep.ts_ms}:${sweep.bins.length}`;
+  const identity = key(row);
   return [
-    ...rows.filter((sweep) =>
-      sweep.sweep_id !== row.sweep_id || sweep.method !== row.method
-    ),
+    ...rows.filter((sweep) => key(sweep) !== identity),
     row,
   ].slice(-PARTIAL_WATERFALL_CAP);
-}
-
-function removeCompletedPartials(
-  rows: SpectrumSweep[],
-  completed: SpectrumSweep[],
-): SpectrumSweep[] {
-  return rows.filter((row) => !completed.some((sweep) =>
-    !sweep.partial
-    && sweep.sweep_id === row.sweep_id
-    && sweep.method === row.method
-  ));
 }
 
 function blankSpectrumView(capacity: number, instance: number): SpectrumView {
@@ -199,9 +189,9 @@ export function useSpectrum(): SpectrumApi {
       if (instanceRef.current !== null && page.instance < instanceRef.current) return;
       noteInstance(page.instance);
       const previous = viewRef.current;
-      const retainedPartials = removeCompletedPartials(partialRef.current, page.sweeps);
+      const retainedPartials = partialRef.current;
       publishPartials(page.current?.partial
-        ? upsertPartial(retainedPartials, page.current)
+        ? appendPartial(retainedPartials, page.current)
         : retainedPartials);
       const next: SpectrumView = {
         ...page,
@@ -243,10 +233,6 @@ export function useSpectrum(): SpectrumApi {
       const capacity = previous?.capacity ?? 256;
       const fresh = rows.filter((row) => !row.partial && row.seq > cursorRef.current);
       if (fresh.length === 0) return;
-      const remainingPartials = removeCompletedPartials(partialRef.current, fresh);
-      if (remainingPartials.length !== partialRef.current.length) {
-        publishPartials(remainingPartials);
-      }
       cursorRef.current = Math.max(cursorRef.current, ...fresh.map((row) => row.seq));
       const current = previous?.current && fresh.some((row) =>
         row.sweep_id === previous.current?.sweep_id && row.method === previous.current?.method
@@ -268,7 +254,7 @@ export function useSpectrum(): SpectrumApi {
       const current = previous?.current;
       if (current && current.sweep_id === row.sweep_id && current.method === row.method
         && current.ts_ms > row.ts_ms) return;
-      publishPartials(upsertPartial(partialRef.current, row));
+      publishPartials(appendPartial(partialRef.current, row));
       const next: SpectrumView = {
         ...(previous ?? blankSpectrumView(viewRef.current?.capacity ?? 256, instanceRef.current ?? 0)),
         current: row,
@@ -306,7 +292,7 @@ export function useSpectrum(): SpectrumApi {
               ? previous?.current
               : frame.current as SpectrumSweep | null;
             if (helloCurrent?.partial) {
-              publishPartials(upsertPartial(partialRef.current, helloCurrent));
+              publishPartials(appendPartial(partialRef.current, helloCurrent));
             }
             if (previous) {
               publish({
