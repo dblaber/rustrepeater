@@ -2510,6 +2510,8 @@ struct SurveyState {
 #[derive(Debug, Default)]
 struct SpectrumState {
     plan: Option<crate::config::SpectrumConf>,
+    /// The latest in-progress snapshot is not part of the completed ring.
+    current: Option<crate::spectrum::SpectrumSweep>,
     sweeps: VecDeque<crate::spectrum::SpectrumSweep>,
 }
 
@@ -3274,17 +3276,26 @@ impl Shared {
 
     /// Record the analyzer plan at startup. Re-reporting the same plan is
     /// idempotent and does not erase samples already delivered to a client.
+    /// A new process also has no in-progress snapshot to carry forward.
     pub fn spectrum_start(&self, plan: crate::config::SpectrumConf) {
-        self.spectrum_state
+        let mut state = self
+            .spectrum_state
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .plan = Some(plan);
+            .unwrap_or_else(|p| p.into_inner());
+        state.plan = Some(plan);
+        state.current = None;
     }
 
     /// Append one completed sweep, assign its monotonic cursor, and fan it out
     /// without blocking the radio thread. The ring is bounded by the plan's
-    /// history, with the module cap as a hard ceiling.
+    /// history, with the module cap as a hard ceiling. Partial snapshots use
+    /// [`Shared::push_spectrum_partial`] instead, so they cannot evict history
+    /// or advance its cursor.
     pub fn push_spectrum(&self, mut sweep: crate::spectrum::SpectrumSweep) -> u64 {
+        if sweep.partial {
+            self.push_spectrum_partial(sweep);
+            return 0;
+        }
         if sweep.ts_ms == 0 {
             sweep.ts_ms = unix_now_ms();
         }
@@ -3303,6 +3314,11 @@ impl Shared {
                 .spectrum_state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
+            if state.current.as_ref().is_some_and(|current| {
+                current.sweep_id == sweep.sweep_id && current.method == sweep.method
+            }) {
+                state.current = None;
+            }
             while state.sweeps.len() >= capacity {
                 state.sweeps.pop_front();
             }
@@ -3312,6 +3328,24 @@ impl Shared {
             let _ = tx.send(sweep);
         }
         seq
+    }
+
+    /// Publish the latest bin-by-bin snapshot without adding it to the
+    /// completed-sweep ring. Its `seq` is deliberately zero: completed-sweep
+    /// cursors remain contiguous even while a sweep is being measured.
+    pub fn push_spectrum_partial(&self, mut sweep: crate::spectrum::SpectrumSweep) {
+        sweep.seq = 0;
+        sweep.partial = true;
+        if sweep.ts_ms == 0 {
+            sweep.ts_ms = unix_now_ms();
+        }
+        self.spectrum_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .current = Some(sweep.clone());
+        if let Some(tx) = self.spectrum_live.get() {
+            let _ = tx.send(sweep);
+        }
     }
 
     /// Sweeps after `since`, or the newest `n` when no cursor was supplied.
@@ -3368,6 +3402,7 @@ impl Shared {
             active: self.is_spectrum(),
             mode: self.mode_name().to_string(),
             plan: state.plan.clone().unwrap_or_default(),
+            current: state.current.clone(),
             sweeps: state.sweeps.iter().cloned().collect(),
             cursor,
             retained: state.sweeps.len(),

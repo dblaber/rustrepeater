@@ -2222,6 +2222,9 @@ export interface SpectrumSweep {
   power_bins: number[] | null;
   center_freq_hz: number | null;
   note: string | null;
+  /** In-progress snapshots have seq 0 and are not retained history. */
+  partial: boolean;
+  expected_bins: number;
 }
 
 export interface SpectrumView {
@@ -2230,6 +2233,8 @@ export interface SpectrumView {
   active: boolean;
   mode: string;
   plan: SpectrumConf;
+  /** Current bin-by-bin snapshot; separate from completed history. */
+  current: SpectrumSweep | null;
   sweeps: SpectrumSweep[];
   cursor: number;
   retained: number;

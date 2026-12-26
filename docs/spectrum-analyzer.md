@@ -1,13 +1,13 @@
 # Spectrum analyzer
 
-The **Metrics → Spectrum analyzer** card is a live, RX-only swept-RSSI/CAD
+The **Live → Spectrum** card is a live, RX-only swept-RSSI/CAD
 instrument. It is not an IQ/FFT analyzer and it does not claim simultaneous
 band coverage. Each completed record is a sequential sweep with a daemon
 timestamp, sweep ID and cursor.
 
 ## Start and stop
 
-Use **Start analyzer** on `/metrics`, or run:
+Use **Start analyzer** on `/spectrum`, or run:
 
 ```sh
 rustrepeater spectrum path/to/config.toml
@@ -58,12 +58,20 @@ explicit no-band spelling, useful when `freqs` is the whole plan. Frequencies
 are sorted and deduplicated. History is bounded and process-local: a mode exec
 starts a new ring rather than presenting old sweeps as new radio settings.
 
+The current trace also has a `current` snapshot while a sweep is running. RSSI
+and CAD publish it after each frequency with `partial: true` and
+`expected_bins`; unmeasured frequencies stay absent rather than becoming zero.
+Partial snapshots have `seq = 0` and do not enter the completed-sweep ring or
+advance its cursor. The websocket sends them as `{"kind":"partial","event":…}`;
+the waterfall uses completed sweeps only. This makes the trace move during a
+long sweep without filling the history with partial rows.
+
 ## HTTP and websocket
 
 | Route | Purpose |
 |---|---|
-| `GET /api/spectrum?since=<cursor>&n=64` | plan, bounded sweep page, cursor and truncation state |
-| `GET /api/spectrum/events` | live completed sweeps; subscribe before the backlog read |
+| `GET /api/spectrum?since=<cursor>&n=64` | plan, current partial snapshot, bounded completed-sweep page, cursor and truncation state |
+| `GET /api/spectrum/events` | live completed sweeps and partial progress; subscribe before the backlog read |
 | `POST /api/spectrum/start` | park the analyzer mode switch |
 | `POST /api/spectrum/stop` | leave the analyzer and resume the previous mode |
 
@@ -80,6 +88,11 @@ reports a timeout rather than leaving the control disabled forever.
 ## Experimental patched spectral scan
 
 `method = "spectral-scan"` is an explicit research opt-in, never the default.
+The dashboard's **Experimental scan** button selects a result view; it does not
+rewrite the daemon's method or retune a running radio. To use this path, set
+`method = "spectral-scan"` in `[spectrum]` and restart the analyzer. A config
+with no `[spectrum]` table uses the default `method = "rssi"`.
+
 It uploads RadioLib/Semtech's volatile 386-word patch and returns **33 power-bin
 counts**. Those values are not frequency bins, not an IQ/FFT spectrum and not
 calibrated dBm. The patch must be uploaded again after every power cycle; the

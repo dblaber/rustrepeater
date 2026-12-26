@@ -817,7 +817,8 @@ the component that owns them),
 lucide-react icons, no component kit, no router library
 (eleven nav items over the history API: `/` `/events` `/scan` `/metrics` `/nodes`
 `/map` `/tx` `/slots` `/identities` `/channels` `/config`; `/snoop` is the old
-Packets deep link and `/log` opens Raw log, neither a separate nav item).
+Packets deep link, `/log` opens Raw log and `/spectrum` opens Live → Spectrum,
+none a separate nav item).
 **Identities are named rows and slots select them** (2026-12-12, semantics fixed
 2026-12-13): an identity is an **entity** — every enabled `[mc_advertise]` /
 `[nodeinfo]` / `[position]` table (implicit entity, `id` = the kind string) and
@@ -1390,17 +1391,22 @@ merge snoop and events … airframes renamed Mesh Protocol").** The two halves:
   page's own help is one sentence: *A slot carries each identity. Writes apply
   themselves.* A generated row is dormant until `/slots` assigns it, and the
   generator's `Assign on Slots` button is the next click.
-- **Events and Snoop are one Live screen.** `ui/src/components/LivePage.tsx`
-  owns one page head and a two-button switch, **Packets** (`SnoopBody`, the
-  default) and **Raw log** (`EventsConsoleBody`); the old wrappers remain for a
-  standalone mount, but the consolidated screen embeds the bodies so no page
-  renders two titles. `/events` is the canonical Packets route, `/snoop` is the
-  old deep link and also opens Packets, and `/log` opens Raw log. `tabOf()` in
-  `nav.ts` makes all three light the one **Live** nav item and the one phone
-  tab. The bodies keep every control: kind chips, live strip, follow-scroll,
-  clear, re-sync, protocol/kind/decrypted filters, retention, ring facts and
-  the packet viewer. `events_this_run`/`liveFrom` rules are unchanged. The copy
-  stays short: one summary per view and one short help line.
+- **Events, Snoop and Spectrum are one Live screen.** `ui/src/components/LivePage.tsx`
+  owns one page head and a three-button switch, **Packets** (`SnoopBody`, the
+  default), **Raw log** (`EventsConsoleBody`) and **Spectrum**
+  (`SpectrumAnalyzer`); the old wrappers remain for a standalone mount, but the
+  consolidated screen embeds the bodies so no page renders two titles. `/events`
+  is the canonical Packets route, `/snoop` is the old deep link and also opens
+  Packets, `/log` opens Raw log, and `/spectrum` opens the RX-only analyzer.
+  `tabOf()` in `nav.ts` makes all of them light the one **Live** nav item and
+  the one phone tab. The analyzer's socket and status poller exist only while
+  its view is mounted. RSSI/CAD partial snapshots update the current trace after
+  each frequency; they are marked `partial`, have no completed cursor, and never
+  enter the completed-sweep waterfall history. The bodies keep every control:
+  kind chips, live strip, follow-scroll, clear, re-sync, protocol/kind/decrypted
+  filters, retention, ring facts and the packet viewer.
+  `events_this_run`/`liveFrom` rules are unchanged. The copy stays short: one
+  summary per view and one short help line.
 - **The Overview's slots now show their identities.** The separate
   **Configured identity** card is gone. `SlotCard` renders the entities
   assigned to that slot (`off` / `not armed` / `on`, label, name, node id); an
