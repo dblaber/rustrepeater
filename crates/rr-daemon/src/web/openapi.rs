@@ -520,8 +520,8 @@ pub fn doc(claims: &[Credential]) -> Value {
             "/api/spectrum/start",
             json!({"post": {
             "summary": "Pause relaying and start the dedicated RX-only analyzer",
-            "description": "Parks Target::Spectrum and re-execs as `spectrum <config> --resume <mode>` in the same PID. The analyzer reads [spectrum] from the config file and never transmits. A fabric refuses the switch.",
-            "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false}}}},
+            "description": "Parks Target::Spectrum and re-execs as `spectrum <config> --resume <mode>` in the same PID. The analyzer reads [spectrum] from the config file and never transmits. With method=spectral-scan it instead parks a one-run SpectrumExperimental target and passes --method spectral-scan; the saved config is not changed. A fabric refuses the switch.",
+            "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "properties": {"method": {"type": "string", "enum": ["spectral-scan"], "description": "Optional one-run experimental override; no config write"}}}}}},
             "responses": {
                 "200": ok(json!({"type": "object", "properties": {"queued": {"type": "boolean"}, "resumes": {"type": "string"}, "note": {"type": "string"}}})),
                 "409": {"description": "Already analyzing, survey active, or fabric"}

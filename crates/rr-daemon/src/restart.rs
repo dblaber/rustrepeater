@@ -43,6 +43,10 @@ pub enum Target {
     Survey { secs: u64, resume: String },
     /// Run the dedicated RX-only spectrum analyzer, then resume `resume`.
     Spectrum { resume: String },
+    /// Run the analyzer with a one-off experimental method override. This is
+    /// deliberately separate from `Spectrum`: an already-running analyzer may
+    /// switch to it, while an ordinary nested `Spectrum` request is refused.
+    SpectrumExperimental { resume: String },
     /// Run as `mode`, with the survey's bounded window dropped — a scan
     /// stopped early must not leave the repeater on a deadline of its own.
     Mode(String),
@@ -51,7 +55,7 @@ pub enum Target {
 /// The flags a passive-mode start injects. A resume-exec strips them: the mode
 /// it returns to is unbounded, and `--resume` surviving would make a plain
 /// `run` exit into an exec loop.
-const SCAN_FLAGS: [&str; 2] = ["--seconds", "--resume"];
+const SCAN_FLAGS: [&str; 3] = ["--seconds", "--resume", "--method"];
 
 static PENDING: Mutex<Option<Target>> = Mutex::new(None);
 
@@ -132,8 +136,8 @@ fn rewrite(argv: &[OsString], mode: &str, extra: &[&str]) -> Vec<OsString> {
     while i < argv.len() {
         let word = argv[i].to_string_lossy().to_string();
         if SCAN_FLAGS.contains(&word.as_str()) {
-            // Both scan flags take a value; skipping the pair is what keeps
-            // `--seconds` from being read as the config path.
+            // These flags take values; skipping each pair is what keeps them
+            // from being read as the config path.
             i += 2;
             continue;
         }
@@ -163,8 +167,14 @@ pub fn exec_scan(secs: u64, resume: &str) -> ! {
 }
 
 /// Re-exec as the dedicated spectrum analyzer, preserving the mode to resume.
-pub fn exec_spectrum(resume: &str) -> ! {
-    exec_argv(&rewrite(&current_argv(), "spectrum", &["--resume", resume]))
+/// `method` is a one-run override; it is stripped again when another mode is
+/// entered, so it cannot leak into relay or monitor operation.
+pub fn exec_spectrum(resume: &str, method: Option<&str>) -> ! {
+    let mut extra = vec!["--resume", resume];
+    if let Some(method) = method {
+        extra.extend(["--method", method]);
+    }
+    exec_argv(&rewrite(&current_argv(), "spectrum", &extra))
 }
 
 /// Re-exec as `mode`, dropping the scan's window.
@@ -179,7 +189,8 @@ pub fn apply(target: Target) -> ! {
     match target {
         Target::Same => reexec_self(),
         Target::Survey { secs, resume } => exec_scan(secs, &resume),
-        Target::Spectrum { resume } => exec_spectrum(&resume),
+        Target::Spectrum { resume } => exec_spectrum(&resume, None),
+        Target::SpectrumExperimental { resume } => exec_spectrum(&resume, Some("spectral-scan")),
         Target::Mode(mode) => exec_mode(&mode),
     }
 }
@@ -315,6 +326,41 @@ mod tests {
             &[],
         );
         assert_eq!(strings(&got), ["rustrepeater", "monitor", "cfg.toml"]);
+    }
+
+    #[test]
+    fn experimental_method_is_one_run_and_is_stripped_on_resume() {
+        let entered = rewrite(
+            &argv(&["rustrepeater", "run", "cfg.toml"]),
+            "spectrum",
+            &["--resume", "run", "--method", "spectral-scan"],
+        );
+        assert_eq!(
+            strings(&entered),
+            [
+                "rustrepeater",
+                "spectrum",
+                "cfg.toml",
+                "--resume",
+                "run",
+                "--method",
+                "spectral-scan"
+            ]
+        );
+        let resumed = rewrite(
+            &argv(&[
+                "rustrepeater",
+                "spectrum",
+                "cfg.toml",
+                "--method",
+                "spectral-scan",
+                "--resume",
+                "run",
+            ]),
+            "monitor",
+            &[],
+        );
+        assert_eq!(strings(&resumed), ["rustrepeater", "monitor", "cfg.toml"]);
     }
 
     #[test]

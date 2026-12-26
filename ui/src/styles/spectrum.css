@@ -16,6 +16,10 @@
 }
 
 .spectrum-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
   margin-left: auto;
 }
 
@@ -38,6 +42,27 @@
 .spectrum-status.offline b,
 .spectrum-status.stale b { color: var(--amber); }
 .spectrum-error { margin: 0; }
+
+.spectrum-confirm {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--warn-line);
+  border-radius: 6px;
+  background: var(--surface-2);
+}
+
+.spectrum-confirm p {
+  max-width: 65ch;
+  margin: 0;
+  color: var(--warn-ink);
+}
+
+.spectrum-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 
 .spectrum-stats {
   display: grid;

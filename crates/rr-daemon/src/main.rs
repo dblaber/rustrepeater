@@ -92,6 +92,8 @@ usage: rustrepeater [mode] [args]
                           <mode> again in the same process instead of exiting
                           (POST /api/scan/start injects this, so a scan started
                           from the dashboard cannot leave the repeater stopped)
+         --method <method> with spectrum: override rssi/cad/both/spectral-scan
+                          for this run only; the config file is not changed
          --usb <sel>   override [radio.usb]: 3:7 | port=3-2.4 | serial=ABC
          --spi <node>  use an SBC SPI radio (/dev/spidev0.0) — untested
          a config with [[radios]] runs one task per radio plus the bridge";
@@ -117,6 +119,9 @@ fn main() -> Result<()> {
     // the dashboard injects it through the restart target, which is why it is a
     // flag rather than a config key — it describes one run, not the operator's file.
     let mut resume: Option<String> = None;
+    // A one-run analyzer method override. It is intentionally not a config key:
+    // the UI can try the volatile experimental scan without editing the file.
+    let mut spectrum_method: Option<String> = None;
     let mut argv = std::env::args().skip(1);
     while let Some(a) = argv.next() {
         match a.as_str() {
@@ -163,6 +168,17 @@ fn main() -> Result<()> {
                 }
                 resume = Some(v);
             }
+            "--method" => {
+                let v = argv
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--method needs a value\n{USAGE}"))?;
+                if !matches!(v.as_str(), "rssi" | "cad" | "both" | "spectral-scan") {
+                    anyhow::bail!(
+                        "--method takes rssi, cad, both or spectral-scan, not {v:?}\n{USAGE}"
+                    );
+                }
+                spectrum_method = Some(v);
+            }
             other if other.starts_with('-') => anyhow::bail!("unknown flag {other}\n{USAGE}"),
             _ => positional.push(a),
         }
@@ -204,6 +220,10 @@ fn main() -> Result<()> {
             "--resume belongs to `survey` or `spectrum` (a passive mode with something \
              to return to); {mode} does not take it\n{USAGE}"
         );
+    }
+
+    if spectrum_method.is_some() && mode != "spectrum" {
+        anyhow::bail!("--method belongs to `spectrum`; {mode} does not take it\n{USAGE}");
     }
 
     if mode == "devices" {
@@ -264,7 +284,14 @@ fn main() -> Result<()> {
                 .cloned()
                 .unwrap_or_else(|| "rustrepeater.toml".into());
             let cfg = match (|| -> Result<config::Config> {
-                let cfg = apply_overrides(config::load(std::path::Path::new(&path))?, &usb, &spi)?;
+                let mut cfg =
+                    apply_overrides(config::load(std::path::Path::new(&path))?, &usb, &spi)?;
+                if let Some(method) = spectrum_method.as_deref() {
+                    cfg.spectrum.method = method.to_string();
+                    // The override is a real configuration change for this run;
+                    // validate it before the radio is opened.
+                    cfg.validate()?;
+                }
                 // A passive run must not strand the previous mode when startup
                 // fails before the engine gets a radio handle. The later
                 // `--resume` path handles engine errors; this one covers config
@@ -366,7 +393,10 @@ fn main() -> Result<()> {
                 // nothing.
                 match &target {
                     restart::Target::Survey { resume, .. } => remember_mode(&cfg, resume),
-                    restart::Target::Spectrum { resume } => remember_mode(&cfg, resume),
+                    restart::Target::Spectrum { resume }
+                    | restart::Target::SpectrumExperimental { resume } => {
+                        remember_mode(&cfg, resume)
+                    }
                     restart::Target::Mode(m) => remember_mode(&cfg, m),
                     restart::Target::Same => {}
                 }

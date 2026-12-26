@@ -1400,9 +1400,11 @@ merge snoop and events … airframes renamed Mesh Protocol").** The two halves:
   Packets, `/log` opens Raw log, and `/spectrum` opens the RX-only analyzer.
   `tabOf()` in `nav.ts` makes all of them light the one **Live** nav item and
   the one phone tab. The analyzer's socket and status poller exist only while
-  its view is mounted. RSSI/CAD partial snapshots update the current trace after
-  each frequency; they are marked `partial`, have no completed cursor, and never
-  enter the completed-sweep waterfall history. The bodies keep every control:
+  its view is mounted. **Try experimental scan** confirms a one-run
+  `--method spectral-scan` override without editing the config. RSSI/CAD partial
+  snapshots update the current trace and waterfall after each frequency; they
+  are marked `partial`, have no completed cursor, and never enter the completed
+  history. The bodies keep every control:
   kind chips, live strip, follow-scroll, clear, re-sync, protocol/kind/decrypted
   filters, retention, ring facts and the packet viewer.
   `events_this_run`/`liveFrom` rules are unchanged. The copy stays short: one
