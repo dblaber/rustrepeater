@@ -187,7 +187,7 @@ curl -s -D - -o /dev/null localhost:8080/api/status | grep -iE '^HTTP|auth'
 | `POST /api/scan/stop` | close the scan window now; relaying resumes |
 | `GET /api/spectrum` | the RX-only analyzer's plan, current partial snapshot, bounded completed sweeps, cursor and process instance |
 | `GET /api/spectrum/events` | live completed RSSI/CAD/experimental records plus marked partial RSSI/CAD snapshots |
-| `POST /api/spectrum/start` / `POST /api/spectrum/stop` | park the RX-only analyzer mode switch and its resume; `start` also accepts `{"method":"spectral-scan"}` for a one-run override without a config write |
+| `POST /api/spectrum/start` / `POST /api/spectrum/stop` | park the RX-only analyzer mode switch and its resume; `start` accepts `method` = `rssi`, `cad`, `both`, or `spectral-scan` as a one-run override without a config write (an empty body uses the configured method) |
 
 The analyzer's measurement and configuration contract is in
 [`spectrum-analyzer.md`](spectrum-analyzer.md).

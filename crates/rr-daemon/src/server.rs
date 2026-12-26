@@ -4471,6 +4471,47 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             }})
         }
         "spectrum" => match req.get("action").and_then(Value::as_str).unwrap_or("start") {
+            "method" => {
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                if !matches!(method, "rssi" | "cad" | "both") {
+                    return json!({"ok": false, "error": format!(
+                        "unknown spectrum method {method:?}; expected rssi, cad or both"
+                    )});
+                }
+                if shared.is_survey() {
+                    return json!({"ok": false, "code": "scanning", "error":
+                        "stop the survey before starting the spectrum analyzer"});
+                }
+                if shared.is_fabric() {
+                    return json!({"ok": false, "code": "fabric", "error":
+                        "the spectrum analyzer owns one radio; a [[radios]] fabric cannot be paused one member at a time"});
+                }
+                let resumes = if shared.is_spectrum() {
+                    crate::restart::resume_mode().unwrap_or_else(|| "monitor".into())
+                } else if shared.is_monitor() {
+                    "monitor".into()
+                } else {
+                    "run".into()
+                };
+                if shared.is_spectrum() && shared.spectrum_view().plan.method == method {
+                    return json!({"ok": true, "data": {
+                        "queued": false,
+                        "radio": shared.radio,
+                        "resumes": resumes,
+                        "note": format!("{method} scan is already active"),
+                    }});
+                }
+                shared.park_restart(crate::restart::Target::SpectrumMethod {
+                    resume: resumes.clone(),
+                    method: method.to_string(),
+                });
+                json!({"ok": true, "data": {
+                    "queued": true,
+                    "radio": shared.radio,
+                    "resumes": resumes,
+                    "note": format!("starting RX-only {method} spectrum analysis — relaying off, back to `{resumes}` after"),
+                }})
+            }
             "start" => {
                 if shared.is_spectrum() {
                     return json!({"ok": false, "code": "analyzing", "error":
@@ -4551,7 +4592,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 }})
             }
             other => json!({"ok": false, "error": format!(
-                "unknown spectrum action {other:?} (start|experimental|stop)")}),
+                "unknown spectrum action {other:?} (start|method|experimental|stop)")}),
         },
         "scan" => match req.get("action").and_then(Value::as_str).unwrap_or("start") {
             "start" => {
@@ -6379,6 +6420,69 @@ mod tests {
             s.take_restart().is_none(),
             "a nested mode switch was parked"
         );
+    }
+
+    #[test]
+    fn method_action_parks_each_requested_analyzer_method() {
+        let s = Shared::with_stop("a", Vec::new(), crate::engine::Stop::default());
+        let started = dispatch(
+            &s,
+            json!({"cmd": "spectrum", "action": "method", "method": "rssi"}),
+        );
+        assert_eq!(started["ok"], true, "{started}");
+        assert_eq!(
+            s.take_restart(),
+            Some(crate::restart::Target::SpectrumMethod {
+                resume: "run".into(),
+                method: "rssi".into(),
+            })
+        );
+
+        s.set_spectrum(true);
+        s.spectrum_start(crate::config::SpectrumConf {
+            method: "rssi".into(),
+            ..Default::default()
+        });
+        let already = dispatch(
+            &s,
+            json!({"cmd": "spectrum", "action": "method", "method": "rssi"}),
+        );
+        assert_eq!(already["data"]["queued"], false);
+        assert!(s.take_restart().is_none());
+
+        // An analyzer started without `main` recording a resume mode falls back
+        // to monitor. Do not mutate the process-global here: tests run in
+        // parallel, and another test would observe that value as its own run.
+        let switched = dispatch(
+            &s,
+            json!({"cmd": "spectrum", "action": "method", "method": "cad"}),
+        );
+        assert_eq!(switched["ok"], true, "{switched}");
+        assert_eq!(
+            s.take_restart(),
+            Some(crate::restart::Target::SpectrumMethod {
+                resume: "monitor".into(),
+                method: "cad".into(),
+            })
+        );
+        let both = dispatch(
+            &s,
+            json!({"cmd": "spectrum", "action": "method", "method": "both"}),
+        );
+        assert_eq!(both["ok"], true, "{both}");
+        assert_eq!(
+            s.take_restart(),
+            Some(crate::restart::Target::SpectrumMethod {
+                resume: "monitor".into(),
+                method: "both".into(),
+            })
+        );
+        let refused = dispatch(
+            &s,
+            json!({"cmd": "spectrum", "action": "method", "method": "spectral-scan"}),
+        );
+        assert_eq!(refused["ok"], false);
+        assert!(s.take_restart().is_none());
     }
 
     #[test]

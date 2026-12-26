@@ -394,6 +394,7 @@ fn main() -> Result<()> {
                 match &target {
                     restart::Target::Survey { resume, .. } => remember_mode(&cfg, resume),
                     restart::Target::Spectrum { resume }
+                    | restart::Target::SpectrumMethod { resume, .. }
                     | restart::Target::SpectrumExperimental { resume } => {
                         remember_mode(&cfg, resume)
                     }

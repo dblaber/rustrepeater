@@ -2181,6 +2181,8 @@ export async function getNoise(windowS?: number): Promise<ConditionView> {
 
 /* -------------------------------------------------------------- spectrum --- */
 
+export type SpectrumMethod = "rssi" | "cad" | "both" | "spectral-scan";
+
 export interface SpectrumConf {
   freqs: number[];
   band: number[] | null;
@@ -2191,7 +2193,7 @@ export interface SpectrumConf {
   samples: number;
   dwell_ms: number;
   settle_ms: number;
-  method: string;
+  method: SpectrumMethod;
   history: number;
   experimental_samples: number;
 }
@@ -2258,12 +2260,12 @@ export async function getSpectrum(since?: number, n = 64): Promise<SpectrumView>
   return get<SpectrumView>(`/api/spectrum?${query}`);
 }
 
-export async function startSpectrum(): Promise<SpectrumCommandResult> {
-  return post<SpectrumCommandResult>("/api/spectrum/start", {});
+export async function startSpectrum(method?: SpectrumMethod): Promise<SpectrumCommandResult> {
+  return post<SpectrumCommandResult>("/api/spectrum/start", method ? { method } : {});
 }
 
 export async function tryExperimentalSpectrum(): Promise<SpectrumCommandResult> {
-  return post<SpectrumCommandResult>("/api/spectrum/start", { method: "spectral-scan" });
+  return startSpectrum("spectral-scan");
 }
 
 export async function stopSpectrum(): Promise<SpectrumCommandResult> {

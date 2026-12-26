@@ -43,7 +43,7 @@
 .spectrum-status.stale b { color: var(--amber); }
 .spectrum-error { margin: 0; }
 
-.spectrum-experimental-actions {
+.spectrum-mode-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;

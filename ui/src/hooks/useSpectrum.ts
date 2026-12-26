@@ -5,6 +5,7 @@ import {
   tryExperimentalSpectrum,
   stopSpectrum,
   spectrumWsUrl,
+  type SpectrumMethod,
   type SpectrumSweep,
   type SpectrumView,
 } from "../api";
@@ -17,10 +18,10 @@ export interface SpectrumApi {
   error: string | null;
   /** A mode switch is parked, not instantaneous: the old process answers until exec. */
   pending: "start" | "stop" | "experimental" | null;
-  /** Client-side waterfall rows; partial rows update in place and are not daemon history. */
+  /** Latest partial snapshot per sweep; these rows are not daemon history. */
   partialSweeps: SpectrumSweep[];
   refresh: () => Promise<void>;
-  start: () => Promise<void>;
+  start: (method?: SpectrumMethod) => Promise<void>;
   tryExperimental: () => Promise<void>;
   stop: () => Promise<void>;
 }
@@ -42,15 +43,25 @@ function mergeSweeps(
 
 const PARTIAL_WATERFALL_CAP = 32;
 
+const sweepKey = (sweep: SpectrumSweep) => `${sweep.sweep_id}:${sweep.method}`;
+
+function isCompleted(rows: SpectrumSweep[], row: SpectrumSweep): boolean {
+  const key = sweepKey(row);
+  return rows.some((sweep) => !sweep.partial && sweepKey(sweep) === key);
+}
+
+function withoutCompleted(rows: SpectrumSweep[], completed: SpectrumSweep[]): SpectrumSweep[] {
+  const done = new Set(completed.filter((sweep) => !sweep.partial).map(sweepKey));
+  return rows.filter((sweep) => !done.has(sweepKey(sweep)));
+}
+
 function appendPartial(
   rows: SpectrumSweep[],
   row: SpectrumSweep,
 ): SpectrumSweep[] {
-  const key = (sweep: SpectrumSweep) =>
-    `${sweep.sweep_id}:${sweep.method}:${sweep.ts_ms}:${sweep.bins.length}`;
-  const identity = key(row);
+  const identity = sweepKey(row);
   return [
-    ...rows.filter((sweep) => key(sweep) !== identity),
+    ...rows.filter((sweep) => sweepKey(sweep) !== identity),
     row,
   ].slice(-PARTIAL_WATERFALL_CAP);
 }
@@ -109,6 +120,10 @@ export function useSpectrum(): SpectrumApi {
   const instanceRef = useRef<number | null>(null);
   const refreshRef = useRef<() => Promise<void>>(async () => {});
   const pendingTimer = useRef<number | null>(null);
+  const pendingRequest = useRef<{
+    method: SpectrumMethod;
+    instance: number | null;
+  } | null>(null);
 
   const clearPendingTimer = useCallback(() => {
     if (pendingTimer.current !== null) {
@@ -122,6 +137,7 @@ export function useSpectrum(): SpectrumApi {
     setPending(kind);
     pendingTimer.current = window.setTimeout(() => {
       pendingTimer.current = null;
+      pendingRequest.current = null;
       setPending(null);
       setError(
         kind === "start"
@@ -135,6 +151,7 @@ export function useSpectrum(): SpectrumApi {
 
   const finishPending = useCallback(() => {
     clearPendingTimer();
+    pendingRequest.current = null;
     setPending(null);
   }, [clearPendingTimer]);
 
@@ -150,9 +167,20 @@ export function useSpectrum(): SpectrumApi {
   }, []);
 
   useEffect(() => {
-    if ((pending === "start" || pending === "experimental") && view?.active && view.mode === "spectrum") finishPending();
+    if ((pending === "start" || pending === "experimental") && view?.active && view.mode === "spectrum") {
+      const request = pendingRequest.current;
+      const instanceChanged = request?.instance == null || request.instance !== view.instance;
+      const method = view.plan.method;
+      const methodMatches = !request
+        || method === request.method
+        || (request.method === "rssi" && method === "both")
+        || (request.method === "cad" && method === "both");
+      // The old analyzer is already active when a method switch is parked. Wait
+      // for the exec's new instance and requested method before clearing pending.
+      if (instanceChanged && methodMatches) finishPending();
+    }
     if (pending === "stop" && view && !view.active) finishPending();
-  }, [pending, view?.active, view?.mode, finishPending]);
+  }, [pending, view?.active, view?.mode, view?.instance, view?.plan.method, finishPending]);
 
   useEffect(() => {
     let closed = false;
@@ -166,15 +194,18 @@ export function useSpectrum(): SpectrumApi {
     setPartialSweeps([]);
     setView(null);
     setError(null);
+    pendingRequest.current = null;
     setPending(null);
     setStatus("connecting");
 
     const noteInstance = (instance: number) => {
       if (instanceRef.current !== null && instanceRef.current !== instance) {
-        // Invalidate an in-flight REST page from the previous analyzer process.
+        // Invalidate an in-flight REST page and the old socket from the previous
+        // analyzer process. A same-PID exec starts a new ring and restarts seq.
         generation += 1;
-        // A same-PID exec starts a new spectrum ring and restarts seq at 1.
-        // Keeping the old rows/cursor would hide every new sweep.
+        const stale = socket;
+        socket = null;
+        stale?.close();
         viewRef.current = null;
         partialRef.current = [];
         setPartialSweeps([]);
@@ -189,9 +220,12 @@ export function useSpectrum(): SpectrumApi {
       if (instanceRef.current !== null && page.instance < instanceRef.current) return;
       noteInstance(page.instance);
       const previous = viewRef.current;
-      const retainedPartials = partialRef.current;
-      publishPartials(page.current?.partial
-        ? appendPartial(retainedPartials, page.current)
+      const retainedPartials = withoutCompleted(partialRef.current, page.sweeps);
+      const currentPartial = page.current?.partial && !isCompleted(page.sweeps, page.current)
+        ? page.current
+        : null;
+      publishPartials(currentPartial
+        ? appendPartial(retainedPartials, currentPartial)
         : retainedPartials);
       const next: SpectrumView = {
         ...page,
@@ -234,6 +268,8 @@ export function useSpectrum(): SpectrumApi {
       const fresh = rows.filter((row) => !row.partial && row.seq > cursorRef.current);
       if (fresh.length === 0) return;
       cursorRef.current = Math.max(cursorRef.current, ...fresh.map((row) => row.seq));
+      const retainedPartials = withoutCompleted(partialRef.current, fresh);
+      if (retainedPartials.length !== partialRef.current.length) publishPartials(retainedPartials);
       const current = previous?.current && fresh.some((row) =>
         row.sweep_id === previous.current?.sweep_id && row.method === previous.current?.method
       ) ? null : previous?.current ?? null;
@@ -252,11 +288,13 @@ export function useSpectrum(): SpectrumApi {
       if (closed || !row.partial) return;
       const previous = viewRef.current;
       const current = previous?.current;
+      if (previous && isCompleted(previous.sweeps, row)) return;
       if (current && current.sweep_id === row.sweep_id && current.method === row.method
         && current.ts_ms > row.ts_ms) return;
       publishPartials(appendPartial(partialRef.current, row));
+      const capacity = previous?.capacity ?? 256;
       const next: SpectrumView = {
-        ...(previous ?? blankSpectrumView(viewRef.current?.capacity ?? 256, instanceRef.current ?? 0)),
+        ...(previous ?? blankSpectrumView(capacity, instanceRef.current ?? 0)),
         current: row,
       };
       publish(next);
@@ -275,8 +313,11 @@ export function useSpectrum(): SpectrumApi {
       setStatus("connecting");
       const sock = new WebSocket(spectrumWsUrl(cursorRef.current, 256));
       socket = sock;
-      sock.onopen = () => setStatus("live");
+      sock.onopen = () => {
+        if (!closed && socket === sock) setStatus("live");
+      };
       sock.onmessage = (message) => {
+        if (closed || socket !== sock) return;
         let frame: Record<string, unknown>;
         try {
           frame = JSON.parse(message.data) as Record<string, unknown>;
@@ -291,7 +332,7 @@ export function useSpectrum(): SpectrumApi {
             const helloCurrent = frame.current === undefined
               ? previous?.current
               : frame.current as SpectrumSweep | null;
-            if (helloCurrent?.partial) {
+            if (helloCurrent?.partial && !(previous && isCompleted(previous.sweeps, helloCurrent))) {
               publishPartials(appendPartial(partialRef.current, helloCurrent));
             }
             if (previous) {
@@ -332,11 +373,14 @@ export function useSpectrum(): SpectrumApi {
         }
       };
       sock.onclose = () => {
-        if (closed) return;
+        if (closed || socket !== sock) return;
+        socket = null;
         setStatus("offline");
         timer = window.setTimeout(() => void connect(), 2500);
       };
-      sock.onerror = () => sock.close();
+      sock.onerror = () => {
+        if (socket === sock) sock.close();
+      };
     };
 
     refreshRef.current = () => load(cursorRef.current > 0 ? cursorRef.current : undefined);
@@ -350,44 +394,52 @@ export function useSpectrum(): SpectrumApi {
     };
   }, [credential, publish, publishPartials, clearPendingTimer]);
 
-  const start = useCallback(async () => {
+  const start = useCallback(async (method?: SpectrumMethod) => {
+    pendingRequest.current = {
+      method: method ?? viewRef.current?.plan.method ?? "rssi",
+      instance: viewRef.current?.instance ?? null,
+    };
     armPending("start");
     try {
-      await startSpectrum();
+      const result = await startSpectrum(method);
+      if (!result.queued) finishPending();
       setError(null);
       await refreshRef.current();
     } catch (e) {
-      clearPendingTimer();
-      setPending(null);
+      finishPending();
       setError((e as Error).message);
     }
-  }, [armPending, clearPendingTimer]);
+  }, [armPending, finishPending]);
 
   const tryExperimental = useCallback(async () => {
+    pendingRequest.current = {
+      method: "spectral-scan",
+      instance: viewRef.current?.instance ?? null,
+    };
     armPending("experimental");
     try {
-      await tryExperimentalSpectrum();
+      const result = await tryExperimentalSpectrum();
+      if (!result.queued) finishPending();
       setError(null);
       await refreshRef.current();
     } catch (e) {
-      clearPendingTimer();
-      setPending(null);
+      finishPending();
       setError((e as Error).message);
     }
-  }, [armPending, clearPendingTimer]);
+  }, [armPending, finishPending]);
 
   const stop = useCallback(async () => {
+    pendingRequest.current = null;
     armPending("stop");
     try {
       await stopSpectrum();
       setError(null);
       await refreshRef.current();
     } catch (e) {
-      clearPendingTimer();
-      setPending(null);
+      finishPending();
       setError((e as Error).message);
     }
-  }, [armPending, clearPendingTimer]);
+  }, [armPending, finishPending]);
 
   return {
     view,

@@ -8,16 +8,21 @@ carry a cursor.
 
 ## Start and stop
 
-Use **Start analyzer** on `/spectrum`, or run:
+Use the start button in the open tab on `/spectrum`: **Start RSSI sweep**,
+**Start CAD sweep**, or **Start experimental scan**. Each starts a one-run
+method override without changing the saved config. An empty
+`POST /api/spectrum/start` uses the method already in `[spectrum]`; the CLI form
+is:
 
 ```sh
-rustrepeater spectrum path/to/config.toml
+rustrepeater spectrum path/to/config.toml --method rssi
+# use cad, both, or spectral-scan for the other one-run methods
 ```
 
 The analyzer owns one radio. Starting it cooperatively stops relaying, flushes
-state and performs the MQTT goodbye before the same-PID exec; stopping resumes
-the previous `run` or `monitor` mode. A `[[radios]]` fabric is refused. Sends
-and on-demand adverts are refused in analyzer mode, and a survey cannot be
+state and performs the MQTT goodbye before the same-PID exec; **Stop analyzer**
+resumes the previous `run` or `monitor` mode. A `[[radios]]` fabric is refused.
+Sends and on-demand adverts are refused in analyzer mode, and a survey cannot be
 started underneath it. A directly launched analyzer with no recorded previous
 mode falls back to `monitor`, never to an unexpected relay run.
 
@@ -64,15 +69,15 @@ and CAD publish it after each frequency with `partial: true` and
 `expected_bins`; unmeasured frequencies stay absent rather than becoming zero.
 Partial snapshots have `seq = 0` and do not enter the completed-sweep ring or
 advance its cursor. The websocket sends them as `{"kind":"partial","event":…}`.
-The waterfall uses a fixed 32-row viewport with the newest snapshot at the
-bottom, so new rows move older history upward. RSSI/CAD partial snapshots have a
-stable frequency axis and appear as timestamped rows while a sweep is running;
-the completed sweep is then appended as another row. Partial rows never enter
-the daemon's completed history or advance its cursor. Experimental scans also
-have a waterfall for the selected center: its axis is power bins 0–32, not
-frequency, and colour shows sample counts. Zero counts are baseline ticks;
-missing values stay missing. The histogram and power-bin waterfall label bins
-0, 8, 16, 24 and 32.
+The waterfall uses a fixed 32-row viewport with **one row per sweep**. RSSI/CAD
+partial snapshots have a stable frequency axis and replace the current sweep's
+row in place; a completed sweep replaces that partial row, and later completed
+sweeps append at the bottom so older history moves upward. Partial snapshots
+never enter the daemon's completed history or advance its cursor. Experimental
+scans also have a waterfall for the selected center: its axis is power bins
+0–32, not frequency, and colour shows sample counts. Zero counts are baseline
+ticks; missing values stay missing. The histogram and power-bin waterfall label
+bins 0, 8, 16, 24 and 32.
 
 ## HTTP and websocket
 
@@ -80,7 +85,7 @@ missing values stay missing. The histogram and power-bin waterfall label bins
 |---|---|
 | `GET /api/spectrum?since=<cursor>&n=64` | plan, current partial snapshot, bounded completed-sweep page, cursor and truncation state |
 | `GET /api/spectrum/events` | live completed sweeps and partial progress; subscribe before the backlog read |
-| `POST /api/spectrum/start` | park the analyzer mode switch |
+| `POST /api/spectrum/start` | park the analyzer mode switch; optional `method` is a one-run `rssi`, `cad`, `both`, or `spectral-scan` override with no config write |
 | `POST /api/spectrum/stop` | leave the analyzer and resume the previous mode |
 
 Each view and websocket hello carries an `instance` process identifier. Clients
