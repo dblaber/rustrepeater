@@ -2262,6 +2262,10 @@ export async function startSpectrum(): Promise<SpectrumCommandResult> {
   return post<SpectrumCommandResult>("/api/spectrum/start", {});
 }
 
+export async function tryExperimentalSpectrum(): Promise<SpectrumCommandResult> {
+  return post<SpectrumCommandResult>("/api/spectrum/start", { method: "spectral-scan" });
+}
+
 export async function stopSpectrum(): Promise<SpectrumCommandResult> {
   return post<SpectrumCommandResult>("/api/spectrum/stop", {});
 }

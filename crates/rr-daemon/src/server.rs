@@ -4499,6 +4499,40 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     "note": format!("starting RX-only spectrum analysis — relaying off, back to `{resumes}` after"),
                 }})
             }
+            "experimental" => {
+                if shared.is_survey() {
+                    return json!({"ok": false, "code": "scanning", "error":
+                        "stop the survey before starting the experimental spectrum analyzer"});
+                }
+                if shared.is_fabric() {
+                    return json!({"ok": false, "code": "fabric", "error":
+                        "the experimental analyzer owns one radio; a [[radios]] fabric cannot be paused one member at a time"});
+                }
+                let resumes = if shared.is_spectrum() {
+                    crate::restart::resume_mode().unwrap_or_else(|| "monitor".into())
+                } else if shared.is_monitor() {
+                    "monitor".into()
+                } else {
+                    "run".into()
+                };
+                if shared.is_spectrum() && shared.spectrum_view().plan.method == "spectral-scan" {
+                    return json!({"ok": true, "data": {
+                        "queued": false,
+                        "radio": shared.radio,
+                        "resumes": resumes,
+                        "note": "experimental scan is already active",
+                    }});
+                }
+                shared.park_restart(crate::restart::Target::SpectrumExperimental {
+                    resume: resumes.to_string(),
+                });
+                json!({"ok": true, "data": {
+                    "queued": true,
+                    "radio": shared.radio,
+                    "resumes": resumes,
+                    "note": format!("starting RX-only experimental scan — volatile patch; relaying off, back to `{resumes}` after"),
+                }})
+            }
             "stop" => {
                 if !shared.is_spectrum() {
                     return json!({"ok": false, "code": "not_analyzing", "error":
@@ -4517,7 +4551,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 }})
             }
             other => json!({"ok": false, "error": format!(
-                "unknown spectrum action {other:?} (start|stop)")}),
+                "unknown spectrum action {other:?} (start|experimental|stop)")}),
         },
         "scan" => match req.get("action").and_then(Value::as_str).unwrap_or("start") {
             "start" => {
@@ -6345,5 +6379,46 @@ mod tests {
             s.take_restart().is_none(),
             "a nested mode switch was parked"
         );
+    }
+
+    #[test]
+    fn experimental_action_parks_a_one_off_override_and_refuses_a_survey() {
+        let s = Shared::with_stop("a", Vec::new(), crate::engine::Stop::default());
+        let started = dispatch(&s, json!({"cmd": "spectrum", "action": "experimental"}));
+        assert_eq!(started["ok"], true, "{started}");
+        assert_eq!(started["data"]["resumes"], "run");
+        assert_eq!(
+            s.take_restart(),
+            Some(crate::restart::Target::SpectrumExperimental {
+                resume: "run".into()
+            })
+        );
+
+        s.set_spectrum(true);
+        s.spectrum_start(crate::config::SpectrumConf::default());
+        let switched = dispatch(&s, json!({"cmd": "spectrum", "action": "experimental"}));
+        assert_eq!(switched["ok"], true, "{switched}");
+        assert_eq!(
+            s.take_restart(),
+            Some(crate::restart::Target::SpectrumExperimental {
+                resume: "monitor".into()
+            })
+        );
+
+        s.spectrum_start(crate::config::SpectrumConf {
+            method: "spectral-scan".into(),
+            ..Default::default()
+        });
+        let already = dispatch(&s, json!({"cmd": "spectrum", "action": "experimental"}));
+        assert_eq!(already["ok"], true, "{already}");
+        assert_eq!(already["data"]["queued"], false);
+        assert!(s.take_restart().is_none());
+
+        s.set_spectrum(false);
+        s.set_survey(true);
+        let refused = dispatch(&s, json!({"cmd": "spectrum", "action": "experimental"}));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["code"], "scanning");
+        assert!(s.take_restart().is_none());
     }
 }

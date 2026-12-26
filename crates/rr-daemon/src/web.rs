@@ -113,7 +113,7 @@ pub const ROUTES: &[(&str, Method)] = &[
     ("/api/scan/start", Method::POST),
     ("/api/scan/stop", Method::POST),
     // Dedicated RX-only spectrum analyzer: current plan/history, mode switch,
-    // and the completed-sweep websocket. Readers never touch the radio.
+    // and the completed/partial-sweep websocket. Readers never touch the radio.
     ("/api/spectrum", Method::GET),
     ("/api/spectrum/events", Method::GET),
     ("/api/spectrum/start", Method::POST),

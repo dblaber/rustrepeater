@@ -2,8 +2,9 @@
 
 The **Live → Spectrum** card is a live, RX-only swept-RSSI/CAD
 instrument. It is not an IQ/FFT analyzer and it does not claim simultaneous
-band coverage. Each completed record is a sequential sweep with a daemon
-timestamp, sweep ID and cursor.
+band coverage. Each record is a sequential sweep or an explicitly marked
+partial snapshot with a daemon timestamp and sweep ID; completed records also
+carry a cursor.
 
 ## Start and stop
 
@@ -62,9 +63,10 @@ The current trace also has a `current` snapshot while a sweep is running. RSSI
 and CAD publish it after each frequency with `partial: true` and
 `expected_bins`; unmeasured frequencies stay absent rather than becoming zero.
 Partial snapshots have `seq = 0` and do not enter the completed-sweep ring or
-advance its cursor. The websocket sends them as `{"kind":"partial","event":…}`;
-the waterfall uses completed sweeps only. This makes the trace move during a
-long sweep without filling the history with partial rows.
+advance its cursor. The websocket sends them as `{"kind":"partial","event":…}`.
+The waterfall includes those rows and updates them in place with a stable
+frequency axis; a completed sweep replaces its partial row. Partial rows never
+enter the daemon's completed history or advance its cursor.
 
 ## HTTP and websocket
 
@@ -88,10 +90,11 @@ reports a timeout rather than leaving the control disabled forever.
 ## Experimental patched spectral scan
 
 `method = "spectral-scan"` is an explicit research opt-in, never the default.
-The dashboard's **Experimental scan** button selects a result view; it does not
-rewrite the daemon's method or retune a running radio. To use this path, set
-`method = "spectral-scan"` in `[spectrum]` and restart the analyzer. A config
-with no `[spectrum]` table uses the default `method = "rssi"`.
+The dashboard's **Experimental scan** button selects a result view. Use **Try
+experimental scan** for a confirmed, one-run override: the daemon starts
+`spectrum --method spectral-scan` without changing the saved config. To make the
+method permanent, set `method = "spectral-scan"` in `[spectrum]` and restart the
+analyzer. A config with no `[spectrum]` table uses the default `method = "rssi"`.
 
 It uploads RadioLib/Semtech's volatile 386-word patch and returns **33 power-bin
 counts**. Those values are not frequency bins, not an IQ/FFT spectrum and not

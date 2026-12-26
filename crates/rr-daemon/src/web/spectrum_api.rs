@@ -39,7 +39,12 @@ pub async fn spectrum(State(api): State<Arc<Api>>, Query(q): Query<SpectrumQ>) -
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Start {}
+struct Start {
+    /// One-run override for the experimental patched scan. Other methods stay
+    /// in the config file; this endpoint deliberately offers only the research
+    /// path that needs an explicit operator action.
+    method: Option<String>,
+}
 
 fn command_response(v: Value) -> Response {
     let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -54,19 +59,41 @@ fn command_response(v: Value) -> Response {
     (status, Json(v)).into_response()
 }
 
+fn bad_request(message: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"ok": false, "error": message.into()})),
+    )
+        .into_response()
+}
+
 /// Start the dedicated analyzer. Configuration is read from `[spectrum]` by
 /// the fresh process; an empty JSON object is accepted for scripted clients.
+/// `{"method":"spectral-scan"}` instead asks for a one-run experimental
+/// override, without editing the operator's configuration file.
 pub async fn start(State(api): State<Arc<Api>>, body: axum::body::Bytes) -> Response {
-    if !body.is_empty() {
-        if let Err(e) = serde_json::from_slice::<Start>(&body) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"ok": false, "error": format!(
-                    "spectrum start takes an empty JSON object; edit [spectrum] in the config file: {e}"
-                )})),
-            )
-                .into_response();
+    let request = if body.is_empty() {
+        Start::default()
+    } else {
+        match serde_json::from_slice::<Start>(&body) {
+            Ok(request) => request,
+            Err(e) => {
+                return bad_request(format!(
+                    "invalid spectrum start request: {e}; expected an empty object or method=spectral-scan"
+                ));
+            }
         }
+    };
+    if let Some(method) = request.method.as_deref() {
+        if method != "spectral-scan" {
+            return bad_request(
+                "only method=spectral-scan can be requested here; edit [spectrum] for other methods",
+            );
+        }
+        return command_response(server::dispatch(
+            &api.shared,
+            json!({"cmd": "spectrum", "action": "experimental"}),
+        ));
     }
     command_response(server::dispatch(
         &api.shared,
