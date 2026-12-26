@@ -24,6 +24,7 @@
 //! is `rustrepeater survey <cfg> --seconds <n> --resume <mode>`. When that
 //! window closes, `main` re-execs back into `--resume`'s mode — a scan
 //! therefore cannot leave a repeater stopped unless someone asks for that.
+//! `Target::Spectrum` uses the same handoff for the RX-only analyzer.
 //!
 //! The loop cannot exec directly — a test that drives the loop would exec
 //! the test binary — so the loop only parks the [`Target`] and the caller in
@@ -40,21 +41,23 @@ pub enum Target {
     Same,
     /// Walk the `[survey]` grid for `secs`, then resume mode `resume`.
     Survey { secs: u64, resume: String },
+    /// Run the dedicated RX-only spectrum analyzer, then resume `resume`.
+    Spectrum { resume: String },
     /// Run as `mode`, with the survey's bounded window dropped — a scan
     /// stopped early must not leave the repeater on a deadline of its own.
     Mode(String),
 }
 
-/// The flags a scan start injects. A resume-exec strips them: the repeater it
-/// returns to is unbounded, and `--resume` surviving would make a plain
+/// The flags a passive-mode start injects. A resume-exec strips them: the mode
+/// it returns to is unbounded, and `--resume` surviving would make a plain
 /// `run` exit into an exec loop.
 const SCAN_FLAGS: [&str; 2] = ["--seconds", "--resume"];
 
 static PENDING: Mutex<Option<Target>> = Mutex::new(None);
 
-/// The mode a scan promises to return to (`--resume`), recorded by `main` so
-/// `dispatch("scan", action:"stop")` can name it instead of guessing from the
-/// flags the survey loop happens to have set.
+/// The mode a passive run promises to return to (`--resume`), recorded by
+/// `main` so its stop command can name it instead of guessing from the flags
+/// the loop happens to have set.
 static RESUME_MODE: Mutex<Option<String>> = Mutex::new(None);
 
 /// The loop's exit-path marker: "a restart was parked, the cooperative exit
@@ -159,6 +162,11 @@ pub fn exec_scan(secs: u64, resume: &str) -> ! {
     ))
 }
 
+/// Re-exec as the dedicated spectrum analyzer, preserving the mode to resume.
+pub fn exec_spectrum(resume: &str) -> ! {
+    exec_argv(&rewrite(&current_argv(), "spectrum", &["--resume", resume]))
+}
+
 /// Re-exec as `mode`, dropping the scan's window.
 pub fn exec_mode(mode: &str) -> ! {
     exec_argv(&rewrite(&current_argv(), mode, &[]))
@@ -171,6 +179,7 @@ pub fn apply(target: Target) -> ! {
     match target {
         Target::Same => reexec_self(),
         Target::Survey { secs, resume } => exec_scan(secs, &resume),
+        Target::Spectrum { resume } => exec_spectrum(&resume),
         Target::Mode(mode) => exec_mode(&mode),
     }
 }
@@ -306,5 +315,32 @@ mod tests {
             &[],
         );
         assert_eq!(strings(&got), ["rustrepeater", "monitor", "cfg.toml"]);
+    }
+
+    #[test]
+    fn spectrum_entry_and_exit_drop_the_other_modes_window() {
+        let entered = rewrite(
+            &argv(&["rustrepeater", "run", "cfg.toml"]),
+            "spectrum",
+            &["--resume", "run"],
+        );
+        assert_eq!(
+            strings(&entered),
+            ["rustrepeater", "spectrum", "cfg.toml", "--resume", "run"]
+        );
+        let resumed = rewrite(
+            &argv(&[
+                "rustrepeater",
+                "spectrum",
+                "cfg.toml",
+                "--seconds",
+                "30",
+                "--resume",
+                "run",
+            ]),
+            "monitor",
+            &[],
+        );
+        assert_eq!(strings(&resumed), ["rustrepeater", "monitor", "cfg.toml"]);
     }
 }

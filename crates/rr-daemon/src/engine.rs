@@ -1131,16 +1131,31 @@ fn relay_identity_notice(cfg: &Config, monitor: bool, my_id: Option<u32>) -> Opt
 /// because a repeater that stops half its radios keeps traffic moving into a
 /// black hole.
 #[derive(Debug, Clone, Default)]
-pub struct Stop(Arc<AtomicBool>);
+pub struct Stop {
+    requested: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+}
 
 impl Stop {
     /// Ask every loop holding this handle to finish its iteration and return.
     pub fn request(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.requested.store(true, Ordering::Relaxed);
+    }
+
+    /// Ask for process shutdown rather than a passive mode's resume. The
+    /// analyzer and survey both carry `--resume`; an API/CLI shutdown must not
+    /// mistake that cooperative exit for the end of a measurement window.
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        self.request();
     }
 
     pub fn requested(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.requested.load(Ordering::Relaxed)
+    }
+
+    pub fn shutdown_requested(&self) -> bool {
+        self.shutdown.load(Ordering::Relaxed)
     }
 
     /// Ask every loop holding this handle to stop once `after` has elapsed.
@@ -1575,6 +1590,10 @@ pub fn relay_run_view(
     // Say which mode this is: a monitor that transmits anyway is a bug this
     // project has already had, so the mode belongs on every status surface.
     shared.set_monitor(monitor);
+    // The analyzer card is available before it is started. Publish the file's
+    // plan in every run, not only in spectrum mode, so its pre-start axes and
+    // settings describe the configuration the next exec will read.
+    shared.spectrum_start(cfg.spectrum.clone());
     // One process serving several radios: a per-member mode switch or restart
     // would drop the other boards' scan state, so `dispatch` refuses both.
     shared.set_fabric(cfg.fabric);
@@ -8277,10 +8296,32 @@ fn survey_probe(
     p: &LoRaParams,
     symbols: u8,
 ) -> Result<bool> {
+    survey_probe_inner(radio, rxen, p, symbols, false)
+}
+
+/// The analyzer needs the transport error, not a timeout synthesized from a
+/// failed `GetIRQ`. The survey keeps its historical best-effort polling; the
+/// spectrum path opts into strict error propagation.
+fn spectrum_cad_probe(
+    radio: &mut rustmesh_radio::Radio,
+    rxen: u8,
+    p: &LoRaParams,
+    symbols: u8,
+) -> Result<bool> {
+    survey_probe_inner(radio, rxen, p, symbols, true)
+}
+
+fn survey_probe_inner(
+    radio: &mut rustmesh_radio::Radio,
+    rxen: u8,
+    p: &LoRaParams,
+    symbols: u8,
+    strict_errors: bool,
+) -> Result<bool> {
     radio
         .bus()
         .gpio_write(rxen, true)
-        .map_err(|e| anyhow::anyhow!("survey cad rxen: {e}"))?;
+        .context("survey cad rxen")?;
     radio.standby_rc().context("survey cad standby")?;
     radio
         .set_rf_frequency(p.freq_hz)
@@ -8311,12 +8352,20 @@ fn survey_probe(
     let deadline = Instant::now() + budget;
     let mut irq = 0u16;
     while Instant::now() < deadline {
-        irq = radio.irq_status().unwrap_or(0);
+        match radio.irq_status() {
+            Ok(next) => irq = next,
+            Err(e) if strict_errors => return Err(e).context("survey cad irq"),
+            Err(_) => irq = 0,
+        }
         if irq & IRQ_CAD_DONE != 0 {
             break;
         }
     }
-    radio.clear_irq(IRQ_ALL).ok();
+    if let Err(e) = radio.clear_irq(IRQ_ALL) {
+        if strict_errors {
+            return Err(e).context("survey cad clear");
+        }
+    }
     if irq & IRQ_CAD_DONE == 0 {
         anyhow::bail!("CAD_DONE did not arrive within {budget:?}");
     }
@@ -8724,6 +8773,10 @@ fn print_restart_intent(target: &crate::restart::Target, in_survey: bool) {
             "scan requested — stopping cooperatively, then walking the [survey] grid for \
              {secs}s; relaying is off meanwhile, and `{resume}` resumes when the window closes"
         ),
+        Target::Spectrum { resume } => println!(
+            "spectrum requested — stopping cooperatively, then starting the RX-only analyzer; \
+             relaying is off meanwhile, and `{resume}` resumes when analysis stops"
+        ),
         Target::Mode(mode) => {
             if in_survey {
                 println!(
@@ -8771,6 +8824,7 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
     // `survey_guard` refuses a fabric config before a radio opens, so this is
     // false here — but the flag exists for the same reason `monitor` does.
     shared.set_fabric(cfg.fabric);
+    shared.spectrum_start(cfg.spectrum.clone());
     shared.survey_start(targets.len(), sv.baseline_hz);
 
     // This run proved its own grid non-empty above, so a scan started from a
@@ -9209,6 +9263,583 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
     Ok(())
 }
 
+/// The dedicated RX-only spectrum analyzer. It uses the same cooperative mode
+/// handoff as survey mode: HTTP never touches the radio, and relaying resumes
+/// through `main` after the analyzer leaves.
+pub fn spectrum_run_stop(cfg: &Config, stop: Stop) -> Result<()> {
+    spectrum_run_view(cfg, stop, None)
+}
+
+/// Mutable context for one analyzer cycle. Keeping the link and stop handles
+/// together makes the per-frequency checks identical in every measurement
+/// method.
+struct SpectrumCycle<'a> {
+    plan: &'a crate::config::SpectrumConf,
+    freqs: &'a [u32],
+    shared: &'a server::Shared,
+    link: &'a mut LinkState,
+    stop: &'a Stop,
+}
+
+impl SpectrumCycle<'_> {
+    fn stopped(&self) -> bool {
+        self.stop.requested()
+            || self.shared.stop_requested()
+            || self.shared.restart_requested()
+            || self.link.lost
+    }
+
+    fn failed(&mut self, e: impl Into<anyhow::Error>) -> bool {
+        let e = e.into();
+        let lost = check_link(self.link, Some(self.shared), &e);
+        if !lost {
+            eprintln!("spectrum: measurement failed: {e:#}");
+        }
+        lost
+    }
+}
+
+fn spectrum_ts_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+fn spectrum_invalid_bin(freq_hz: u32) -> crate::spectrum::SpectrumBin {
+    crate::spectrum::SpectrumBin {
+        freq_hz,
+        ts_ms: spectrum_ts_ms(),
+        rssi_dbm: None,
+        min_dbm: None,
+        max_dbm: None,
+        samples: 0,
+        rejected: 1,
+        detected: None,
+    }
+}
+
+fn spectrum_bin_from_values(
+    freq_hz: u32,
+    mut values: Vec<i16>,
+    rejected: u32,
+) -> crate::spectrum::SpectrumBin {
+    values.sort_unstable();
+    let (min, max, median) = if values.is_empty() {
+        (None, None, None)
+    } else {
+        (
+            Some(values[0]),
+            Some(values[values.len() - 1]),
+            Some(values[values.len() / 2]),
+        )
+    };
+    crate::spectrum::SpectrumBin {
+        freq_hz,
+        ts_ms: spectrum_ts_ms(),
+        rssi_dbm: median,
+        min_dbm: min,
+        max_dbm: max,
+        samples: values.len() as u32,
+        rejected,
+        detected: None,
+    }
+}
+
+fn spectrum_params(plan: &crate::config::SpectrumConf, freq_hz: u32) -> LoRaParams {
+    survey_params(freq_hz, plan.sf, plan.bw_khz, plan.sync_word)
+}
+
+/// Read one frequency with the proven standby → tune → RX → settle → RSSI
+/// sequence. A failed command is an error; an implausible/out-of-RX read is a
+/// rejected sample, not a 0 dBm measurement.
+fn spectrum_read_bin(
+    radio: &mut rustmesh_radio::Radio,
+    rxen: u8,
+    plan: &crate::config::SpectrumConf,
+    freq_hz: u32,
+    stopped: impl Fn() -> bool,
+) -> Result<Option<crate::spectrum::SpectrumBin>> {
+    if stopped() {
+        return Ok(None);
+    }
+    radio.standby_rc().context("spectrum standby")?;
+    radio.set_rf_frequency(freq_hz).context("spectrum freq")?;
+    radio
+        .set_lora_params(&spectrum_params(plan, freq_hz))
+        .context("spectrum params")?;
+    enter_rx(radio, rxen, plan.dwell_ms.min(u32::MAX as u64) as u32).context("spectrum rx")?;
+    radio.bus().delay_ms(plan.settle_ms);
+    if stopped() {
+        return Ok(None);
+    }
+    let mut values = Vec::with_capacity(plan.samples as usize);
+    let mut rejected = 0u32;
+    for _ in 0..plan.samples {
+        if stopped() {
+            return Ok(None);
+        }
+        // A transport error is not a rejected RF sample: it is the link-loss
+        // signal the engine must handle. Only a successful status read that
+        // says "not RX" becomes a missing measurement.
+        let in_rx = is_rx_mode(radio.get_status().context("spectrum status")?);
+        if !in_rx {
+            rejected += 1;
+            continue;
+        }
+        match radio.get_rssi_inst() {
+            Ok(dbm) if rustmesh_sx1262::rssi_inst_plausible(dbm) => values.push(dbm),
+            // A successful but implausible value is a rejected RF sample. An
+            // Err is different: it may be a disconnected transport, and it
+            // must reach `check_link` rather than becoming a missing bin.
+            Ok(_) => rejected += 1,
+            Err(e) => return Err(e).context("spectrum rssi"),
+        }
+    }
+    radio
+        .standby_rc()
+        .context("spectrum standby after samples")?;
+    if stopped() {
+        return Ok(None);
+    }
+    Ok(Some(spectrum_bin_from_values(freq_hz, values, rejected)))
+}
+
+fn spectrum_make_sweep(
+    plan: &crate::config::SpectrumConf,
+    method: &str,
+    sweep_id: u64,
+    bins: Vec<crate::spectrum::SpectrumBin>,
+    power_bins: Option<Vec<u16>>,
+    center_freq_hz: Option<u32>,
+    note: Option<String>,
+) -> crate::spectrum::SpectrumSweep {
+    let (start, end) = match center_freq_hz {
+        Some(f) => (f, f),
+        None => {
+            if let (Some(first), Some(last)) = (bins.first(), bins.last()) {
+                (first.freq_hz, last.freq_hz)
+            } else {
+                // An experimental error has no bins. Keep the planned range,
+                // including explicit-frequency-only plans, rather than zero.
+                let planned = crate::spectrum::frequencies(plan);
+                (
+                    planned.first().copied().unwrap_or(0),
+                    planned.last().copied().unwrap_or(0),
+                )
+            }
+        }
+    };
+    crate::spectrum::SpectrumSweep {
+        seq: 0,
+        sweep_id,
+        ts_ms: spectrum_ts_ms(),
+        method: method.into(),
+        freq_start_hz: start,
+        freq_end_hz: end,
+        step_hz: plan.step_khz.saturating_mul(1000),
+        bw_khz: plan.bw_khz,
+        sf: plan.sf,
+        sync_word: plan.sync_word,
+        bins,
+        power_bins,
+        center_freq_hz,
+        note,
+    }
+}
+
+/// One complete RSSI sweep, published only after every frequency has had its
+/// chance to produce a bin. A stopped sweep is not published as complete.
+fn spectrum_rssi_sweep(
+    radio: &mut rustmesh_radio::Radio,
+    rxen: u8,
+    cycle: &mut SpectrumCycle<'_>,
+    sweep_id: u64,
+) -> bool {
+    let mut bins = Vec::with_capacity(cycle.freqs.len());
+    let mut invalid = false;
+    let mut failure: Option<String> = None;
+    for &freq in cycle.freqs {
+        if cycle.stopped() {
+            return false;
+        }
+        match spectrum_read_bin(radio, rxen, cycle.plan, freq, || cycle.stopped()) {
+            Ok(Some(bin)) => {
+                invalid |= bin.rssi_dbm.is_none();
+                bins.push(bin);
+            }
+            Ok(None) => return false,
+            Err(e) => {
+                let message = format!("{e:#}");
+                if cycle.failed(e) {
+                    return false;
+                }
+                invalid = true;
+                failure = Some(message);
+                bins.push(spectrum_invalid_bin(freq));
+            }
+        }
+    }
+    if let Err(e) = radio.standby_rc() {
+        let message = format!("{e:#}");
+        if cycle.failed(e) {
+            return false;
+        }
+        invalid = true;
+        failure = Some(message);
+    }
+    let note = if let Some(message) = failure {
+        Some(format!("one or more measurements failed: {message}"))
+    } else {
+        invalid.then(|| "one or more bins had no valid reading; see rejected counts".into())
+    };
+    cycle.shared.push_spectrum(spectrum_make_sweep(
+        cycle.plan, "rssi", sweep_id, bins, None, None, note,
+    ));
+    true
+}
+
+/// One complete CAD sweep. CAD detections are kept as booleans and never
+/// converted into invented dBm values.
+fn spectrum_cad_sweep(
+    radio: &mut rustmesh_radio::Radio,
+    rxen: u8,
+    cycle: &mut SpectrumCycle<'_>,
+    sweep_id: u64,
+) -> bool {
+    let mut bins = Vec::with_capacity(cycle.freqs.len());
+    let mut invalid = false;
+    let mut failure: Option<String> = None;
+    for &freq in cycle.freqs {
+        if cycle.stopped() {
+            return false;
+        }
+        let p = spectrum_params(cycle.plan, freq);
+        match spectrum_cad_probe(radio, rxen, &p, 2) {
+            Ok(hit) => bins.push(crate::spectrum::SpectrumBin {
+                freq_hz: freq,
+                ts_ms: spectrum_ts_ms(),
+                rssi_dbm: None,
+                min_dbm: None,
+                max_dbm: None,
+                samples: 1,
+                rejected: 0,
+                detected: Some(hit),
+            }),
+            Err(e) => {
+                let message = format!("{e:#}");
+                if cycle.failed(e) {
+                    return false;
+                }
+                invalid = true;
+                failure = Some(message);
+                bins.push(spectrum_invalid_bin(freq));
+            }
+        }
+    }
+    if let Err(e) = radio.standby_rc() {
+        let message = format!("{e:#}");
+        if cycle.failed(e) {
+            return false;
+        }
+        invalid = true;
+        failure = Some(message);
+    }
+    let note = if let Some(message) = failure {
+        Some(format!("one or more CAD visits failed: {message}"))
+    } else {
+        invalid.then(|| "one or more CAD visits did not complete".into())
+    };
+    cycle.shared.push_spectrum(spectrum_make_sweep(
+        cycle.plan, "cad", sweep_id, bins, None, None, note,
+    ));
+    true
+}
+
+/// One experimental patched scan at one center frequency. The returned values
+/// are power-histogram counts, not frequency bins and not calibrated dBm.
+fn spectrum_experimental_sweep(
+    radio: &mut rustmesh_radio::Radio,
+    cycle: &mut SpectrumCycle<'_>,
+    sweep_id: u64,
+) -> bool {
+    for &freq in cycle.freqs {
+        if cycle.stopped() {
+            return false;
+        }
+        // `None` is a requested stop, not a failed measurement. In particular,
+        // do not turn a half-finished patched scan into a published data row.
+        let result = (|| -> Result<Option<Vec<u16>>> {
+            radio
+                .prepare_spectral_scan(freq, 0x0A)
+                .context("experimental spectral-scan setup")?;
+            radio
+                .spectral_scan_start(
+                    cycle.plan.experimental_samples,
+                    rustmesh_sx1262::SPECTRAL_SCAN_WINDOW_DEFAULT,
+                    rustmesh_sx1262::SPECTRAL_SCAN_INTERVAL_DEFAULT,
+                )
+                .context("experimental spectral-scan start")?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if cycle.stopped() {
+                    // Stopping is more important than a clean abort response;
+                    // never touch a link that is already known to be lost.
+                    if !cycle.link.lost {
+                        let _ = radio.spectral_scan_abort();
+                    }
+                    return Ok(None);
+                }
+                let status = radio
+                    .spectral_scan_status()
+                    .context("experimental spectral-scan status")?;
+                if status == rustmesh_sx1262::SPECTRAL_SCAN_COMPLETED {
+                    break;
+                }
+                if status != rustmesh_sx1262::SPECTRAL_SCAN_ONGOING {
+                    anyhow::bail!("experimental spectral-scan unexpected status 0x{status:02x}");
+                }
+                if Instant::now() >= deadline {
+                    radio
+                        .spectral_scan_abort()
+                        .context("experimental spectral-scan abort")?;
+                    anyhow::bail!("experimental spectral scan did not complete within 10 s");
+                }
+                radio.bus().delay_ms(10);
+            }
+            let result = radio
+                .spectral_scan_result()
+                .context("experimental spectral-scan result")?;
+            radio
+                .spectral_scan_abort()
+                .context("experimental spectral-scan abort")?;
+            radio
+                .standby_rc()
+                .context("experimental spectral-scan standby")?;
+            Ok(Some(result.to_vec()))
+        })();
+        match result {
+            Ok(Some(power_bins)) => {
+                cycle.shared.push_spectrum(spectrum_make_sweep(
+                    cycle.plan,
+                    "spectral-scan",
+                    sweep_id,
+                    Vec::new(),
+                    Some(power_bins),
+                    Some(freq),
+                    Some("Experimental volatile patch; power histogram, not calibrated dBm".into()),
+                ));
+            }
+            Ok(None) => return false,
+            Err(e) => {
+                let message = e.to_string();
+                if cycle.failed(e) || cycle.stopped() {
+                    return false;
+                }
+                cycle.shared.push_spectrum(spectrum_make_sweep(
+                    cycle.plan,
+                    "spectral-scan",
+                    sweep_id,
+                    Vec::new(),
+                    None,
+                    Some(freq),
+                    Some(message),
+                ));
+            }
+        }
+    }
+    true
+}
+
+/// Prepare the one volatile patch used by the experimental method. A fresh
+/// radio handle is the reconnect case too: never assume the old patch survived.
+fn spectrum_experimental_setup(radio: &mut rustmesh_radio::Radio, freq_hz: u32) -> Result<()> {
+    radio
+        .prepare_spectral_scan(freq_hz, 0x0A)
+        .context("experimental spectral-scan setup")?;
+    radio.upload_spectral_scan_patch().context(
+        "experimental spectral-scan patch upload — upload again after every power cycle",
+    )?;
+    Ok(())
+}
+
+/// The analyzer loop with an optional shared view for integration tests.
+pub fn spectrum_run_view(
+    cfg: &Config,
+    stop: Stop,
+    view: Option<Arc<server::Shared>>,
+) -> Result<()> {
+    let plan = cfg.spectrum.clone();
+    crate::spectrum::validate(&plan).map_err(|e| anyhow::anyhow!(e))?;
+    let freqs = crate::spectrum::frequencies(&plan);
+    if freqs.is_empty() {
+        anyhow::bail!("spectrum: the plan contains no frequencies");
+    }
+    if cfg.is_fabric() {
+        anyhow::bail!(
+            "spectrum owns one radio — a [[radios]] fabric cannot be paused one member at a time"
+        );
+    }
+    let spec = cfg.radio_spec();
+    let mut radio = open_radio(&spec)?;
+    let rxen = cfg.radio.pins.rxen;
+    // Upload before opening any listener or publisher: a failed experimental
+    // setup must not leave a half-started API or bus behind.
+    if plan.method == "spectral-scan" {
+        spectrum_experimental_setup(&mut radio, freqs[0])?;
+        println!("spectrum: experimental volatile patch uploaded; hardware validation required");
+    }
+    let shared = view.unwrap_or_else(|| {
+        Arc::new(server::Shared::with_stop(
+            &cfg.radio.name,
+            Vec::new(),
+            stop.clone(),
+        ))
+    });
+    shared.set_monitor(false);
+    shared.set_survey(false);
+    shared.set_spectrum(true);
+    shared.set_fabric(cfg.fabric);
+    shared.note_survey_grid(!survey_targets(&cfg.survey).is_empty());
+    shared.note_mode_memory(cfg.state.path.is_some());
+    // There is no TX channel in this mode. The dispatch refusal happens before
+    // this list is consulted, and an empty list must not look like an armed TX.
+    shared.note_tx_channels(Vec::new());
+    shared.spectrum_start(plan.clone());
+    let mut run = Run::new(cfg);
+    survey_restore(cfg, &mut run, &shared);
+    push_config_source(cfg, Some(&shared));
+    if let Some(port) = cfg.server.port {
+        server::start(port, shared.clone())
+            .unwrap_or_else(|e| eprintln!("companion socket disabled: {e}"));
+    }
+    if let Err(e) = crate::web::start(cfg, shared.clone()) {
+        eprintln!("web API disabled: {e}");
+    }
+    let publisher = match crate::mqtt::start(cfg, shared.clone(), stop.clone()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mqtt publisher disabled: {e}");
+            None
+        }
+    };
+
+    println!(
+        "spectrum: RX-only analyzer, {} frequency point(s), method={}, SF{}/{}k, step {} kHz",
+        freqs.len(),
+        plan.method,
+        plan.sf,
+        plan.bw_khz,
+        plan.step_khz
+    );
+    println!(
+        "spectrum: relaying and transmits are off; sequential sweeps are not a simultaneous FFT"
+    );
+    let mut link = LinkState::new();
+    let mut restart_target: Option<crate::restart::Target> = None;
+    let mut sweep_id = 0u64;
+    loop {
+        if stop.requested() || shared.stop_requested() {
+            println!("stopping on request");
+            break;
+        }
+        if let Some(target) = shared.take_restart() {
+            if cfg.fabric {
+                let line =
+                    "  restart refused: a [[radios]] fabric cannot be paused one member at a time";
+                eprintln!("{line}");
+                shared.push_tx("tx-refused", line);
+                continue;
+            }
+            if matches!(
+                &target,
+                crate::restart::Target::Survey { .. } | crate::restart::Target::Spectrum { .. }
+            ) {
+                let line = "  restart refused: spectrum mode cannot be nested inside another passive mode; stop the analyzer first";
+                eprintln!("{line}");
+                shared.push_tx("tx-refused", line);
+                continue;
+            }
+            // This is an analyzer exit, not a survey window ending early.
+            print_restart_intent(&target, false);
+            restart_target = Some(target);
+            break;
+        }
+        if link.lost {
+            if Instant::now() < link.next_try {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            link.next_try = Instant::now() + RECONNECT_RETRY;
+            match open_radio(&spec) {
+                Ok(mut fresh) => {
+                    if plan.method == "spectral-scan" {
+                        if let Err(e) = spectrum_experimental_setup(&mut fresh, freqs[0]) {
+                            link.attempts += 1;
+                            link.note_attempt(Some(&shared));
+                            eprintln!(
+                                "  experimental radio reopen failed (attempt {}): {e:#}",
+                                link.attempts
+                            );
+                            continue;
+                        }
+                    }
+                    radio = fresh;
+                    link.lost = false;
+                    publish_up(&link, Some(&shared));
+                }
+                Err(e) => {
+                    link.attempts += 1;
+                    link.note_attempt(Some(&shared));
+                    eprintln!("  radio reopen failed (attempt {}): {e:#}", link.attempts);
+                }
+            }
+            continue;
+        }
+        if let Some(req) = shared.take_tx() {
+            let line = format!(
+                "  tx refused: spectrum mode is RX only ({} {:?} not sent)",
+                req.protocol, req.text
+            );
+            eprintln!("{line}");
+            shared.push_tx("tx-refused", &line);
+        }
+
+        let mut cycle = SpectrumCycle {
+            plan: &plan,
+            freqs: &freqs,
+            shared: &shared,
+            link: &mut link,
+            stop: &stop,
+        };
+        for method in crate::spectrum::methods(&plan) {
+            sweep_id += 1;
+            let completed = match method {
+                "rssi" => spectrum_rssi_sweep(&mut radio, rxen, &mut cycle, sweep_id),
+                "cad" => spectrum_cad_sweep(&mut radio, rxen, &mut cycle, sweep_id),
+                "spectral-scan" => spectrum_experimental_sweep(&mut radio, &mut cycle, sweep_id),
+                _ => false,
+            };
+            if !completed || cycle.stopped() {
+                break;
+            }
+        }
+        if cycle.stopped() {
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    flush_state(cfg, &mut run, Some(&shared));
+    if let Some(publisher) = publisher {
+        publisher.finish(crate::mqtt::GOODBYE_GRACE);
+    }
+    if let Some(target) = restart_target {
+        crate::restart::mark_pending(target);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9306,6 +9937,27 @@ cr = 5
         assert!(
             radio.bus().gpio_read(rxen).expect("read RXEN after pulse"),
             "the pulse must restore RXEN high, or the FEM stays out of RX"
+        );
+    }
+
+    #[test]
+    fn shutdown_is_distinct_from_a_passive_window_expiry() {
+        let stop = Stop::default();
+        let other_handle = stop.clone();
+        stop.request();
+        assert!(other_handle.requested());
+        assert!(
+            !other_handle.shutdown_requested(),
+            "a timer or signal stop must still be allowed to resume"
+        );
+
+        let shutdown = Stop::default();
+        let other_handle = shutdown.clone();
+        shutdown.request_shutdown();
+        assert!(other_handle.requested());
+        assert!(
+            other_handle.shutdown_requested(),
+            "API/CLI shutdown must not exec the passive mode's --resume target"
         );
     }
 
@@ -16378,5 +17030,296 @@ path = "{state_s}"
             !lines.iter().any(|l| l.contains("trace ends here")),
             "and the log says nothing about an end: {lines:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod spectrum_tests {
+    use super::*;
+    use std::thread;
+
+    fn wait_for(mut predicate: impl FnMut() -> bool) -> bool {
+        for _ in 0..300 {
+            if predicate() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn a_spectrum_sweep_associates_samples_with_frequency_and_never_transmits() {
+        let tag = "rr-spectrum-sim";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 1
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 902000000
+bw_khz = 250
+sf = 7
+cr = 5
+
+[spectrum]
+band = [902000000, 902250000]
+step_khz = 250
+bw_khz = 250
+sf = 7
+sync_word = 0x24B4
+samples = 2
+dwell_ms = 20
+settle_ms = 1
+history = 16
+method = "rssi"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        let air = rustmesh_sim::medium(tag);
+        let stop = Stop::default();
+        let shared = Arc::new(server::Shared::with_stop("sim", Vec::new(), stop.clone()));
+        let run = {
+            let cfg = cfg.clone();
+            let stop = stop.clone();
+            let shared = shared.clone();
+            thread::spawn(move || spectrum_run_view(&cfg, stop, Some(shared)))
+        };
+        assert!(wait_for(|| air.node_count() > 0), "sim board did not open");
+        assert!(air.set_spectrum_floor(0, 902_000_000, -40));
+        assert!(air.set_spectrum_floor(0, 902_250_000, -90));
+        assert!(
+            wait_for(|| !shared.spectrum_view().sweeps.is_empty()),
+            "no completed spectrum sweep"
+        );
+        let view = shared.spectrum_view();
+        let sweep = view.sweeps.last().expect("one sweep");
+        assert_eq!(sweep.method, "rssi");
+        assert_eq!(sweep.sync_word, 0x24B4);
+        assert_eq!(sweep.bins.len(), 2);
+        assert!(sweep.bins.iter().all(|b| b.ts_ms > 0));
+        let loud = sweep
+            .bins
+            .iter()
+            .find(|b| b.freq_hz == 902_000_000)
+            .expect("first bin");
+        let quiet = sweep
+            .bins
+            .iter()
+            .find(|b| b.freq_hz == 902_250_000)
+            .expect("second bin");
+        assert!(
+            loud.rssi_dbm.is_some_and(|v| (-44..=-36).contains(&v)),
+            "loud bin: {loud:?}"
+        );
+        assert!(
+            quiet.rssi_dbm.is_some_and(|v| (-94..=-86).contains(&v)),
+            "quiet bin: {quiet:?}"
+        );
+        assert!(loud.samples > 0 && quiet.samples > 0);
+        assert!(
+            air.aired(0).is_empty(),
+            "analyzer transmitted: {:?}",
+            air.aired(0)
+        );
+
+        // An absent RSSI opcode is missing evidence, never a 0 dBm trace point.
+        assert!(air.set_rssi_inst_absent(0, true));
+        assert!(
+            wait_for(|| shared.spectrum_view().sweeps.len() > 1),
+            "no second sweep after the RSSI read was disabled"
+        );
+        let missing = shared
+            .spectrum_view()
+            .sweeps
+            .last()
+            .cloned()
+            .expect("second sweep");
+        assert!(missing.bins.iter().all(|b| b.rssi_dbm.is_none()));
+        assert!(missing
+            .bins
+            .iter()
+            .all(|b| b.samples == 0 && b.rejected > 0));
+        assert!(missing
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("no valid reading")));
+        assert!(
+            air.aired(0).is_empty(),
+            "analyzer transmitted: {:?}",
+            air.aired(0)
+        );
+
+        // A pulled board is a transport failure, not a sweep full of missing
+        // RSSI readings. The loop must publish the link state and stop touching
+        // the chip until the replug.
+        assert!(air.pull(0), "pull the simulated board");
+        assert!(
+            wait_for(|| shared.radio_link().state == "lost"),
+            "the RSSI transport error did not reach the link classifier"
+        );
+        let at_loss = shared.spectrum_view().sweeps.len();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            shared.spectrum_view().sweeps.len(),
+            at_loss,
+            "a disconnected board published a misleading sweep"
+        );
+        assert!(air.replug(0), "replug the simulated board");
+        assert!(
+            wait_for(|| shared.radio_link().state == "up"),
+            "the analyzer did not recover its radio link"
+        );
+        stop.request();
+        run.join()
+            .expect("analyzer exits")
+            .expect("clean analyzer stop");
+    }
+
+    #[test]
+    fn a_cad_transport_loss_is_not_a_clear_sweep() {
+        let tag = "rr-spectrum-cad-link";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 1
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 902000000
+bw_khz = 250
+sf = 7
+cr = 5
+
+[spectrum]
+freqs = [902000000]
+band = []
+bw_khz = 250
+sf = 7
+method = "cad"
+history = 16
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        let air = rustmesh_sim::medium(tag);
+        let stop = Stop::default();
+        let shared = Arc::new(server::Shared::with_stop("sim", Vec::new(), stop.clone()));
+        let run = {
+            let cfg = cfg.clone();
+            let stop = stop.clone();
+            let shared = shared.clone();
+            thread::spawn(move || spectrum_run_view(&cfg, stop, Some(shared)))
+        };
+        assert!(
+            wait_for(|| !shared.spectrum_view().sweeps.is_empty()),
+            "the CAD simulator did not complete a sweep"
+        );
+        assert!(air.pull(0), "pull the simulated board");
+        assert!(
+            wait_for(|| shared.radio_link().state == "lost"),
+            "CAD hid the transport error behind a timeout"
+        );
+        let at_loss = shared.spectrum_view().sweeps.len();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            shared.spectrum_view().sweeps.len(),
+            at_loss,
+            "a disconnected CAD visit was published as no detection"
+        );
+        assert!(air.replug(0), "replug the simulated board");
+        assert!(
+            wait_for(|| shared.radio_link().state == "up"),
+            "the CAD analyzer did not recover"
+        );
+        stop.request();
+        run.join()
+            .expect("analyzer exits")
+            .expect("clean analyzer stop");
+    }
+
+    #[test]
+    fn the_experimental_scan_is_separate_power_bin_evidence_and_never_transmits() {
+        let tag = "rr-spectrum-experimental-sim";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 1
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 902000000
+bw_khz = 250
+sf = 7
+cr = 5
+
+[spectrum]
+freqs = [902000000]
+band = []
+bw_khz = 250
+sf = 7
+method = "spectral-scan"
+experimental_samples = 16
+history = 16
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        let air = rustmesh_sim::medium(tag);
+        let stop = Stop::default();
+        let shared = Arc::new(server::Shared::with_stop("sim", Vec::new(), stop.clone()));
+        let run = {
+            let cfg = cfg.clone();
+            let stop = stop.clone();
+            let shared = shared.clone();
+            thread::spawn(move || spectrum_run_view(&cfg, stop, Some(shared)))
+        };
+        assert!(
+            wait_for(|| shared
+                .spectrum_view()
+                .sweeps
+                .iter()
+                .any(|s| s.power_bins.is_some())),
+            "the experimental simulator produced no power histogram"
+        );
+        let sweep = shared
+            .spectrum_view()
+            .sweeps
+            .into_iter()
+            .find(|s| s.power_bins.is_some())
+            .expect("power sweep");
+        assert_eq!(sweep.method, "spectral-scan");
+        assert!(
+            sweep.bins.is_empty(),
+            "power bins must not become frequency bins"
+        );
+        assert_eq!(sweep.power_bins.as_ref().map(Vec::len), Some(33));
+        assert_eq!(sweep.center_freq_hz, Some(902_000_000));
+        assert!(sweep
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("not calibrated dBm")));
+        assert!(air.aired(0).is_empty(), "experimental analyzer transmitted");
+        stop.request();
+        run.join()
+            .expect("analyzer exits")
+            .expect("clean analyzer stop");
     }
 }

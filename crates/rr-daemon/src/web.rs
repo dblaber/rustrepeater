@@ -41,6 +41,7 @@ mod relay_api;
 mod scan_api;
 pub(crate) mod slots_api;
 mod snoop_api;
+mod spectrum_api;
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
@@ -111,6 +112,12 @@ pub const ROUTES: &[(&str, Method)] = &[
     // missing, through the config API's single write path.
     ("/api/scan/start", Method::POST),
     ("/api/scan/stop", Method::POST),
+    // Dedicated RX-only spectrum analyzer: current plan/history, mode switch,
+    // and the completed-sweep websocket. Readers never touch the radio.
+    ("/api/spectrum", Method::GET),
+    ("/api/spectrum/events", Method::GET),
+    ("/api/spectrum/start", Method::POST),
+    ("/api/spectrum/stop", Method::POST),
     ("/api/config", Method::GET),
     ("/api/config/effective", Method::GET),
     ("/api/config/validate", Method::POST),
@@ -296,6 +303,7 @@ pub fn start(cfg: &Config, shared: Arc<Shared>) -> Result<()> {
     // API does not build frames nobody will read.
     let _ = shared.attach_live(cfg.web.live_capacity);
     let _ = shared.attach_snoop_live(cfg.web.live_capacity.max(64));
+    let _ = shared.attach_spectrum_live(cfg.web.live_capacity.max(64));
     println!(
         "web API: http://{bound}{} — REST + /api/events, contract at /openapi.json",
         credential_note(admin_secret.as_ref())
@@ -404,6 +412,10 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/scan", get(scan_api::scan))
         .route("/scan/start", post(scan_api::post_start))
         .route("/scan/stop", post(scan_api::post_stop))
+        .route("/spectrum", get(spectrum_api::spectrum))
+        .route("/spectrum/events", get(spectrum_api::stream))
+        .route("/spectrum/start", post(spectrum_api::start))
+        .route("/spectrum/stop", post(spectrum_api::stop))
         .route("/config", get(config_api::get_config))
         .route("/config/effective", get(config_api::effective))
         .route("/config/validate", post(config_api::validate))
@@ -674,7 +686,9 @@ fn reply(v: Value) -> Response {
     let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let status = match (ok, v.get("code").and_then(Value::as_str)) {
         (true, _) => StatusCode::OK,
-        (false, Some("monitor")) | (false, Some("survey")) => StatusCode::CONFLICT,
+        (false, Some("monitor" | "survey" | "spectrum" | "analyzing" | "scanning" | "fabric")) => {
+            StatusCode::CONFLICT
+        }
         (false, _) => StatusCode::BAD_REQUEST,
     };
     (status, Json(v)).into_response()
@@ -710,13 +724,7 @@ async fn index(
         "built_epoch": crate::buildinfo::built_epoch(),
         "libs": crate::buildinfo::libs_view(),
         "radio": api.shared.radio,
-        "mode": if api.shared.is_survey() {
-            "survey"
-        } else if api.shared.is_monitor() {
-            "monitor"
-        } else {
-            "run"
-        },
+        "mode": api.shared.mode_name(),
         // Either credential opens the API, so either one makes this true — the
         // same rule `config_api::summary` states, and the same token-only mistake
         // it records making: a password-guarded listener is not an open one.
@@ -958,6 +966,7 @@ cr = 5
         // path needs the same, since `subscribe()` is `None` without it.
         let _ = shared.attach_live(c.web.live_capacity);
         let _ = shared.attach_snoop_live(c.web.live_capacity.max(64));
+        let _ = shared.attach_spectrum_live(c.web.live_capacity.max(64));
         // Whatever credential the fixture's `[web]` table names is what the
         // listener is armed with — `None` for the fixtures that name none, which
         // is the point of several of them.

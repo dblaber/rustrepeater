@@ -1,0 +1,344 @@
+import { useEffect, useMemo, useState } from "react";
+import { freqMHz } from "../format";
+import type { SpectrumApi } from "../hooks/useSpectrum";
+import type { RadioLink, SpectrumBin, SpectrumConf, SpectrumSweep } from "../api";
+import "../styles/spectrum.css";
+
+const W = 720;
+const TRACE_H = 220;
+const WATERFALL_ROWS = 32;
+
+function dbm(v: number | null | undefined): string {
+  return v === null || v === undefined ? "—" : `${v} dBm`;
+}
+
+function methodName(method: string): string {
+  if (method === "cad") return "CAD activity";
+  if (method === "spectral-scan") return "Experimental scan";
+  return "RSSI sweep";
+}
+
+function timeOf(sweep: SpectrumSweep | undefined): string {
+  if (!sweep) return "no sweep yet";
+  return new Date(sweep.ts_ms).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function validLevels(bins: SpectrumBin[]): number[] {
+  return bins.flatMap((b) => (b.rssi_dbm === null ? [] : [b.rssi_dbm]));
+}
+
+function rangeOf(bins: SpectrumBin[]): [number, number] {
+  if (bins.length === 0) return [902_000_000, 928_000_000];
+  return [bins[0].freq_hz, bins[bins.length - 1].freq_hz];
+}
+
+/** The plan's axis when no completed sweep exists yet. An empty band is an
+ * explicit frequencies-only plan, not a request for the default band. */
+function plannedRange(plan: SpectrumConf | undefined): [number, number] {
+  const frequencies = [...(plan?.freqs ?? [])];
+  const band = plan?.band;
+  if (band && band.length === 2) {
+    const step = Math.max(1, (plan?.step_khz ?? 250) * 1000);
+    for (let f = band[0]; f <= band[1]; f += step) frequencies.push(f);
+  }
+  if (frequencies.length === 0) return [902_000_000, 928_000_000];
+  frequencies.sort((a, b) => a - b);
+  return [frequencies[0], frequencies[frequencies.length - 1]];
+}
+
+/** Keep the loudest bin when several frequencies share one screen column. */
+function columns(bins: SpectrumBin[], max = 120): SpectrumBin[] {
+  if (bins.length <= max) return bins;
+  const size = bins.length / max;
+  return Array.from({ length: max }, (_, i) => {
+    const group = bins.slice(Math.floor(i * size), Math.max(Math.floor(i * size) + 1, Math.floor((i + 1) * size)));
+    return group.reduce((best, b) => {
+      if (!best) return b;
+      if (b.detected === true) return b;
+      if (best.detected === true) return best;
+      return (b.rssi_dbm ?? -999) > (best.rssi_dbm ?? -999) ? b : best;
+    }, null as SpectrumBin | null) ?? group[0];
+  });
+}
+
+function Trace({
+  sweep,
+  plan,
+  method,
+}: {
+  sweep?: SpectrumSweep;
+  plan?: SpectrumConf;
+  method: string;
+}) {
+  const bins = sweep ? columns(sweep.bins) : [];
+  const [lo, hi] = bins.length ? rangeOf(bins) : plannedRange(plan);
+  const levels = validLevels(bins);
+  const isCad = (sweep?.method ?? method) === "cad";
+  const min = levels.length ? Math.min(...levels) : -110;
+  const max = levels.length ? Math.max(...levels) : -70;
+  const floor = Math.min(min, max - 30);
+  const ceiling = Math.max(max, floor + 30);
+  const x = (f: number) => (hi === lo ? W / 2 : ((f - lo) / (hi - lo)) * W);
+  const y = (v: number) => TRACE_H - ((v - floor) / (ceiling - floor)) * TRACE_H;
+  const points = bins
+    .map((b, i) => ({ b, i, px: x(b.freq_hz), py: b.rssi_dbm === null ? null : y(b.rssi_dbm) }))
+    .filter((p) => p.py !== null);
+  // A missing bin is a gap, not permission to draw a line through it.
+  const pathSegments: string[] = [];
+  let segment: string[] = [];
+  for (const b of bins) {
+    const py = b.rssi_dbm === null ? null : y(b.rssi_dbm);
+    if (py === null) {
+      if (segment.length) pathSegments.push(segment.join(" "));
+      segment = [];
+      continue;
+    }
+    segment.push(`${segment.length ? "L" : "M"} ${x(b.freq_hz).toFixed(2)} ${py.toFixed(2)}`);
+  }
+  if (segment.length) pathSegments.push(segment.join(" "));
+  const path = pathSegments.join(" ");
+  const peak = points.reduce<(typeof points)[number] | null>((best, p) => {
+    if (!best || (p.b.rssi_dbm ?? -999) > (best.b.rssi_dbm ?? -999)) return p;
+    return best;
+  }, null);
+
+  return (
+    <div className="spectrum-plot">
+      <div className="spectrum-y" aria-hidden="true">
+        <span>{dbm(ceiling)}</span>
+        <span>{dbm(floor)}</span>
+      </div>
+      <svg
+        viewBox={`0 0 ${W} ${TRACE_H}`}
+        preserveAspectRatio="none"
+        role="img"
+        aria-label={`${methodName(sweep?.method ?? method)} from ${freqMHz(lo)} to ${freqMHz(hi)} MHz${sweep ? "" : " — no completed sweep"}`}
+      >
+        <title>{`${methodName(sweep?.method ?? method)}; peak ${peak ? dbm(peak.b.rssi_dbm) : "not measured"}`}</title>
+        {[0.25, 0.5, 0.75].map((p) => (
+          <line key={p} x1="0" x2={W} y1={TRACE_H * p} y2={TRACE_H * p} className="spectrum-grid" />
+        ))}
+        {isCad ? (
+          bins.map((b) => (
+            <g key={b.freq_hz}>
+              <line x1={x(b.freq_hz)} x2={x(b.freq_hz)} y1="0" y2={TRACE_H} className="spectrum-grid" />
+              {b.detected === true ? (
+                <circle cx={x(b.freq_hz)} cy={TRACE_H / 2} r="5" className="spectrum-hit" />
+              ) : b.detected === false ? (
+                <circle cx={x(b.freq_hz)} cy={TRACE_H / 2} r="2" className="spectrum-clear" />
+              ) : null}
+            </g>
+          ))
+        ) : (
+          <>
+            <path d={path} className="spectrum-trace" />
+            {peak ? <circle cx={peak.px} cy={peak.py!} r="4" className="spectrum-peak" /> : null}
+          </>
+        )}
+      </svg>
+      <div className="spectrum-x" aria-hidden="true">
+        <span>{freqMHz(lo)} MHz</span>
+        <span>{freqMHz((lo + hi) / 2)} MHz</span>
+        <span>{freqMHz(hi)} MHz</span>
+      </div>
+      <div className="spectrum-legend">
+        {isCad ? (
+          <><span className="spectrum-key hit">● detected</span><span className="spectrum-key clear">○ clear</span><span>— no reading</span></>
+        ) : (
+          <><span className="spectrum-key trace">— median RSSI</span><span className="spectrum-key peak">● peak</span><span>— no reading</span></>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Waterfall({ sweeps }: { sweeps: SpectrumSweep[] }) {
+  const rows = sweeps.slice(-WATERFALL_ROWS).reverse();
+  const all = rows.flatMap((s) => validLevels(s.bins));
+  const floor = all.length ? Math.min(...all) : -110;
+  const ceiling = all.length ? Math.max(...all, floor + 20) : -70;
+  const height = 180;
+  return (
+    <div className="spectrum-waterfall" aria-label="Waterfall of recent sweeps">
+      <svg viewBox={`0 0 ${W} ${height}`} preserveAspectRatio="none" role="img" aria-label="Frequency by time waterfall">
+        <title>Newest sweep at the top; colour shows RSSI relative to the measured range</title>
+        {rows.map((sweep, row) => {
+          const bins = columns(sweep.bins);
+          const width = bins.length ? W / bins.length : W;
+          return bins.map((b, col) => {
+            const value = b.rssi_dbm;
+            const isCad = sweep.method === "cad";
+            const opacity = value === null
+              ? (isCad ? 0.35 : 0.25)
+              : Math.max(0.08, Math.min(0.95, (value - floor) / Math.max(1, ceiling - floor)));
+            const tone = b.detected === true
+              ? "spectrum-water-hit"
+              : b.detected === false ? "spectrum-clear" : value === null ? "spectrum-missing" : "spectrum-water";
+            return (
+              <rect
+                key={`${sweep.seq}-${b.freq_hz}`}
+                x={(col * width).toFixed(2)}
+                y={(row * (height / Math.max(1, rows.length))).toFixed(2)}
+                width={Math.max(0.5, width - 0.25).toFixed(2)}
+                height={(height / Math.max(1, rows.length) - 0.25).toFixed(2)}
+                className={tone}
+                fillOpacity={opacity}
+              >
+                <title>{`${timeOf(sweep)} · ${freqMHz(b.freq_hz)} MHz · ${dbm(value)}${b.detected === true ? " · CAD detected" : ""}`}</title>
+              </rect>
+            );
+          });
+        })}
+      </svg>
+      <div className="spectrum-x" aria-hidden="true">
+        <span>{rows.length ? freqMHz(rangeOf(rows[rows.length - 1].bins)[0]) : "—"} MHz</span>
+        <span>newest at top · older below</span>
+        <span>{rows.length ? freqMHz(rangeOf(rows[rows.length - 1].bins)[1]) : "—"} MHz</span>
+      </div>
+    </div>
+  );
+}
+
+function PowerHistogram({ sweep }: { sweep: SpectrumSweep }) {
+  const values = sweep.power_bins ?? [];
+  const max = Math.max(1, ...values);
+  const center = sweep.center_freq_hz === null ? "" : ` at ${freqMHz(sweep.center_freq_hz)} MHz`;
+  return (
+    <div className="spectrum-power" role="img" aria-label={`Experimental 33-bin power histogram${center}`}>
+      <svg viewBox="0 0 660 180" preserveAspectRatio="none">
+        <title>{`Power-bin counts${center}, not frequency and not calibrated dBm`}</title>
+        {values.map((v, i) => {
+          const h = (v / max) * 160;
+          return <rect key={i} x={i * 20} y={170 - h} width="16" height={h} className="spectrum-power-bar"><title>{`bin ${i}: ${v} samples`}</title></rect>;
+        })}
+      </svg>
+      <div className="spectrum-x"><span>{center ? `${center} · ` : ""}bin 0 · reference only</span><span>33 power bins · counts, not dBm</span><span>bin 32</span></div>
+    </div>
+  );
+}
+
+export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLink?: RadioLink }) {
+  const { view, status, error, pending } = api;
+  const [method, setMethod] = useState("rssi");
+  const [center, setCenter] = useState<number | null>(null);
+  useEffect(() => {
+    const configured = view?.plan.method;
+    if (configured === "cad" || configured === "spectral-scan") setMethod(configured);
+    else if (configured === "rssi" || configured === "both") setMethod("rssi");
+  }, [view?.plan.method]);
+
+  const sweeps = useMemo(
+    () => (view?.sweeps ?? []).filter((s) => s.method === method),
+    [view?.sweeps, method],
+  );
+  const centers = useMemo(
+    () => Array.from(new Set(sweeps.map((s) => s.center_freq_hz).filter((f): f is number => f !== null)))
+      .sort((a, b) => a - b),
+    [sweeps],
+  );
+  const activeCenter = center !== null && centers.includes(center)
+    ? center
+    : centers[centers.length - 1] ?? null;
+  const latest = method === "spectral-scan"
+    ? sweeps.filter((s) => s.center_freq_hz === activeCenter).at(-1)
+    : sweeps[sweeps.length - 1];
+  const levels = latest ? validLevels(latest.bins) : [];
+  const peak = latest?.bins
+    .filter((b) => b.rssi_dbm !== null)
+    .reduce<SpectrumBin | null>((best, b) => {
+      if (!best || (b.rssi_dbm ?? -999) > (best.rssi_dbm ?? -999)) return b;
+      return best;
+    }, null) ?? null;
+  const floor = levels.length ? [...levels].sort((a, b) => a - b)[Math.floor(levels.length / 2)] : null;
+  const detected = latest?.bins.filter((b) => b.detected === true).length ?? 0;
+  const measured = latest?.bins.filter((b) => b.samples > 0).length ?? 0;
+  const linkLost = radioLink?.state === "lost";
+  const stale = linkLost || (status !== "live" && latest !== undefined);
+  const top = latest?.bins
+    .filter((b) => b.rssi_dbm !== null)
+    .sort((a, b) => (b.rssi_dbm ?? 0) - (a.rssi_dbm ?? 0))
+    .slice(0, 5) ?? [];
+
+  return (
+    <section className="spectrum-card card pad" aria-labelledby="spectrum-title">
+      <div className="section-title">
+        <h2 id="spectrum-title">Spectrum analyzer</h2>
+        <span className="hist-label">live sequential RX sweeps</span>
+        <span className="rule" />
+        <div className="spectrum-actions">
+          <button
+            type="button"
+            className="btn sm"
+            disabled={pending !== null || status === "offline"}
+            onClick={() => void (view?.active ? api.stop() : api.start())}
+          >
+            {pending === "start" ? "Starting…" : pending === "stop" ? "Stopping…" : status === "offline" ? "Analyzer offline" : view?.active ? "Stop analyzer" : "Start analyzer"}
+          </button>
+        </div>
+      </div>
+      <div className="spectrum-toolbar">
+        <div className="window-pick" role="group" aria-label="spectrum measurement">
+          {(["rssi", "cad", "spectral-scan"] as const).map((m) => (
+            <button key={m} type="button" className={`btn sm ghost${method === m ? " on" : ""}`} aria-pressed={method === m} onClick={() => setMethod(m)}>
+              {methodName(m)}
+            </button>
+          ))}
+        </div>
+        {method === "spectral-scan" && centers.length > 0 ? (
+          <label className="spectrum-center">
+            <span>Center</span>
+            <select
+              aria-label="Experimental center frequency"
+              value={activeCenter ?? ""}
+              onChange={(event) => setCenter(Number(event.target.value))}
+            >
+              {centers.map((frequency) => (
+                <option key={frequency} value={frequency}>{freqMHz(frequency)} MHz</option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+        <span className={`spectrum-status ${status}${stale ? " stale" : ""}`}>
+          <b>{pending ? "switching" : linkLost ? "radio lost" : status}</b> · {pending ? (pending === "start" ? "starting analyzer" : "resuming previous mode") : linkLost ? "showing the last sweep" : stale ? "stale · stream offline" : view?.active ? "analyzing" : "idle"}
+        </span>
+      </div>
+      {error ? <div className="notice spectrum-error" role="status">{error}</div> : null}
+      <div className="spectrum-stats">
+        <div><span>Peak</span><b>{peak ? dbm(peak.rssi_dbm) : "—"}</b><small>{peak ? `${freqMHz(peak.freq_hz)} MHz` : "not measured"}</small></div>
+        <div><span>Floor</span><b>{dbm(floor)}</b><small>median of valid bins</small></div>
+        <div><span>CAD hits</span><b>{method === "cad" ? detected : "—"}</b><small>{method === "cad" ? `${measured} measured bins` : "RSSI view"}</small></div>
+        <div><span>Updated</span><b>{timeOf(latest)}</b><small>{latest ? `sweep ${latest.sweep_id} · seq ${latest.seq}` : "waiting for first sweep"}</small></div>
+      </div>
+      {method === "spectral-scan" ? (
+        latest?.power_bins?.length ? <PowerHistogram sweep={latest} /> : (
+          <div className="chart-empty">
+            {latest ? "The latest experimental sweep has no power-bin result." : `No completed experimental sweep yet${activeCenter !== null ? ` at ${freqMHz(activeCenter)} MHz` : ""}.`}
+          </div>
+        )
+      ) : (
+        <>
+          {latest || view ? <Trace sweep={latest} plan={view?.plan} method={method} /> : <div className="chart-empty">Reading analyzer plan…</div>}
+          {!latest && view ? <div className="chart-empty">No completed {methodName(method).toLowerCase()} yet. Start the analyzer or wait for the current run.</div> : null}
+        </>
+      )}
+      {method !== "spectral-scan" && sweeps.length > 1 ? <Waterfall sweeps={sweeps} /> : null}
+      <div className="spectrum-foot">
+        <span>{view?.note}</span>
+        {linkLost ? <span className="spectrum-warning">Radio link lost{ radioLink?.last_error ? ` — ${radioLink.last_error}` : "" }; {latest ? "showing the last completed sweep" : "no new sweep can be measured"}.</span> : stale ? <span className="spectrum-warning">Showing the last completed sweep; live updates are offline.</span> : null}
+        {latest?.note ? <span className="spectrum-warning">{latest.note}</span> : null}
+      </div>
+      {top.length > 0 ? (
+        <details className="spectrum-peaks">
+          <summary>Peak frequencies</summary>
+          <div className="table-wrap"><table className="data"><thead><tr><th>Frequency</th><th className="num">RSSI</th><th className="num">Samples</th></tr></thead><tbody>
+            {top.map((b) => <tr key={b.freq_hz}><td className="mono">{freqMHz(b.freq_hz)} MHz</td><td className="num">{dbm(b.rssi_dbm)}</td><td className="num">{b.samples}{b.rejected ? ` · ${b.rejected} rejected` : ""}</td></tr>)}
+          </tbody></table></div>
+        </details>
+      ) : null}
+    </section>
+  );
+}

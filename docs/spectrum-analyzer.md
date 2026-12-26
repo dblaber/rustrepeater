@@ -1,0 +1,103 @@
+# Spectrum analyzer
+
+The **Metrics → Spectrum analyzer** card is a live, RX-only swept-RSSI/CAD
+instrument. It is not an IQ/FFT analyzer and it does not claim simultaneous
+band coverage. Each completed record is a sequential sweep with a daemon
+timestamp, sweep ID and cursor.
+
+## Start and stop
+
+Use **Start analyzer** on `/metrics`, or run:
+
+```sh
+rustrepeater spectrum path/to/config.toml
+```
+
+The analyzer owns one radio. Starting it cooperatively stops relaying, flushes
+state and performs the MQTT goodbye before the same-PID exec; stopping resumes
+the previous `run` or `monitor` mode. A `[[radios]]` fabric is refused. Sends
+and on-demand adverts are refused in analyzer mode, and a survey cannot be
+started underneath it. A directly launched analyzer with no recorded previous
+mode falls back to `monitor`, never to an unexpected relay run.
+
+The default measurement methods are:
+
+- **`rssi`** — median/min/max instantaneous RSSI per frequency, with valid and
+  rejected sample counts. Missing readings are `null`, never `0 dBm`.
+- **`cad`** — LoRa activity detections as booleans, kept separate from RSSI.
+  Zero detections is not proof that a frequency is empty.
+- **`both`** — one RSSI sweep followed by one CAD sweep.
+
+A full sweep pauses normal relay reception. Retune, settling, filter bandwidth,
+AGC and CH341/SPI overhead determine its real resolution and duration; the PLL
+step is not spectrum resolution. The card and API say this explicitly.
+
+## Configuration
+
+See [`crates/rr-daemon/examples/config.spectrum.toml`](../crates/rr-daemon/examples/config.spectrum.toml)
+for a complete template. The table is inert unless `spectrum` mode is selected:
+
+```toml
+[spectrum]
+freqs = [902_000_000, 902_250_000]
+band = []                 # frequencies-only; omit for the default 902–928 MHz band
+step_khz = 250
+bw_khz = 250              # 62 means the chip's 62.5 kHz setting
+sf = 7
+sync_word = 9396          # 0x24B4; physical CAD setting
+samples = 4
+dwell_ms = 100
+settle_ms = 60
+history = 128
+method = "both"           # rssi | cad | both | spectral-scan
+# experimental_samples = 2048
+```
+
+`band = [start_hz, end_hz]` is an inclusive custom band. `band = []` is the
+explicit no-band spelling, useful when `freqs` is the whole plan. Frequencies
+are sorted and deduplicated. History is bounded and process-local: a mode exec
+starts a new ring rather than presenting old sweeps as new radio settings.
+
+## HTTP and websocket
+
+| Route | Purpose |
+|---|---|
+| `GET /api/spectrum?since=<cursor>&n=64` | plan, bounded sweep page, cursor and truncation state |
+| `GET /api/spectrum/events` | live completed sweeps; subscribe before the backlog read |
+| `POST /api/spectrum/start` | park the analyzer mode switch |
+| `POST /api/spectrum/stop` | leave the analyzer and resume the previous mode |
+
+Each view and websocket hello carries an `instance` process identifier. Clients
+must reset their ring when it changes: sweep sequence numbers restart with a
+new daemon process, even though the PID and executable stay the same. A cursor
+page is oldest-first and its `cursor` is the last row returned; request the next
+page with that cursor when the page is full. The websocket drains full pages
+before live delivery, and with no `since` drains retained history from cursor
+zero. `lag` and `truncated` messages ask for a cursor resync; they are not
+permission to invent missing rows. A pending start/stop has a bounded wait and
+reports a timeout rather than leaving the control disabled forever.
+
+## Experimental patched spectral scan
+
+`method = "spectral-scan"` is an explicit research opt-in, never the default.
+It uploads RadioLib/Semtech's volatile 386-word patch and returns **33 power-bin
+counts**. Those values are not frequency bins, not an IQ/FFT spectrum and not
+calibrated dBm. The patch must be uploaded again after every power cycle; the
+daemon also re-prepares it after a radio reconnect. The path has **not been
+validated on real RF hardware** and can have undocumented side effects. Use a
+known-good board, keep relaying off, and compare it with the proven RSSI sweep
+and an independent reference before trusting it. The Semtech notice is retained
+in `rustmesh-sx1262/src/patch_scan.rs`; see [`third-party-licenses.md`](third-party-licenses.md).
+
+The research and WadaMesh comparison are in
+[`reports/SX1262 Spectrum Analyzer.md`](../reports/SX1262%20Spectrum%20Analyzer.md).
+
+## Release pin
+
+This feature branch deliberately pins the library repository's
+`feature/spectrum-analyzer` branch in `Cargo.toml` and in both Dockerfiles so the
+daemon and the container's `rmesh` build the same experimental library code.
+That is a development pin, not a release pin. After the library merge request
+merges, move `Cargo.toml`, `Cargo.lock`, `tools/build-bins.sh` inputs and both
+Dockerfiles to the merged ref or release tag together, then rerun CI before
+cutting a release. No real-RF validation is claimed for either measurement path.

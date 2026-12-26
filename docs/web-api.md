@@ -185,6 +185,12 @@ curl -s -D - -o /dev/null localhost:8080/api/status | grep -iE '^HTTP|auth'
 | `GET /api/scan` | the receive-only survey run's table: one row per frequency/SF/bandwidth/protocol combination visited, with visit, hit and decode-outcome counts — zero CAD detections means only that this run found none, never proof the frequency is empty |
 | `POST /api/scan/start` | stop relaying and walk the `[survey]` grid for a bounded window (writes the default grid if the file has none; the run returns to the mode it stopped) |
 | `POST /api/scan/stop` | close the scan window now; relaying resumes |
+| `GET /api/spectrum` | the RX-only analyzer's plan, bounded completed sweeps, cursor and process instance |
+| `GET /api/spectrum/events` | live completed RSSI/CAD/experimental sweep records |
+| `POST /api/spectrum/start` / `POST /api/spectrum/stop` | park the RX-only analyzer mode switch and its resume |
+
+The analyzer's measurement and configuration contract is in
+[`spectrum-analyzer.md`](spectrum-analyzer.md).
 
 `/api/status` is byte-for-byte the companion socket's `status` reply — both call
 `server::dispatch`, so `rmesh ctl status` and the API cannot drift apart.
@@ -2278,7 +2284,7 @@ before DISCONNECT), and the process `exec`s itself into `survey <file> --seconds
 <window> --resume <mode>` **in the same PID**, so a supervisor sees one continuous
 process and systemd's `Restart=` never fires. When the window closes the same
 mechanism hands the radio back: `run` (or `monitor`, if that is what was
-interrupted). `--resume` is accepted only on `survey`, and `run --resume` is
+interrupted). `--resume` is accepted only on `survey` and `spectrum`, and `run --resume` is
 refused at startup rather than silently ignored — a flag that does nothing is a
 bug waiting to be read as a feature.
 

@@ -49,6 +49,7 @@ function offLoopback(listen: string | null): boolean {
  * reach. A loopback bench with no password gets no step: there is nothing here it
  * has to do, and a checklist that can never be finished is noise, not help. */
 function stepsOf(eff: Effective, monitor: boolean): Step[] {
+  const receiveOnly = monitor || eff.run_mode === "survey" || eff.run_mode === "spectrum";
   const armed = eff.channels.filter((c) => c.key.ok);
   // An identity is what lets a peer *attribute* this radio's relays: Meshtastic
   // stamps `relay_node` from the nodeinfo key, MeshCore from the advert key's
@@ -145,13 +146,13 @@ function stepsOf(eff: Effective, monitor: boolean): Step[] {
   });
   steps.push({
     key: "mode",
-    title: monitor ? "Switch from RX-only to relay mode" : "Relay mode is active",
-    body: monitor
+    title: receiveOnly ? "Switch from RX-only to relay mode" : "Relay mode is active",
+    body: receiveOnly
       ? "This run is receive-only — use Switch to relay mode in the Run card (on a phone, in More)."
       : "A heard packet can be relayed — send one from Transmit to see the TX indicator answer.",
-    done: !monitor,
+    done: !receiveOnly,
     to: "/config",
-    cta: monitor ? "About receive-only mode" : "Review config",
+    cta: receiveOnly ? "About receive-only mode" : "Review config",
   });
   return steps;
 }

@@ -425,7 +425,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                         "above_floor": {"type": ["boolean", "null"], "description": "Whether this row's hit count clears the floor's upper bound by 3σ — a thin row cannot, however good its percentage looks. Null when the floor is unknown, which is not the same answer as false"}
                     }}},
                     "presets_note": {"type": "string", "description": "The join rule and the honesty caveat, repeated in every answer"},
-                    "mode": {"type": "string", "enum": ["run", "monitor", "survey"], "description": "What this process is running, stated by the daemon — the page's Start/Stop button depends on it and must not infer a mode from which fields are set"},
+                    "mode": {"type": "string", "enum": ["run", "monitor", "survey", "spectrum"], "description": "What this process is running, stated by the daemon — the page's Start/Stop button depends on it and must not infer a mode from which fields are set"},
                     "can_start": {"type": "boolean", "description": "Whether a scan could start from this run: the grid lives in the config file the fresh image re-reads"},
                     "resumes": {"type": ["string", "null"], "description": "For a scan run: the mode it returns to when the window closes"},
                     "until": {"type": ["integer", "null"], "description": "For a scan run given a window: the Unix second it ends"},
@@ -483,6 +483,56 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "note": {"type": "string"}
                 }})),
                 "409": {"description": "`not_scanning`: this run is not scanning, so there is no window to close", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
+        (
+            "/api/spectrum",
+            json!({"get": {
+            "summary": "Current RX-only spectrum plan and completed sequential sweeps",
+            "description": "Reads the engine-owned bounded history. RSSI bins carry median/min/max and rejected counts; CAD bins carry detection booleans; experimental spectral-scan power bins are a separate 33-bin histogram, never a frequency axis. Missing values are null, never 0 dBm.",
+            "parameters": [
+                {"name": "since", "in": "query", "schema": {"type": "integer"}, "description": "Return completed sweeps after this cursor, oldest first; a full page's cursor is the next page's since"},
+                {"name": "n", "in": "query", "schema": {"type": "integer", "default": 64, "maximum": 256}}
+            ],
+            "responses": ok(json!({
+                "type": "object",
+                "properties": {
+                    "instance": {"type": "integer", "description": "Daemon-process identity; sweep cursors restart when it changes"},
+                    "active": {"type": "boolean"}, "mode": {"type": "string"}, "plan": {"type": "object"},
+                    "sweeps": {"type": "array"}, "cursor": {"type": "integer", "description": "Last row returned for a cursor page; the newest retained cursor for an initial view"}, "retained": {"type": "integer"},
+                    "capacity": {"type": "integer"}, "truncated": {"type": "boolean"}, "note": {"type": "string"}
+                }
+            }))}}),
+        ),
+        (
+            "/api/spectrum/events",
+            json!({"get": {
+            "summary": "Live completed spectrum sweeps (websocket)",
+            "description": "Subscribe before reading the backlog. With no since, retained history is drained from cursor zero; full pages are drained before live delivery. Messages are hello, backlog/truncated, then SpectrumSweep objects; lag asks the client to resync by cursor. Websocket authentication uses the same ?auth= handshake credential as the other live feeds.",
+            "responses": {
+                "101": {"description": "Switching protocols"},
+                "400": {"description": "A plain GET"},
+                "401": {"$ref": "#/components/responses/Unauthorized"}
+            }}}),
+        ),
+        (
+            "/api/spectrum/start",
+            json!({"post": {
+            "summary": "Pause relaying and start the dedicated RX-only analyzer",
+            "description": "Parks Target::Spectrum and re-execs as `spectrum <config> --resume <mode>` in the same PID. The analyzer reads [spectrum] from the config file and never transmits. A fabric refuses the switch.",
+            "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false}}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {"queued": {"type": "boolean"}, "resumes": {"type": "string"}, "note": {"type": "string"}}})),
+                "409": {"description": "Already analyzing, survey active, or fabric"}
+            }}}),
+        ),
+        (
+            "/api/spectrum/stop",
+            json!({"post": {
+            "summary": "Stop spectrum analysis and resume the previous mode",
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {"queued": {"type": "boolean"}, "resumes": {"type": "string"}}})),
+                "409": {"description": "Not analyzing"}
             }}}),
         ),
         (
@@ -859,7 +909,7 @@ pub fn doc(claims: &[Credential]) -> Value {
             "/api/advert",
             json!({"post": {
             "summary": "Send an identity advert now instead of on its timer",
-            "description": "The operator's `POST /api/advert` asks the scan loop to put the `[nodeinfo]` and/or `[mc_advertise]` frame on air **now**. It is a parked request, not a live retune: the scan loop owns the radio, and an advert issued from the RX dwell never reaches this chip (fact 32) — only `engine::emit_frame` does standby → frequency → parameters. The body may name `protocol` (`meshcore`, `meshtastic`, `both`; default `both`); an airframe this run never armed is refused with the reason, never silently dropped. `local: true` asks for firmware's `advert.zerohop`: a MeshCore **zero-hop** advert (`ROUTE_DIRECT`, `path_len = 0`) that teaches a nearby app a Direct contact; it is refused for `meshtastic` and for `both`, and it never moves the flood schedule. A monitor or survey run refuses outright. `sent` and `next_epoch` on `/api/status`'s `identity` block move when the flood frame leaves; a zero-hop frame moves `sent`/`last_epoch` only.",
+            "description": "The operator's `POST /api/advert` asks the scan loop to put the `[nodeinfo]` and/or `[mc_advertise]` frame on air **now**. It is a parked request, not a live retune: the scan loop owns the radio, and an advert issued from the RX dwell never reaches this chip (fact 32) — only `engine::emit_frame` does standby → frequency → parameters. The body may name `protocol` (`meshcore`, `meshtastic`, `both`; default `both`); an airframe this run never armed is refused with the reason, never silently dropped. `local: true` asks for firmware's `advert.zerohop`: a MeshCore **zero-hop** advert (`ROUTE_DIRECT`, `path_len = 0`) that teaches a nearby app a Direct contact; it is refused for `meshtastic` and for `both`, and it never moves the flood schedule. A monitor, survey or spectrum run refuses outright. `sent` and `next_epoch` on `/api/status`'s `identity` block move when the flood frame leaves; a zero-hop frame moves `sent`/`last_epoch` only.",
             "requestBody": {"required": false, "content": {"application/json": {"schema": {
                 "type": "object",
                 "properties": {
@@ -875,7 +925,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "note": {"type": "string"}
                 }})),
                 "400": {"description": "A malformed body, a `protocol` that is none of the three, or `local` with a non-MeshCore protocol", "content": {"application/json": {"schema": error}}},
-                "409": {"description": "A monitor or survey run (`code` is the mode) refuses: neither transmits", "content": {"application/json": {"schema": error}}}
+                "409": {"description": "A monitor, survey or spectrum run (`code` is the mode) refuses: neither transmits", "content": {"application/json": {"schema": error}}}
             }}}),
         ),
         (

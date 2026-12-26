@@ -7,10 +7,11 @@
 # dependency of one tag instead of sources, and a dependency's binary is not
 # reachable by `cargo build -p` at all: `cargo install` is what puts one on disk.
 #
-# LIBS_URL and LIBS_TAG are passed as Docker build args and are the same two
-# values the root Cargo.toml resolves the libraries from — which is why this
-# script asks cargo which tree it is in rather than comparing a second
-# hand-written URL that could disagree.
+# LIBS_URL, LIBS_TAG and LIBS_BRANCH are passed as Docker build args and are the
+# same values the root Cargo.toml resolves the libraries from — which is why
+# this script asks cargo which tree it is in rather than comparing a second
+# hand-written URL that could disagree. Exactly one of LIBS_TAG/LIBS_BRANCH is
+# set; the install below uses that selected pin.
 #
 # RR_TARGET cross-compiles for another architecture (the riscv64 image does:
 # `RR_TARGET=riscv64gc-unknown-linux-musl RR_CROSS_LINKER=/path/to/wrapper
@@ -75,11 +76,13 @@ LIBS_URL=https://… , the same URL the root Cargo.toml names}"
     # The pin is a tag (a release tree) or a branch (`main` between releases);
     # exactly one of the two is set, and it is the pin the root Cargo.toml names.
     if [ -n "${LIBS_BRANCH:-}" ]; then
-        PIN="--branch $LIBS_BRANCH"
+        PIN=--branch
+        PIN_VALUE=$LIBS_BRANCH
         echo "installing rmesh from $LIBS_URL @ branch $LIBS_BRANCH"
     else
         : "${LIBS_TAG:?pass --build-arg LIBS_TAG=… , the same tag the root Cargo.toml names}"
-        PIN="--tag $LIBS_TAG"
+        PIN=--tag
+        PIN_VALUE=$LIBS_TAG
         echo "installing rmesh from $LIBS_URL @ $LIBS_TAG"
     fi
     # The package name is required, not optional: `--git` walks the whole
@@ -97,7 +100,7 @@ LIBS_URL=https://… , the same URL the root Cargo.toml names}"
     # died on rmesh, silently, in the published tree only).
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
-    cargo install --git "$LIBS_URL" --tag "$LIBS_TAG" --locked $T --root "$stage" \
+    cargo install --git "$LIBS_URL" "$PIN" "$PIN_VALUE" --locked $T --root "$stage" \
         --bin rmesh rustmesh-cli
     cp "$stage/bin/rmesh" "$BIN/rmesh"
 fi

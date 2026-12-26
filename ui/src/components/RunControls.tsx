@@ -19,7 +19,7 @@ import "../styles/run.css";
  * stays everywhere, because it is the one action an operator takes mid-read.
  *
  * The badge carries the mode word itself — `RELAYING`, `MONITORING`,
- * `SCANNING` — and the card prints no explanatory sentence: the word is the
+ * `SCANNING`, `ANALYZING` — and the card prints no explanatory sentence: the word is the
  * fact, and a clause under it was the crowding. Tooltips carry the nuance.
  *
  * The one button beside the badge is named for what it does — **Switch to
@@ -69,7 +69,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
   const credential = useAuth().version();
   const { data, error, refresh } = usePoll<Status>(() => get<Status>("/api/status"), 4000, [credential]);
   const [pending, setPending] = useState<Pending | null>(null);
-  const [busy, setBusy] = useState<Target | "stop" | "restart" | "scan" | null>(null);
+  const [busy, setBusy] = useState<Target | "stop" | "restart" | "scan" | "spectrum" | null>(null);
   const [note, setNote] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [armed, setArmed] = useState(false);
   const [restartArmed, setRestartArmed] = useState(false);
@@ -91,11 +91,13 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
     ? null
     : typeof live.mode === "string"
       ? live.mode
-      : live.survey
-        ? "survey"
-        : live.monitor
-          ? "monitor"
-          : "run";
+      : live.spectrum
+        ? "spectrum"
+        : live.survey
+          ? "survey"
+          : live.monitor
+            ? "monitor"
+            : "run";
 
   // A parked switch is not the switch: `/api/status` answers the old mode until
   // the loop has left and the new image has bound the socket. The pending state
@@ -191,6 +193,26 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
     }
   }, [refresh, onQueued]);
 
+  /** The analyzer has the same cooperative exit as a survey, but its own
+   * endpoint and wording. The resume mode comes from the daemon, not from a
+   * guess made by this card. */
+  const stopSpectrum = useCallback(async () => {
+    setBusy("spectrum");
+    setNote(null);
+    try {
+      const r = await post<ScanStopReply>("/api/spectrum/stop", null);
+      setNote({ kind: "ok", text: r.note });
+      setPending({ to: r.resumes === "monitor" ? "monitor" : "run", from: "spectrum" });
+      onQueued?.();
+      void refresh();
+    } catch (e) {
+      const text = e instanceof ApiError ? e.message : e instanceof Error ? e.message : String(e);
+      setNote({ kind: "err", text });
+    } finally {
+      setBusy(null);
+    }
+  }, [refresh, onQueued]);
+
   const label = pending
     ? `→ ${pending.to === "run" ? "relaying" : "monitoring"}…`
     : mode === null
@@ -201,13 +223,17 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
         ? "relaying"
         : mode === "monitor"
           ? "monitoring"
-          : "scanning";
+          : mode === "spectrum"
+            ? "analyzing"
+            : "scanning";
   const modeTitle =
     mode === "monitor"
       ? "Receive-only mode — packets are decoded, never relayed."
       : mode === "survey"
         ? "Frequency scan — relaying is off until the window closes."
-        : mode === "run"
+        : mode === "spectrum"
+          ? "RX-only spectrum analyzer — relaying is off until analysis stops."
+          : mode === "run"
           ? "Relay mode — heard packets can be relayed."
           : "Waiting for the daemon's first answer…";
 
@@ -220,7 +246,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
       <div className="run-head">
         <span className="run-k">Run</span>
         <span
-          className={`badge ${mode === "monitor" ? "amber" : mode === "survey" ? "violet" : mode === "run" ? "teal" : "dim"}`}
+          className={`badge ${mode === "monitor" ? "amber" : mode === "survey" || mode === "spectrum" ? "violet" : mode === "run" ? "teal" : "dim"}`}
           title={modeTitle}
         >
           {label}
@@ -241,20 +267,21 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
         </p>
       ) : null}
 
-      {mode === "survey" ? (
-        // No mode switch while a scan window is open: relaying is off until the
-        // window closes, so offering "Switch to relay mode" would be a promise
-        // the loop cannot keep mid-survey. Stopping the scan is the one honest
-        // run action here, and it is the same cooperative exit.
+      {mode === "survey" || mode === "spectrum" ? (
+        // A passive mode has no mode switch to offer: its own stop action is
+        // the honest run control, and both endpoints use the same cooperative
+        // exit and resume the daemon's recorded previous mode.
         <button
           type="button"
           className="btn sm run-btn"
           disabled={busy !== null || pending !== null}
-          onClick={() => void stopScan()}
-          title="Stop the frequency scan; relay mode resumes when it ends"
+          onClick={() => void (mode === "spectrum" ? stopSpectrum() : stopScan())}
+          title={mode === "spectrum" ? "Stop the analyzer; the previous mode resumes" : "Stop the frequency scan; relay mode resumes when it ends"}
         >
-          {pending || busy === "scan" ? <Loader2 size={13} className="spin" /> : <CircleOff size={13} />}
-          {pending || busy === "scan" ? "Stopping scan…" : "Stop scan now"}
+          {pending || busy === "scan" || busy === "spectrum" ? <Loader2 size={13} className="spin" /> : <CircleOff size={13} />}
+          {pending || busy === "scan" || busy === "spectrum"
+            ? mode === "spectrum" ? "Stopping analyzer…" : "Stopping scan…"
+            : mode === "spectrum" ? "Stop analyzer" : "Stop scan now"}
         </button>
       ) : (
         <button
