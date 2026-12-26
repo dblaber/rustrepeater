@@ -49,6 +49,13 @@
   gap: 8px;
 }
 
+.spectrum-experimental-note {
+  max-width: 65ch;
+  margin: 0;
+  color: var(--dim);
+  font-size: 11px;
+}
+
 .spectrum-stats {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -172,7 +179,8 @@
 .spectrum-water-hit { fill: var(--amber); }
 .spectrum-missing { fill: var(--border); }
 
-.spectrum-power-bar { fill: var(--violet); }
+.spectrum-power-bar,
+.spectrum-water-power { fill: var(--violet); }
 .spectrum-power-zero { fill: var(--border-strong); }
 
 .spectrum-power-caption {

@@ -1404,7 +1404,9 @@ merge snoop and events … airframes renamed Mesh Protocol").** The two halves:
   **Experimental scan** tab and starts a one-run `--method spectral-scan`
   override without a confirmation step or editing the config. RSSI/CAD partial
   snapshots update the current trace and append timestamped waterfall rows after
-  each frequency; they are marked `partial`, have no completed cursor, and never
+  each frequency; fixed rows keep the newest at the bottom so history scrolls
+  upward. Experimental scans also have a power-bin waterfall for the selected
+  center. Partial rows are marked `partial`, have no completed cursor, and never
   enter the completed history. The bodies keep every control:
   kind chips, live strip, follow-scroll, clear, re-sync, protocol/kind/decrypted
   filters, retention, ring facts and the packet viewer.
