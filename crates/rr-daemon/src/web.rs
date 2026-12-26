@@ -36,6 +36,7 @@ mod packet_api;
 mod password_api;
 mod phy_api;
 mod presets_api;
+mod radio_api;
 mod relay_api;
 mod scan_api;
 pub(crate) mod slots_api;
@@ -158,6 +159,9 @@ pub const ROUTES: &[(&str, Method)] = &[
     // The receive mechanism: `[relay] scan`, CAD probing (the default) or
     // time-sliced dwell. One key, no secret, same write path.
     ("/api/config/relay", Method::POST),
+    // The MeshToad RX LED pulse: `[radio] rx_led_pulse_ms`, CH341 only.
+    // One key, no secret, same write path.
+    ("/api/config/radio", Method::POST),
     // The credential itself. The one write here that takes effect without a
     // restart, because a password belongs to the listener and not to the scan
     // loop — and therefore the one write that has to check the password it is
@@ -441,6 +445,10 @@ pub fn router(api: Arc<Api>) -> Router {
         // CAD probing (the default, yayrf's shape) or time-sliced dwell. No
         // secret in the body, so no peer gate.
         .route("/config/relay", post(relay_api::post_relay))
+        // RX LED pulse: `[radio] rx_led_pulse_ms`, CH341 only — the
+        // validate refusal is where a non-CH341 file learns that.
+        // No secret in the body, so no peer gate.
+        .route("/config/radio", post(radio_api::post_radio))
         .route_layer(auth);
     Router::new()
         .route("/", get(index))

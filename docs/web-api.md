@@ -1090,6 +1090,32 @@ with no second click; `"restart": false` stages it. The effective view serves
 rows — so the page lists what the daemon accepts instead of keeping its own copy
 of two strings.
 
+### RX LED pulse — `POST /api/config/radio`
+
+```sh
+curl -s -X POST localhost:8080/api/config/radio -H 'content-type: application/json' \
+     -d '{"rx_led_pulse_ms":40}'   # or {"rx_led_pulse_ms":0} to turn it off
+```
+
+`[radio] rx_led_pulse_ms` dips `RXEN` low for that many milliseconds after
+each RX-Done, so the MeshToad's green LED — gated by `RXEN` through Q1, with
+no LED pin of its own — blinks once per received packet instead of staying
+lit for as long as the radio sits in RX. `0` (the default) leaves it a plain
+"in RX" lamp. The pulse exists only on the CH341 backend: `Config::validate`
+refuses a non-zero value on `spidev` or `sim`, so a candidate for such a file
+is a 400 carrying `new_toml` and `diff`. The body moves **only**
+`rx_led_pulse_ms` in `[radio]` (the primary radio); a `[[radios]]` member's
+own copy is a hand edit. The effective view serves `radio` (`backend`,
+`rx_led_pulse_ms`, `rx_led_supported`) so the Config page's toggle is gated on
+what the daemon can actually blink.
+
+Base, refusals and flags are the other config writers' rules: the file on disk
+is the base, a file that no longer parses is refused before any value rule,
+the candidate goes through `Config::validate`, and a no-op write moves no byte
+and answers `the file already says rx_led_pulse_ms = …`. A write answers
+`restart_required` plus `restarting`, and by default parks the reload that
+arms the pulse with no second click; `"restart": false` stages it.
+
 ### Radio presets
 
 ```sh

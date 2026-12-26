@@ -200,6 +200,22 @@ do not matter inside it. That path is rendered and not yet run against an SPI
 radio on this bench — the field bring-up above was bare metal.
 [`containerization.md`](containerization.md) has the sequence.
 
+## The board's LEDs
+
+The MeshToad has two, and neither has a pin of its own: LED1 (green) is
+gated by `RXEN` through a MOSFET (schematic p2), and LED2 (red) by
+`TXEN`, which the SX1262 drives as DIO2. So the green LED is simply
+"in RX" — lit during dwell RX and during CAD probes — and the red LED
+lights for every TX burst, chip-driven.
+
+`[radio] rx_led_pulse_ms = N` (CH341 only, default `0`) makes the green
+LED blink once per received packet: after an RX-Done has latched the
+frame, the daemon dips `RXEN` low for `N` ms and raises it again. A dip
+any earlier would disconnect the antenna mid-packet, so the pulse is
+taken only on a completed frame, never on a CAD hit. `Config::validate`
+refuses a non-zero value on any other backend. The dashboard's Config
+page writes the same key (`POST /api/config/radio`).
+
 ## No radio at all
 
 The daemon builds and runs end to end against simulated chips

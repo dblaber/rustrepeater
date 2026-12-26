@@ -1046,6 +1046,39 @@ pub fn doc(claims: &[Credential]) -> Value {
             }}}),
         ),
         (
+            "/api/config/radio",
+            json!({"post": {
+            "summary": "Blink the MeshToad's green LED once per received packet (CH341 only)",
+            "description": "`[radio] rx_led_pulse_ms` dips `RXEN` low for that many milliseconds after each RX-Done, so the board's green LED — gated by `RXEN` through Q1, with no LED pin of its own — blinks per packet instead of staying lit for as long as the radio sits in RX. `0` (the default) leaves it a plain \"in RX\" lamp. The pulse exists only on the CH341 backend: `Config::validate` refuses a non-zero value on `spidev` or `sim`, so a candidate for such a file is a 400 that still carries `new_toml` and `diff`. This route moves **one key**, `rx_led_pulse_ms`, in `[radio]` — the primary radio; a `[[radios]]` member's own copy is a hand edit. The base is the file on disk (not `api.running_text`), a file that no longer parses is refused before any value rule, and a no-op write moves no byte and keeps no backup. The write goes through the one write path and answers `restart_required` and `restarting`: unless staged with `restart: false` the write parks the cooperative reload, and until the loop is off and back on this run keeps scanning exactly as it did. Not gated by `[web] key_edits`: the body carries no credential, and `new_toml`/`diff` are scrubbed.",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "required": ["rx_led_pulse_ms"],
+                "additionalProperties": false,
+                "properties": {
+                    "restart": {"type": "boolean", "default": true, "description": "Absent means: reload the run with what was just written. `false` writes the file and leaves the run alone, for a caller staging several writes behind one reload."},
+                    "rx_led_pulse_ms": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "Pulse width in milliseconds. `0` turns the blink off; above 1000 is refused — a dip that long disconnects the FEM for a whole frame."}
+                }
+            }}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "rx_led_pulse_ms": {"type": "integer", "description": "Echoed, so a client that sent no action can see what the file now says."},
+                    "radio": {"type": "object", "description": "The `[radio]` table as the file now holds it — backend, pulse width, and whether the backend has an `RXEN` to dip."},
+                    "written": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The config path, or null when nothing moved."},
+                    "backup": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The `.bak` the one write path kept; null with no write."},
+                    "changed": {"type": "boolean", "description": "False when the saved configuration already matches: no write, no backup, no diff line."},
+                    "restart_required": {"type": "boolean", "examples": [true], "description": "The scan loop arms this on its next start; a no-op is false unless the file was already ahead of the run."},
+                    "restarting": {"type": "boolean", "description": "Whether a reload is parked because of this write — the same cooperative exit a shutdown takes, same PID, re-exec on the file it just wrote. `false` is three different facts: nothing changed, the caller passed `restart: false`, or this is a `[[radios]]` fabric run."},
+                    "matches_running": {"type": "boolean", "description": "Whether the file still says what the live run armed with. False is a pending restart."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "What the write carried besides the key, or a tightened file mode from the write path."},
+                    "note": {"type": "string", "description": "What happened next, in one line: a write is armed on restart; a no-op needs none."},
+                    "new_toml": {"type": "string", "description": "The candidate with every secret the document holds removed."},
+                    "diff": {"type": "string", "description": "Unified diff against the file on disk, scrubbed the same way."}
+                }})),
+                "400": {"description": "The body is not `{\"rx_led_pulse_ms\": 0..=1000}`, or the candidate `Config::validate` refuses (including a non-CH341 backend). The answer carries `new_toml` and `diff` anyway and leaves the file untouched.", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "This run has no config file to write, or the file on disk no longer parses — answered before any value rule", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
+        (
             "/api/config/password",
             json!({"post": {
             "summary": "Change the admin password, and arm it in the running listener",
