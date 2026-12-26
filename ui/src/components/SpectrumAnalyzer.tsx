@@ -7,6 +7,7 @@ import "../styles/spectrum.css";
 const W = 720;
 const TRACE_H = 220;
 const WATERFALL_ROWS = 32;
+const EXPERIMENTAL_NOTE = "Experimental volatile patch; power histogram, not calibrated dBm";
 
 function dbm(v: number | null | undefined): string {
   return v === null || v === undefined ? "—" : `${v} dBm`;
@@ -160,7 +161,7 @@ function Trace({
 
 function Waterfall({ sweeps, plan }: { sweeps: SpectrumSweep[]; plan?: SpectrumConf }) {
   const rows = [...sweeps]
-    .sort((a, b) => a.sweep_id - b.sweep_id)
+    .sort((a, b) => a.ts_ms - b.ts_ms || a.sweep_id - b.sweep_id || a.seq - b.seq)
     .slice(-WATERFALL_ROWS)
     .reverse();
   const all = rows.flatMap((s) => validLevels(s.bins));
@@ -205,7 +206,7 @@ function Waterfall({ sweeps, plan }: { sweeps: SpectrumSweep[]; plan?: SpectrumC
               : b.detected === false ? "spectrum-clear" : value === null ? "spectrum-missing" : "spectrum-water";
             return (
               <rect
-                key={`${sweep.sweep_id}-${sweep.method}-${b.freq_hz}`}
+                key={`${sweep.sweep_id}-${sweep.method}-${sweep.ts_ms}-${sweep.bins.length}-${b.freq_hz}`}
                 x={x(b.freq_hz).toFixed(2)}
                 y={(row * (height / Math.max(1, rows.length))).toFixed(2)}
                 width={width.toFixed(2)}
@@ -214,6 +215,7 @@ function Waterfall({ sweeps, plan }: { sweeps: SpectrumSweep[]; plan?: SpectrumC
                 fillOpacity={opacity}
                 data-partial={sweep.partial ? "true" : undefined}
                 data-sweep={sweep.sweep_id}
+                data-snapshot={sweep.ts_ms}
               >
                 <title>{`${sweep.partial ? "partial · " : ""}${timeOf(sweep)} · ${freqMHz(b.freq_hz)} MHz · ${dbm(value)}${b.detected === true ? " · CAD detected" : ""}`}</title>
               </rect>
@@ -239,11 +241,27 @@ function PowerHistogram({ sweep }: { sweep: SpectrumSweep }) {
       <svg viewBox="0 0 660 180" preserveAspectRatio="none">
         <title>{`Power-bin counts${center}, not frequency and not calibrated dBm`}</title>
         {values.map((v, i) => {
-          const h = (v / max) * 160;
-          return <rect key={i} x={i * 20} y={170 - h} width="16" height={h} className="spectrum-power-bar"><title>{`bin ${i}: ${v} samples`}</title></rect>;
+          const h = v === 0 ? 2 : Math.max(2, (v / max) * 160);
+          return (
+            <rect
+              key={i}
+              x={i * 20}
+              y={170 - h}
+              width="16"
+              height={h}
+              className={v === 0 ? "spectrum-power-zero" : "spectrum-power-bar"}
+              data-bin={i}
+              data-value={v}
+            >
+              <title>{`bin ${i}: ${v} samples`}</title>
+            </rect>
+          );
         })}
       </svg>
-      <div className="spectrum-x"><span>{center ? `${center} · ` : ""}bin 0 · reference only</span><span>33 power bins · counts, not dBm</span><span>bin 32</span></div>
+      <div className="spectrum-power-caption">{center ? `${center} · ` : ""}33 power bins · counts, not dBm</div>
+      <div className="spectrum-x spectrum-power-axis" aria-hidden="true">
+        <span>bin 0</span><span>bin 8</span><span>bin 16</span><span>bin 24</span><span>bin 32</span>
+      </div>
     </div>
   );
 }
@@ -252,7 +270,6 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
   const { view, status, error, pending, partialSweeps } = api;
   const [method, setMethod] = useState("rssi");
   const [center, setCenter] = useState<number | null>(null);
-  const [confirmExperimental, setConfirmExperimental] = useState(false);
   const methodTouched = useRef(false);
   useEffect(() => {
     if (methodTouched.current) return;
@@ -265,15 +282,10 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
     () => (view?.sweeps ?? []).filter((s) => s.method === method && !s.partial),
     [view?.sweeps, method],
   );
-  const waterfallSweeps = useMemo(() => {
-    const partials = partialSweeps.filter((partial) =>
-      partial.method === method
-      && !sweeps.some((complete) =>
-        complete.sweep_id === partial.sweep_id && complete.method === partial.method
-      )
-    );
-    return [...sweeps, ...partials];
-  }, [sweeps, partialSweeps, method]);
+  const waterfallSweeps = useMemo(
+    () => [...sweeps, ...partialSweeps.filter((partial) => partial.method === method)],
+    [sweeps, partialSweeps, method],
+  );
   const centers = useMemo(
     () => Array.from(new Set(sweeps.map((s) => s.center_freq_hz).filter((f): f is number => f !== null)))
       .sort((a, b) => a - b),
@@ -293,11 +305,12 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
       : `sweep ${latest.sweep_id} · seq ${latest.seq}`
     : "waiting for first sweep";
   const configuredMethod = view?.plan.method;
-  const methodMismatch = view !== null && configuredMethod !== method
-    && !(configuredMethod === "both" && method !== "spectral-scan");
-  const mismatchNote = method === "spectral-scan"
-    ? "View only. Use Try experimental scan to measure it."
-    : `View only. The daemon is measuring ${methodName(configuredMethod ?? method)}.`;
+  const experimentalRunning = view?.active === true
+    && view.mode === "spectrum"
+    && (configuredMethod === "spectral-scan" || view.current?.method === "spectral-scan");
+  const methodMismatch = method !== "spectral-scan" && view !== null
+    && configuredMethod !== method && configuredMethod !== "both";
+  const mismatchNote = `View only. The daemon is measuring ${methodName(configuredMethod ?? method)}.`;
   const levels = latest ? validLevels(latest.bins) : [];
   const peak = latest?.bins
     .filter((b) => b.rssi_dbm !== null)
@@ -324,14 +337,6 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
         <div className="spectrum-actions">
           <button
             type="button"
-            className="btn sm ghost"
-            disabled={pending !== null || status === "offline"}
-            onClick={() => setConfirmExperimental(true)}
-          >
-            {pending === "experimental" ? "Starting experimental…" : "Try experimental scan"}
-          </button>
-          <button
-            type="button"
             className="btn sm"
             disabled={pending !== null || status === "offline"}
             onClick={() => void (view?.active ? api.stop() : api.start())}
@@ -348,7 +353,7 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
               type="button"
               className={`btn sm ghost${method === m ? " on" : ""}`}
               aria-pressed={method === m}
-              title={m === "spectral-scan" ? "View experimental results; use Try experimental scan to measure them" : "View this measurement"}
+              title={m === "spectral-scan" ? "View experimental results; start the experimental scan to measure them" : "View this measurement"}
               onClick={() => {
                 methodTouched.current = true;
                 setMethod(m);
@@ -376,26 +381,20 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
           <b>{pending ? "switching" : linkLost ? "radio lost" : status}</b> · {pending ? (pending === "experimental" ? "starting experimental scan" : pending === "start" ? "starting analyzer" : "resuming previous mode") : linkLost ? "showing the last sweep" : stale ? "stale · stream offline" : view?.active ? "analyzing" : "idle"}
         </span>
       </div>
-      {confirmExperimental ? (
-        <div className="spectrum-confirm" role="group" aria-label="Experimental scan confirmation">
-          <p>Experimental scan uploads a volatile patch and pauses relaying.</p>
-          <p>It is not validated on real RF; use a known-good radio.</p>
-          <div className="spectrum-confirm-actions">
-            <button
-              type="button"
-              className="btn sm primary"
-              disabled={pending !== null}
-              onClick={() => {
-                setConfirmExperimental(false);
-                void api.tryExperimental();
-              }}
-            >
-              Start experimental scan
-            </button>
-            <button type="button" className="btn sm ghost" onClick={() => setConfirmExperimental(false)}>
-              Cancel
-            </button>
-          </div>
+      {method === "spectral-scan" ? (
+        <div className="spectrum-experimental-actions">
+          <button
+            type="button"
+            className="btn sm primary"
+            disabled={pending !== null || status === "offline" || experimentalRunning}
+            onClick={() => void api.tryExperimental()}
+          >
+            {pending === "experimental"
+              ? "Starting experimental…"
+              : experimentalRunning
+                ? "Experimental scan running"
+                : "Start experimental scan"}
+          </button>
         </div>
       ) : null}
       {error ? <div className="notice spectrum-error" role="status">{error}</div> : null}
@@ -423,7 +422,7 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
         {methodMismatch ? <span className="spectrum-warning">{mismatchNote}</span> : null}
         {partial ? <span className="spectrum-warning">Partial sweep — unmeasured frequencies are not drawn.</span> : null}
         {linkLost ? <span className="spectrum-warning">Radio link lost{ radioLink?.last_error ? ` — ${radioLink.last_error}` : "" }; {latest ? "showing the last sweep" : "no new sweep can be measured"}.</span> : stale ? <span className="spectrum-warning">Showing the last sweep; live updates are offline.</span> : null}
-        {latest?.note ? <span className="spectrum-warning">{latest.note}</span> : null}
+        {latest?.note && (method !== "spectral-scan" || latest.note !== EXPERIMENTAL_NOTE) ? <span className="spectrum-warning">{latest.note}</span> : null}
       </div>
       {top.length > 0 ? (
         <details className="spectrum-peaks">
