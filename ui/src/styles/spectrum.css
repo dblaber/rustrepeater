@@ -1,4 +1,4 @@
-/* Spectrum analyzer: full-width instrument card under Metrics. All colours
+/* Spectrum analyzer: full-width instrument card in Live → Spectrum. All colours
    come from the shared token contract; state is also carried by words and
    line/marker shapes, never by hue alone. */
 

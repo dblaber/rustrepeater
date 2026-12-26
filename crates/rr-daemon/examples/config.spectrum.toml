@@ -1,6 +1,6 @@
 # RX-only spectrum analyzer template. Start it with
 #   rustrepeater spectrum crates/rr-daemon/examples/config.spectrum.toml
-# or press Start analyzer on the dashboard's Metrics page. The mode switch
+# or press Start analyzer on the dashboard's Live → Spectrum page. The mode switch
 # cooperatively stops relaying and resumes the previous run/monitor mode.
 #
 # `band = []` disables the default band so this example visits only the two

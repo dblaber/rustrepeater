@@ -9430,6 +9430,7 @@ fn spectrum_make_sweep(
             }
         }
     };
+    let expected_bins = bins.len();
     crate::spectrum::SpectrumSweep {
         seq: 0,
         sweep_id,
@@ -9445,7 +9446,24 @@ fn spectrum_make_sweep(
         power_bins,
         center_freq_hz,
         note,
+        partial: false,
+        expected_bins,
     }
+}
+
+/// A bin-by-bin snapshot of a sweep still in progress. It deliberately has no
+/// completed-sweep cursor; `expected_bins` lets the UI show honest progress.
+fn spectrum_partial_sweep(
+    plan: &crate::config::SpectrumConf,
+    method: &str,
+    sweep_id: u64,
+    bins: Vec<crate::spectrum::SpectrumBin>,
+    expected_bins: usize,
+) -> crate::spectrum::SpectrumSweep {
+    let mut sweep = spectrum_make_sweep(plan, method, sweep_id, bins, None, None, None);
+    sweep.partial = true;
+    sweep.expected_bins = expected_bins;
+    sweep
 }
 
 /// One complete RSSI sweep, published only after every frequency has had its
@@ -9479,6 +9497,13 @@ fn spectrum_rssi_sweep(
                 bins.push(spectrum_invalid_bin(freq));
             }
         }
+        cycle.shared.push_spectrum_partial(spectrum_partial_sweep(
+            cycle.plan,
+            "rssi",
+            sweep_id,
+            bins.clone(),
+            cycle.freqs.len(),
+        ));
     }
     if let Err(e) = radio.standby_rc() {
         let message = format!("{e:#}");
@@ -9536,6 +9561,13 @@ fn spectrum_cad_sweep(
                 bins.push(spectrum_invalid_bin(freq));
             }
         }
+        cycle.shared.push_spectrum_partial(spectrum_partial_sweep(
+            cycle.plan,
+            "cad",
+            sweep_id,
+            bins.clone(),
+            cycle.freqs.len(),
+        ));
     }
     if let Err(e) = radio.standby_rc() {
         let message = format!("{e:#}");
@@ -17046,6 +17078,17 @@ mod spectrum_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         false
+    }
+
+    #[test]
+    fn a_partial_sweep_marks_progress_without_a_completed_cursor() {
+        let plan = crate::config::SpectrumConf::default();
+        let sweep =
+            spectrum_partial_sweep(&plan, "rssi", 4, vec![spectrum_invalid_bin(902_000_000)], 2);
+        assert!(sweep.partial);
+        assert_eq!(sweep.seq, 0);
+        assert_eq!(sweep.expected_bins, 2);
+        assert_eq!(sweep.bins.len(), 1);
     }
 
     #[test]

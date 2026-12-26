@@ -36,11 +36,46 @@ function mergeSweeps(
     .slice(-Math.max(16, capacity));
 }
 
+function blankSpectrumView(capacity: number, instance: number): SpectrumView {
+  return {
+    instance,
+    active: false,
+    mode: "spectrum",
+    plan: {
+      freqs: [], band: null, step_khz: 250, bw_khz: 250, sf: 7, sync_word: 0x1424, samples: 4,
+      dwell_ms: 100, settle_ms: 60, method: "rssi", history: capacity,
+      experimental_samples: 2048,
+    },
+    current: null,
+    cursor: 0, retained: 0, capacity, truncated: false, note: "",
+    sweeps: [],
+  };
+}
+
+/** Keep the newest current snapshot when a REST page and a live event race. */
+function mergeCurrent(
+  previous: SpectrumSweep | null | undefined,
+  incoming: SpectrumSweep | null | undefined,
+  completed: SpectrumSweep[],
+): SpectrumSweep | null {
+  if (incoming) {
+    if (!previous || incoming.ts_ms >= previous.ts_ms) return incoming;
+    return previous;
+  }
+  if (previous && completed.some((sweep) =>
+    !sweep.partial
+    && sweep.sweep_id === previous.sweep_id
+    && sweep.method === previous.method
+    && sweep.ts_ms >= previous.ts_ms
+  )) return null;
+  return previous ?? null;
+}
+
 /**
- * The Metrics-local live analyzer. REST supplies the initial plan/history;
- * the websocket supplies completed sweeps. A lag or truncated frame causes a
- * cursor read, and every response carries a generation so an old request cannot
- * overwrite a newer one.
+ * The Live analyzer. REST supplies the initial plan/history/current snapshot;
+ * the websocket supplies completed sweeps and partial progress. A lag or
+ * truncated frame causes a cursor read, and every response carries a generation
+ * so an old request cannot overwrite a newer one.
  */
 export function useSpectrum(): SpectrumApi {
   const credential = useAuth().version();
@@ -121,6 +156,7 @@ export function useSpectrum(): SpectrumApi {
       const previous = viewRef.current;
       const next: SpectrumView = {
         ...page,
+        current: mergeCurrent(previous?.current, page.current, page.sweeps),
         sweeps: mergeSweeps(previous?.sweeps, page.sweeps, page.capacity),
         cursor: Math.max(page.cursor, previous?.cursor ?? 0),
       };
@@ -148,24 +184,32 @@ export function useSpectrum(): SpectrumApi {
       if (closed || rows.length === 0) return;
       const previous = viewRef.current;
       const capacity = previous?.capacity ?? 256;
-      const fresh = rows.filter((row) => row.seq > cursorRef.current);
+      const fresh = rows.filter((row) => !row.partial && row.seq > cursorRef.current);
       if (fresh.length === 0) return;
       cursorRef.current = Math.max(cursorRef.current, ...fresh.map((row) => row.seq));
+      const current = previous?.current && fresh.some((row) =>
+        row.sweep_id === previous.current?.sweep_id && row.method === previous.current?.method
+      ) ? null : previous?.current ?? null;
       const next: SpectrumView = {
-        ...(previous ?? {
-          instance: instanceRef.current ?? 0,
-          active: false,
-          mode: "spectrum",
-          plan: {
-            freqs: [], band: null, step_khz: 250, bw_khz: 250, sf: 7, sync_word: 0x1424, samples: 4,
-            dwell_ms: 100, settle_ms: 60, method: "rssi", history: capacity,
-            experimental_samples: 2048,
-          },
-          cursor: 0, retained: 0, capacity, truncated: false, note: "",
-        }),
+        ...(previous ?? blankSpectrumView(capacity, instanceRef.current ?? 0)),
+        current,
         sweeps: mergeSweeps(previous?.sweeps, fresh, capacity),
         cursor: cursorRef.current,
         retained: Math.min(capacity, (previous?.retained ?? 0) + fresh.length),
+      };
+      publish(next);
+      setStatus("live");
+    };
+
+    const applyPartial = (row: SpectrumSweep) => {
+      if (closed || !row.partial) return;
+      const previous = viewRef.current;
+      const current = previous?.current;
+      if (current && current.sweep_id === row.sweep_id && current.method === row.method
+        && current.ts_ms > row.ts_ms) return;
+      const next: SpectrumView = {
+        ...(previous ?? blankSpectrumView(viewRef.current?.capacity ?? 256, instanceRef.current ?? 0)),
+        current: row,
       };
       publish(next);
       setStatus("live");
@@ -200,6 +244,9 @@ export function useSpectrum(): SpectrumApi {
               publish({
                 ...previous,
                 plan: (frame.plan as SpectrumView["plan"]) ?? previous.plan,
+                current: frame.current === undefined
+                  ? previous.current
+                  : frame.current as SpectrumSweep | null,
                 capacity: Number(frame.capacity ?? previous.capacity),
                 retained: Number(frame.retained ?? previous.retained),
               });
@@ -211,6 +258,11 @@ export function useSpectrum(): SpectrumApi {
             setStatus("live");
             return;
           }
+          case "partial":
+            if (frame.event && typeof frame.event === "object") {
+              applyPartial(frame.event as SpectrumSweep);
+            }
+            return;
           case "backlog":
             push((Array.isArray(frame.events) ? frame.events : []) as SpectrumSweep[]);
             return;

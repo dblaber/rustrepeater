@@ -488,8 +488,8 @@ pub fn doc(claims: &[Credential]) -> Value {
         (
             "/api/spectrum",
             json!({"get": {
-            "summary": "Current RX-only spectrum plan and completed sequential sweeps",
-            "description": "Reads the engine-owned bounded history. RSSI bins carry median/min/max and rejected counts; CAD bins carry detection booleans; experimental spectral-scan power bins are a separate 33-bin histogram, never a frequency axis. Missing values are null, never 0 dBm.",
+            "summary": "Current RX-only spectrum plan, partial snapshot and completed sweeps",
+            "description": "Reads the engine-owned current snapshot and bounded completed history. RSSI bins carry median/min/max and rejected counts; CAD bins carry detection booleans; experimental spectral-scan power bins are a separate 33-bin histogram, never a frequency axis. Partial snapshots are marked and do not advance the completed cursor. Missing values are null, never 0 dBm.",
             "parameters": [
                 {"name": "since", "in": "query", "schema": {"type": "integer"}, "description": "Return completed sweeps after this cursor, oldest first; a full page's cursor is the next page's since"},
                 {"name": "n", "in": "query", "schema": {"type": "integer", "default": 64, "maximum": 256}}
@@ -499,7 +499,8 @@ pub fn doc(claims: &[Credential]) -> Value {
                 "properties": {
                     "instance": {"type": "integer", "description": "Daemon-process identity; sweep cursors restart when it changes"},
                     "active": {"type": "boolean"}, "mode": {"type": "string"}, "plan": {"type": "object"},
-                    "sweeps": {"type": "array"}, "cursor": {"type": "integer", "description": "Last row returned for a cursor page; the newest retained cursor for an initial view"}, "retained": {"type": "integer"},
+                    "current": {"type": ["object", "null"], "description": "In-progress snapshot; partial=true, seq=0, expected_bins gives progress"},
+                    "sweeps": {"type": "array"}, "cursor": {"type": "integer", "description": "Last completed row returned for a cursor page; the newest retained completed cursor for an initial view"}, "retained": {"type": "integer"},
                     "capacity": {"type": "integer"}, "truncated": {"type": "boolean"}, "note": {"type": "string"}
                 }
             }))}}),
@@ -507,8 +508,8 @@ pub fn doc(claims: &[Credential]) -> Value {
         (
             "/api/spectrum/events",
             json!({"get": {
-            "summary": "Live completed spectrum sweeps (websocket)",
-            "description": "Subscribe before reading the backlog. With no since, retained history is drained from cursor zero; full pages are drained before live delivery. Messages are hello, backlog/truncated, then SpectrumSweep objects; lag asks the client to resync by cursor. Websocket authentication uses the same ?auth= handshake credential as the other live feeds.",
+            "summary": "Live spectrum sweeps and partial progress (websocket)",
+            "description": "Subscribe before reading the backlog. With no since, retained history is drained from cursor zero; full pages are drained before live delivery. Messages are hello, backlog/truncated, completed SpectrumSweep objects, and partial messages shaped as {\"kind\":\"partial\",\"event\":…}; partial seq is zero and never advances the completed cursor. Lag asks the client to resync by cursor. Websocket authentication uses the same ?auth= handshake credential as the other live feeds.",
             "responses": {
                 "101": {"description": "Switching protocols"},
                 "400": {"description": "A plain GET"},

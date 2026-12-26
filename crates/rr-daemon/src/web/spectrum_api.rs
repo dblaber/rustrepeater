@@ -1,8 +1,8 @@
 //! `GET /api/spectrum`, its start/stop commands, and the live sweep stream.
 //!
-//! The handlers never touch the radio. The engine owns it and publishes only
-//! completed sweeps; a client asks for a mode switch through the same parked
-//! restart mechanism as survey mode.
+//! The handlers never touch the radio. The engine owns it and publishes
+//! completed sweeps plus clearly marked in-progress snapshots; a client asks
+//! for a mode switch through the same parked restart mechanism as survey mode.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -83,10 +83,12 @@ pub async fn stop(State(api): State<Arc<Api>>, _body: axum::body::Bytes) -> Resp
 
 type Sink = futures_util::stream::SplitSink<WebSocket, Message>;
 
-/// Live completed sweeps. Subscription happens before the backlog read, so a
-/// sweep arriving in between is deduplicated by cursor rather than lost or
-/// shown twice. With no `since`, the retained ring is drained from cursor zero;
-/// with a cursor, full pages are drained before live delivery.
+/// Live completed sweeps and partial snapshots. Subscription happens before
+/// the backlog read, so a sweep arriving in between is deduplicated by cursor
+/// rather than lost or shown twice. Partial snapshots use a separate message
+/// and never advance the completed-sweep cursor. With no `since`, the retained
+/// ring is drained from cursor zero; with a cursor, full pages are drained
+/// before live delivery.
 pub async fn stream(
     State(api): State<Arc<Api>>,
     ws: WebSocketUpgrade,
@@ -124,6 +126,7 @@ async fn pipe(
             "capacity": view.capacity,
             "retained": view.retained,
             "plan": view.plan,
+            "current": view.current.clone(),
         }),
     )
     .await
@@ -170,6 +173,15 @@ async fn pipe(
         tokio::select! {
             ev = live.recv() => match ev {
                 Ok(ev) => {
+                    if ev.partial {
+                        // Partial snapshots have seq = 0 and never enter the
+                        // completed-sweep cursor domain. The client renders
+                        // them as progress, not as another retained sweep.
+                        if !send(&mut sink, json!({"kind": "partial", "event": ev})).await {
+                            break;
+                        }
+                        continue;
+                    }
                     if ev.seq <= last {
                         continue;
                     }
@@ -223,6 +235,8 @@ mod tests {
                 power_bins: None,
                 center_freq_hz: None,
                 note: None,
+                partial: false,
+                expected_bins: 0,
             });
         }
         let (rows, cursor, truncated) = a.shared.spectrum_rows(Some(1), 10);
@@ -254,6 +268,8 @@ mod tests {
                 power_bins: None,
                 center_freq_hz: None,
                 note: None,
+                partial: false,
+                expected_bins: 0,
             });
         }
         let (first, cursor, truncated) = a.shared.spectrum_rows(Some(0), 2);
@@ -269,5 +285,44 @@ mod tests {
         let (initial, cursor, _) = a.shared.spectrum_rows(None, 2);
         assert_eq!(initial.iter().map(|s| s.seq).collect::<Vec<_>>(), [4, 5]);
         assert_eq!(cursor, 5);
+    }
+
+    #[test]
+    fn partial_snapshots_do_not_enter_history_or_advance_its_cursor() {
+        let a = api("");
+        let make = |partial| crate::spectrum::SpectrumSweep {
+            seq: 99,
+            sweep_id: 7,
+            ts_ms: 0,
+            method: "rssi".into(),
+            freq_start_hz: 902_000_000,
+            freq_end_hz: 902_250_000,
+            step_hz: 250_000,
+            bw_khz: 250,
+            sf: 7,
+            sync_word: 0x1424,
+            bins: vec![],
+            power_bins: None,
+            center_freq_hz: None,
+            note: None,
+            partial,
+            expected_bins: 2,
+        };
+
+        let mut live = a.shared.subscribe_spectrum().expect("spectrum fan-out");
+        a.shared.push_spectrum_partial(make(true));
+        let event = live.try_recv().expect("partial fan-out");
+        assert!(event.partial);
+        assert_eq!(event.seq, 0);
+        let view = a.shared.spectrum_view();
+        assert!(view.current.is_some_and(|s| s.partial));
+        assert!(view.sweeps.is_empty());
+        assert_eq!(view.cursor, 0);
+
+        a.shared.push_spectrum(make(false));
+        let view = a.shared.spectrum_view();
+        assert!(view.current.is_none());
+        assert_eq!(view.sweeps.len(), 1);
+        assert_eq!(view.cursor, 1);
     }
 }

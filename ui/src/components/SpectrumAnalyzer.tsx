@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { freqMHz } from "../format";
 import type { SpectrumApi } from "../hooks/useSpectrum";
 import type { RadioLink, SpectrumBin, SpectrumConf, SpectrumSweep } from "../api";
@@ -75,7 +75,9 @@ function Trace({
   method: string;
 }) {
   const bins = sweep ? columns(sweep.bins) : [];
-  const [lo, hi] = bins.length ? rangeOf(bins) : plannedRange(plan);
+  const [lo, hi] = sweep?.partial
+    ? plannedRange(plan)
+    : bins.length ? rangeOf(bins) : plannedRange(plan);
   const levels = validLevels(bins);
   const isCad = (sweep?.method ?? method) === "cad";
   const min = levels.length ? Math.min(...levels) : -110;
@@ -225,14 +227,16 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
   const { view, status, error, pending } = api;
   const [method, setMethod] = useState("rssi");
   const [center, setCenter] = useState<number | null>(null);
+  const methodTouched = useRef(false);
   useEffect(() => {
+    if (methodTouched.current) return;
     const configured = view?.plan.method;
     if (configured === "cad" || configured === "spectral-scan") setMethod(configured);
     else if (configured === "rssi" || configured === "both") setMethod("rssi");
   }, [view?.plan.method]);
 
   const sweeps = useMemo(
-    () => (view?.sweeps ?? []).filter((s) => s.method === method),
+    () => (view?.sweeps ?? []).filter((s) => s.method === method && !s.partial),
     [view?.sweeps, method],
   );
   const centers = useMemo(
@@ -243,9 +247,19 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
   const activeCenter = center !== null && centers.includes(center)
     ? center
     : centers[centers.length - 1] ?? null;
+  const current = view?.current?.method === method ? view.current : undefined;
   const latest = method === "spectral-scan"
     ? sweeps.filter((s) => s.center_freq_hz === activeCenter).at(-1)
-    : sweeps[sweeps.length - 1];
+    : current ?? sweeps[sweeps.length - 1];
+  const partial = latest?.partial === true;
+  const updatedDetail = latest
+    ? partial
+      ? `partial ${latest.bins.length}${latest.expected_bins ? `/${latest.expected_bins}` : ""} · sweep ${latest.sweep_id}`
+      : `sweep ${latest.sweep_id} · seq ${latest.seq}`
+    : "waiting for first sweep";
+  const configuredMethod = view?.plan.method;
+  const methodMismatch = view !== null && configuredMethod !== method
+    && !(configuredMethod === "both" && method !== "spectral-scan");
   const levels = latest ? validLevels(latest.bins) : [];
   const peak = latest?.bins
     .filter((b) => b.rssi_dbm !== null)
@@ -281,9 +295,19 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
         </div>
       </div>
       <div className="spectrum-toolbar">
-        <div className="window-pick" role="group" aria-label="spectrum measurement">
+        <div className="window-pick" role="group" aria-label="spectrum result view">
           {(["rssi", "cad", "spectral-scan"] as const).map((m) => (
-            <button key={m} type="button" className={`btn sm ghost${method === m ? " on" : ""}`} aria-pressed={method === m} onClick={() => setMethod(m)}>
+            <button
+              key={m}
+              type="button"
+              className={`btn sm ghost${method === m ? " on" : ""}`}
+              aria-pressed={method === m}
+              title={m === "spectral-scan" ? "View experimental results; the daemon method is set in [spectrum]" : "View this measurement"}
+              onClick={() => {
+                methodTouched.current = true;
+                setMethod(m);
+              }}
+            >
               {methodName(m)}
             </button>
           ))}
@@ -311,7 +335,7 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
         <div><span>Peak</span><b>{peak ? dbm(peak.rssi_dbm) : "—"}</b><small>{peak ? `${freqMHz(peak.freq_hz)} MHz` : "not measured"}</small></div>
         <div><span>Floor</span><b>{dbm(floor)}</b><small>median of valid bins</small></div>
         <div><span>CAD hits</span><b>{method === "cad" ? detected : "—"}</b><small>{method === "cad" ? `${measured} measured bins` : "RSSI view"}</small></div>
-        <div><span>Updated</span><b>{timeOf(latest)}</b><small>{latest ? `sweep ${latest.sweep_id} · seq ${latest.seq}` : "waiting for first sweep"}</small></div>
+        <div><span>Updated</span><b>{timeOf(latest)}</b><small>{updatedDetail}</small></div>
       </div>
       {method === "spectral-scan" ? (
         latest?.power_bins?.length ? <PowerHistogram sweep={latest} /> : (
@@ -328,7 +352,9 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
       {method !== "spectral-scan" && sweeps.length > 1 ? <Waterfall sweeps={sweeps} /> : null}
       <div className="spectrum-foot">
         <span>{view?.note}</span>
-        {linkLost ? <span className="spectrum-warning">Radio link lost{ radioLink?.last_error ? ` — ${radioLink.last_error}` : "" }; {latest ? "showing the last completed sweep" : "no new sweep can be measured"}.</span> : stale ? <span className="spectrum-warning">Showing the last completed sweep; live updates are offline.</span> : null}
+        {methodMismatch ? <span className="spectrum-warning">View only. Set [spectrum] method = &quot;{method}&quot; and restart to measure it.</span> : null}
+        {partial ? <span className="spectrum-warning">Partial sweep — unmeasured frequencies are not drawn.</span> : null}
+        {linkLost ? <span className="spectrum-warning">Radio link lost{ radioLink?.last_error ? ` — ${radioLink.last_error}` : "" }; {latest ? "showing the last sweep" : "no new sweep can be measured"}.</span> : stale ? <span className="spectrum-warning">Showing the last sweep; live updates are offline.</span> : null}
         {latest?.note ? <span className="spectrum-warning">{latest.note}</span> : null}
       </div>
       {top.length > 0 ? (

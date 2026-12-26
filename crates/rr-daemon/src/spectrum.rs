@@ -31,8 +31,9 @@ pub struct SpectrumBin {
     pub detected: Option<bool>,
 }
 
-/// One completed sweep. A sweep is sequential: it is not a simultaneous FFT
-/// frame. `sweep_id` identifies the pass and `seq` is the stream cursor.
+/// One sweep or an explicitly marked in-progress snapshot. A sweep is
+/// sequential: it is not a simultaneous FFT frame. `sweep_id` identifies the
+/// pass and `seq` is the completed-stream cursor (zero for a partial snapshot).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpectrumSweep {
     #[serde(default)]
@@ -55,6 +56,13 @@ pub struct SpectrumSweep {
     pub power_bins: Option<Vec<u16>>,
     pub center_freq_hz: Option<u32>,
     pub note: Option<String>,
+    /// A snapshot of a sweep still being measured. Partial snapshots are not
+    /// entered in the completed-sweep ring or its cursor sequence.
+    #[serde(default)]
+    pub partial: bool,
+    /// Number of frequency points the current sweep is expected to visit.
+    #[serde(default)]
+    pub expected_bins: usize,
 }
 
 /// The run's current plan and the bounded history behind it.
@@ -67,6 +75,9 @@ pub struct SpectrumView {
     pub active: bool,
     pub mode: String,
     pub plan: crate::config::SpectrumConf,
+    /// The current in-progress sweep, if any. It is separate from `sweeps`,
+    /// which remains the bounded completed-sweep history.
+    pub current: Option<SpectrumSweep>,
     pub sweeps: Vec<SpectrumSweep>,
     pub cursor: u64,
     pub retained: usize,
