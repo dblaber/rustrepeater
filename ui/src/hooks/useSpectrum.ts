@@ -5,6 +5,7 @@ import {
   tryExperimentalSpectrum,
   stopSpectrum,
   spectrumWsUrl,
+  spectrumSweepKey,
   type SpectrumMethod,
   type SpectrumSweep,
   type SpectrumView,
@@ -43,7 +44,7 @@ function mergeSweeps(
 
 const PARTIAL_WATERFALL_CAP = 32;
 
-const sweepKey = (sweep: SpectrumSweep) => `${sweep.sweep_id}:${sweep.method}`;
+const sweepKey = spectrumSweepKey;
 
 function isCompleted(rows: SpectrumSweep[], row: SpectrumSweep): boolean {
   const key = sweepKey(row);

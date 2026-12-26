@@ -1405,9 +1405,11 @@ merge snoop and events … airframes renamed Mesh Protocol").** The two halves:
   confirmation step or config write; the header retains **Stop analyzer**.
   RSSI/CAD partial snapshots update the current trace and replace the current
   sweep's waterfall row in place; completed sweeps append at the bottom so fixed
-  rows scroll history upward. Experimental scans also have a power-bin waterfall
-  for the selected center. Partial snapshots are marked `partial`, have no
-  completed cursor, and never enter the completed history. The bodies keep every control:
+  rows scroll history upward. Experimental scans have a selected-center time
+  waterfall and a bounded center-activity table with **Use** actions; rows are
+  keyed by sweep ID, method and center so one cycle's centers cannot collapse.
+  Partial snapshots are marked `partial`, have no completed cursor, and never
+  enter the completed history. The bodies keep every control:
   kind chips, live strip, follow-scroll, clear, re-sync, protocol/kind/decrypted
   filters, retention, ring facts and the packet viewer.
   `events_this_run`/`liveFrom` rules are unchanged. The copy stays short: one
