@@ -43,6 +43,10 @@ pub enum Target {
     Survey { secs: u64, resume: String },
     /// Run the dedicated RX-only spectrum analyzer, then resume `resume`.
     Spectrum { resume: String },
+    /// Run the analyzer with a one-off method override (`rssi`, `cad`, or
+    /// `both`). This lets the dashboard switch measurement modes without
+    /// editing the saved configuration.
+    SpectrumMethod { resume: String, method: String },
     /// Run the analyzer with a one-off experimental method override. This is
     /// deliberately separate from `Spectrum`: an already-running analyzer may
     /// switch to it, while an ordinary nested `Spectrum` request is refused.
@@ -190,6 +194,7 @@ pub fn apply(target: Target) -> ! {
         Target::Same => reexec_self(),
         Target::Survey { secs, resume } => exec_scan(secs, &resume),
         Target::Spectrum { resume } => exec_spectrum(&resume, None),
+        Target::SpectrumMethod { resume, method } => exec_spectrum(&resume, Some(&method)),
         Target::SpectrumExperimental { resume } => exec_spectrum(&resume, Some("spectral-scan")),
         Target::Mode(mode) => exec_mode(&mode),
     }

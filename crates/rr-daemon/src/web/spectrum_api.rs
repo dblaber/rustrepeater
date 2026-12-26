@@ -40,9 +40,8 @@ pub async fn spectrum(State(api): State<Arc<Api>>, Query(q): Query<SpectrumQ>) -
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
-    /// One-run override for the experimental patched scan. Other methods stay
-    /// in the config file; this endpoint deliberately offers only the research
-    /// path that needs an explicit operator action.
+    /// Optional one-run analyzer method override. The saved config is never
+    /// changed; an empty body starts the method already in `[spectrum]`.
     method: Option<String>,
 }
 
@@ -69,8 +68,9 @@ fn bad_request(message: impl Into<String>) -> Response {
 
 /// Start the dedicated analyzer. Configuration is read from `[spectrum]` by
 /// the fresh process; an empty JSON object is accepted for scripted clients.
-/// `{"method":"spectral-scan"}` instead asks for a one-run experimental
-/// override, without editing the operator's configuration file.
+/// `{"method":"rssi"}`, `{"method":"cad"}`, `{"method":"both"}`, or
+/// `{"method":"spectral-scan"}` asks for a one-run method override, without
+/// editing the operator's configuration file.
 pub async fn start(State(api): State<Arc<Api>>, body: axum::body::Bytes) -> Response {
     let request = if body.is_empty() {
         Start::default()
@@ -79,20 +79,26 @@ pub async fn start(State(api): State<Arc<Api>>, body: axum::body::Bytes) -> Resp
             Ok(request) => request,
             Err(e) => {
                 return bad_request(format!(
-                    "invalid spectrum start request: {e}; expected an empty object or method=spectral-scan"
+                    "invalid spectrum start request: {e}; expected an empty object or method=rssi|cad|both|spectral-scan"
                 ));
             }
         }
     };
     if let Some(method) = request.method.as_deref() {
-        if method != "spectral-scan" {
-            return bad_request(
-                "only method=spectral-scan can be requested here; edit [spectrum] for other methods",
-            );
+        if !matches!(method, "rssi" | "cad" | "both" | "spectral-scan") {
+            return bad_request(format!(
+                "invalid spectrum method {method:?}; expected rssi, cad, both or spectral-scan"
+            ));
+        }
+        if method == "spectral-scan" {
+            return command_response(server::dispatch(
+                &api.shared,
+                json!({"cmd": "spectrum", "action": "experimental"}),
+            ));
         }
         return command_response(server::dispatch(
             &api.shared,
-            json!({"cmd": "spectrum", "action": "experimental"}),
+            json!({"cmd": "spectrum", "action": "method", "method": method}),
         ));
     }
     command_response(server::dispatch(

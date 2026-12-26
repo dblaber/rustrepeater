@@ -8777,6 +8777,10 @@ fn print_restart_intent(target: &crate::restart::Target, in_survey: bool) {
             "spectrum requested — stopping cooperatively, then starting the RX-only analyzer; \
              relaying is off meanwhile, and `{resume}` resumes when analysis stops"
         ),
+        Target::SpectrumMethod { resume, method } => println!(
+            "spectrum {method} requested — stopping cooperatively, then starting the RX-only \
+             analyzer; relaying is off meanwhile, and `{resume}` resumes when analysis stops"
+        ),
         Target::SpectrumExperimental { resume } => println!(
             "experimental spectrum requested — stopping cooperatively, then starting the RX-only \
              patched scan; relaying is off meanwhile, and `{resume}` resumes when analysis stops"
