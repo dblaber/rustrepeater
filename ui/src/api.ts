@@ -2229,6 +2229,11 @@ export interface SpectrumSweep {
   expected_bins: number;
 }
 
+/** Experimental cycles reuse sweep_id across centers; keep those rows distinct. */
+export function spectrumSweepKey(sweep: SpectrumSweep): string {
+  return `${sweep.sweep_id}:${sweep.method}:${sweep.center_freq_hz ?? ""}`;
+}
+
 export interface SpectrumView {
   /** Daemon-process identity; cursors restart when this changes. */
   instance: number;

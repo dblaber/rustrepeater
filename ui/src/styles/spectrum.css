@@ -188,6 +188,9 @@
   font-size: 10px;
 }
 
+.spectrum-center-activity { min-width: 0; }
+.spectrum-center-activity .table-wrap { max-height: 240px; overflow: auto; }
+
 .spectrum-power-axis {
   color: var(--muted);
   font-size: 11px;

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { freqMHz } from "../format";
 import type { SpectrumApi } from "../hooks/useSpectrum";
+import { spectrumSweepKey } from "../api";
 import type { RadioLink, SpectrumBin, SpectrumConf, SpectrumMethod, SpectrumSweep } from "../api";
 import "../styles/spectrum.css";
 
@@ -12,12 +13,12 @@ const WATERFALL_ROW_HEIGHT = WATERFALL_HEIGHT / WATERFALL_ROWS;
 const POWER_BIN_COUNT = 33;
 const EXPERIMENTAL_NOTE = "Experimental volatile patch; power histogram, not calibrated dBm";
 
-/** One row per sweep. A partial snapshot replaces its sweep's older partial row;
- * a completed sweep always wins over its partial snapshots. */
+/** One row per sweep at a center. A partial snapshot replaces its sweep's older
+ * partial row; a completed sweep always wins over its partial snapshots. */
 function recentWaterfallRows(sweeps: SpectrumSweep[]): SpectrumSweep[] {
   const bySweep = new Map<string, SpectrumSweep>();
   for (const sweep of sweeps) {
-    const key = `${sweep.sweep_id}:${sweep.method}`;
+    const key = spectrumSweepKey(sweep);
     const previous = bySweep.get(key);
     if (!previous
       || (previous.partial && !sweep.partial)
@@ -322,6 +323,72 @@ function PowerWaterfall({ sweeps, center }: { sweeps: SpectrumSweep[]; center: n
   );
 }
 
+function CenterActivity({
+  sweeps,
+  selected,
+  onSelect,
+}: {
+  sweeps: SpectrumSweep[];
+  selected: number | null;
+  onSelect: (center: number) => void;
+}) {
+  const byCenter = new Map<number, SpectrumSweep[]>();
+  for (const sweep of sweeps) {
+    if (sweep.center_freq_hz === null) continue;
+    const rows = byCenter.get(sweep.center_freq_hz) ?? [];
+    rows.push(sweep);
+    byCenter.set(sweep.center_freq_hz, rows);
+  }
+  const activity = [...byCenter.entries()].map(([center, rows]) => {
+    rows.sort((a, b) => a.seq - b.seq);
+    const latest = rows[rows.length - 1];
+    const latestResult = [...rows].reverse().find((row) => (row.power_bins?.length ?? 0) > 0) ?? null;
+    const values = latestResult?.power_bins ?? [];
+    return {
+      center,
+      latest,
+      latestResult,
+      nonzero: values.filter((value) => value > 0).length,
+      max: values.length > 0 ? Math.max(...values) : null,
+    };
+  }).sort((a, b) => b.latest.seq - a.latest.seq);
+  if (activity.length === 0) return null;
+  const shown = activity.slice(0, 12);
+  if (selected !== null && !shown.some((row) => row.center === selected)) {
+    const selectedRow = activity.find((row) => row.center === selected);
+    if (selectedRow && shown.length > 0) shown[shown.length - 1] = selectedRow;
+  }
+  return (
+    <section className="spectrum-center-activity" aria-label="Experimental center activity">
+      <div className="spectrum-power-caption">Center activity · latest attempt per center · counts, not dBm</div>
+      <div className="table-wrap">
+        <table className="data">
+          <thead><tr><th>Center</th><th>Last result</th><th className="num">Nonzero / max</th><th>Action</th></tr></thead>
+          <tbody>{shown.map(({ center, latest, latestResult, nonzero, max }) => (
+            <tr key={center}>
+              <td>{freqMHz(center)} MHz</td>
+              <td>{latestResult
+                ? `sweep ${latestResult.sweep_id}${latest.power_bins?.length ? "" : " · latest failed"}`
+                : latest.note ? "latest attempt failed" : "no result"}</td>
+              <td className="num">{latestResult ? `${nonzero} / ${max}` : "—"}</td>
+              <td><button
+                type="button"
+                className="btn sm ghost"
+                aria-label={`Use center ${freqMHz(center)} MHz`}
+                disabled={selected === center}
+                onClick={() => onSelect(center)}
+              >{selected === center ? "selected" : "use"}</button></td>
+            </tr>
+          ))}</tbody>
+        </table>
+      </div>
+      {activity.length > shown.length
+        ? <div className="spectrum-power-caption">Showing the {shown.length} most recent of {activity.length} centers.</div>
+        : null}
+    </section>
+  );
+}
+
 function PowerHistogram({ sweep }: { sweep: SpectrumSweep }) {
   const values = sweep.power_bins ?? [];
   const max = Math.max(1, ...values);
@@ -360,6 +427,7 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
   const { view, status, error, pending, partialSweeps } = api;
   const [method, setMethod] = useState<SpectrumMethod>("rssi");
   const [center, setCenter] = useState<number | null>(null);
+  const [defaultCenter, setDefaultCenter] = useState<number | null>(null);
   const methodTouched = useRef(false);
   useEffect(() => {
     if (methodTouched.current) return;
@@ -377,10 +445,26 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
       .sort((a, b) => a - b),
     [sweeps],
   );
+  const latestMeasuredCenter = useMemo(() => {
+    for (let i = sweeps.length - 1; i >= 0; i--) {
+      const sweep = sweeps[i];
+      if (sweep.center_freq_hz !== null && (sweep.power_bins?.length ?? 0) > 0) {
+        return sweep.center_freq_hz;
+      }
+    }
+    return null;
+  }, [sweeps]);
+  useEffect(() => {
+    if (defaultCenter === null && latestMeasuredCenter !== null) {
+      setDefaultCenter(latestMeasuredCenter);
+    }
+  }, [defaultCenter, latestMeasuredCenter]);
+  const activeDefault = defaultCenter ?? latestMeasuredCenter;
   const activeCenter = center !== null && centers.includes(center)
     ? center
-    // Keep the default stable so repeated scans accumulate one center's waterfall.
-    : centers[0] ?? null;
+    : activeDefault !== null && centers.includes(activeDefault)
+      ? activeDefault
+      : centers[0] ?? null;
   const waterfallSweeps = useMemo(() => {
     const rows = [...sweeps, ...partialSweeps.filter((partial) => partial.method === method)];
     if (method !== "spectral-scan" || activeCenter === null) return rows;
@@ -522,6 +606,9 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
           {!latest && view ? <div className="chart-empty">No completed {methodName(method).toLowerCase()} yet. Use {startLabel} or wait for the current run.</div> : null}
         </>
       )}
+      {method === "spectral-scan" && sweeps.some((sweep) => sweep.center_freq_hz !== null)
+        ? <CenterActivity sweeps={sweeps} selected={activeCenter} onSelect={setCenter} />
+        : null}
       {method === "spectral-scan"
         ? waterfallSweeps.some((sweep) => (sweep.power_bins?.length ?? 0) > 0)
           ? <PowerWaterfall sweeps={waterfallSweeps} center={activeCenter} />

@@ -69,15 +69,18 @@ and CAD publish it after each frequency with `partial: true` and
 `expected_bins`; unmeasured frequencies stay absent rather than becoming zero.
 Partial snapshots have `seq = 0` and do not enter the completed-sweep ring or
 advance its cursor. The websocket sends them as `{"kind":"partial","event":…}`.
-The waterfall uses a fixed 32-row viewport with **one row per sweep**. RSSI/CAD
-partial snapshots have a stable frequency axis and replace the current sweep's
-row in place; a completed sweep replaces that partial row, and later completed
-sweeps append at the bottom so older history moves upward. Partial snapshots
-never enter the daemon's completed history or advance its cursor. Experimental
-scans also have a waterfall for the selected center: its axis is power bins
-0–32, not frequency, and colour shows sample counts. Zero counts are baseline
-ticks; missing values stay missing. The histogram and power-bin waterfall label
-bins 0, 8, 16, 24 and 32.
+The waterfall uses a fixed 32-row viewport with **one row per sweep at a
+center**. RSSI/CAD partial snapshots have a stable frequency axis and replace
+the current sweep's row in place; a completed sweep replaces that partial row,
+and later completed sweeps append at the bottom so older history moves upward.
+Partial snapshots never enter the daemon's completed history or advance its
+cursor. Experimental scans also have a selected-center time waterfall: its axis
+is power bins 0–32, not frequency, and colour shows sample counts. A bounded
+**center-activity table** lists the most recent centers, their last successful
+sweep, nonzero/max counts, and a **Use** action for choosing one. The initial
+center is the most recent measured center once, then stays stable. Zero counts
+are baseline ticks; missing values stay missing. The histogram, activity table
+and waterfall label bins 0, 8, 16, 24 and 32.
 
 ## HTTP and websocket
 
@@ -110,7 +113,10 @@ the default `method = "rssi"`.
 
 It uploads RadioLib/Semtech's volatile 386-word patch and returns **33 power-bin
 counts**. Those values are not frequency bins, not an IQ/FFT spectrum and not
-calibrated dBm. The patch must be uploaded again after every power cycle; the
+calibrated dBm. The center-activity table summarizes the latest attempt at each
+center and its last successful result; it does not turn the 33 counts into a
+frequency spectrum. The selected-center waterfall remains a separate time view.
+The patch must be uploaded again after every power cycle; the
 daemon also re-prepares it after a radio reconnect. The path has **not been
 validated on real RF hardware** and can have undocumented side effects. Use a
 known-good board, keep relaying off, and compare it with the proven RSSI sweep
