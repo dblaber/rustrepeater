@@ -62,8 +62,10 @@ WORKDIR /src
 # from there: see tools/build-bins.sh for why `cargo build -p` cannot reach a
 # dependency's binary. Passing them on the command line overrides.
 ARG LIBS_URL=https://gitlab.com/corruptedstack/rustmesh
-ARG LIBS_TAG=v0.3.0
-ARG LIBS_BRANCH=
+ARG LIBS_TAG=
+ARG LIBS_BRANCH=feature/spectrum-analyzer
+# Development branch pin; a release build must override both args to the same
+# merged tag/ref as the root Cargo.toml.
 ENV LIBS_URL=${LIBS_URL} LIBS_TAG=${LIBS_TAG} LIBS_BRANCH=${LIBS_BRANCH}
 
 # Build identity stamped into the binary (crates/rr-daemon/build.rs): the

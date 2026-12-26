@@ -2504,6 +2504,25 @@ struct SurveyState {
     rows: Vec<SurveyRow>,
 }
 
+/// The spectrum run's plan and bounded completed-sweep history. History is
+/// process-local by design: a mode exec starts a new analyzer run, and old
+/// sweeps are not presented as though they came from the new radio settings.
+#[derive(Debug, Default)]
+struct SpectrumState {
+    plan: Option<crate::config::SpectrumConf>,
+    sweeps: VecDeque<crate::spectrum::SpectrumSweep>,
+}
+
+const SPECTRUM_NOTE: &str = "Sequential RX-only sweeps, not a simultaneous FFT. Missing bins are no data; a quiet bin is not proof of an empty frequency.";
+
+fn new_spectrum_instance() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1)
+        .max(1)
+}
+
 impl Shared {
     /// A page of the snoop ring honouring [`SnoopFilter`]. Returns the rows
     /// (always oldest first), the cursor to keep for the next read (the highest
@@ -2668,6 +2687,13 @@ pub struct Shared {
     mode_memory: AtomicBool,
     /// The survey run's table (see [`SurveyState`]).
     survey_state: Mutex<SurveyState>,
+    /// Dedicated RX-only spectrum analyzer mode.
+    spectrum_run: AtomicBool,
+    spectrum_instance: u64,
+    spectrum_state: Mutex<SpectrumState>,
+    spectrum_events: AtomicU64,
+    /// Live fan-out for `/api/spectrum/events`, attached by the web server.
+    spectrum_live: OnceLock<tokio::sync::broadcast::Sender<crate::spectrum::SpectrumSweep>>,
     /// When set, `engine::emit` skips its `println!` because the
     /// caller (the offline replay harness) prints the captured lines itself.
     quiet: AtomicBool,
@@ -2696,6 +2722,7 @@ impl Shared {
     pub fn with_stop(radio: &str, slots: Vec<SlotRow>, stop: crate::engine::Stop) -> Self {
         Self {
             started: unix_now(),
+            spectrum_instance: new_spectrum_instance(),
             radio: radio.to_string(),
             slots: Mutex::new(slots),
             scan_mode: Mutex::new(SCAN_MODE_DWELL.to_string()),
@@ -2706,7 +2733,7 @@ impl Shared {
 
     /// Ask the scan loop to finish its iteration and return.
     pub fn request_stop(&self) {
-        self.stop.request();
+        self.stop.request_shutdown();
     }
 
     pub fn stop_requested(&self) -> bool {
@@ -2982,6 +3009,19 @@ impl Shared {
         self.survey_run.load(Ordering::Relaxed)
     }
 
+    pub fn set_spectrum(&self, spectrum: bool) {
+        self.spectrum_run.store(spectrum, Ordering::Relaxed);
+    }
+
+    pub fn is_spectrum(&self) -> bool {
+        self.spectrum_run.load(Ordering::Relaxed)
+    }
+
+    /// Both passive modes refuse transmission and on-demand adverts.
+    pub fn is_passive(&self) -> bool {
+        self.is_survey() || self.is_spectrum()
+    }
+
     pub fn set_fabric(&self, fabric: bool) {
         self.fabric_run.store(fabric, Ordering::Relaxed);
     }
@@ -2995,7 +3035,9 @@ impl Shared {
     /// a relay run. `run_mode` on the config views and `mode` on the survey
     /// view both come from here, so they cannot disagree.
     pub fn mode_name(&self) -> &'static str {
-        if self.is_survey() {
+        if self.is_spectrum() {
+            "spectrum"
+        } else if self.is_survey() {
             "survey"
         } else if self.is_monitor() {
             "monitor"
@@ -3057,6 +3099,13 @@ impl Shared {
     /// either acts on it or refuses it, and either way it must not fire again —
     /// which is why there is no `restart_requested`/`clear_restart` pair for a
     /// refusal to get wrong.
+    pub fn restart_requested(&self) -> bool {
+        self.restart
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+
     pub fn take_restart(&self) -> Option<crate::restart::Target> {
         self.restart
             .lock()
@@ -3221,6 +3270,132 @@ impl Shared {
                 None => st.rows.push(r),
             }
         }
+    }
+
+    /// Record the analyzer plan at startup. Re-reporting the same plan is
+    /// idempotent and does not erase samples already delivered to a client.
+    pub fn spectrum_start(&self, plan: crate::config::SpectrumConf) {
+        self.spectrum_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .plan = Some(plan);
+    }
+
+    /// Append one completed sweep, assign its monotonic cursor, and fan it out
+    /// without blocking the radio thread. The ring is bounded by the plan's
+    /// history, with the module cap as a hard ceiling.
+    pub fn push_spectrum(&self, mut sweep: crate::spectrum::SpectrumSweep) -> u64 {
+        if sweep.ts_ms == 0 {
+            sweep.ts_ms = unix_now_ms();
+        }
+        sweep.seq = self.spectrum_events.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = sweep.seq;
+        let capacity = self
+            .spectrum_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .plan
+            .as_ref()
+            .map(|p| p.history.clamp(16, crate::spectrum::SPECTRUM_CAP))
+            .unwrap_or(crate::spectrum::SPECTRUM_CAP);
+        {
+            let mut state = self
+                .spectrum_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            while state.sweeps.len() >= capacity {
+                state.sweeps.pop_front();
+            }
+            state.sweeps.push_back(sweep.clone());
+        }
+        if let Some(tx) = self.spectrum_live.get() {
+            let _ = tx.send(sweep);
+        }
+        seq
+    }
+
+    /// Sweeps after `since`, or the newest `n` when no cursor was supplied.
+    /// `(rows, page_cursor, truncated)`; a wrapped ring is never hidden.
+    ///
+    /// A cursor page is oldest-first and takes at most `n` rows. Its cursor is
+    /// the last row returned (or `since` when the page is empty), never the
+    /// ring's newest row: advancing past unread rows would skip them on the
+    /// next request. A full page can be followed by another request with that
+    /// cursor; a short page means the reader is caught up. The no-cursor form
+    /// is the initial display snapshot and returns the newest page.
+    pub fn spectrum_rows(
+        &self,
+        since: Option<u64>,
+        n: usize,
+    ) -> (Vec<crate::spectrum::SpectrumSweep>, u64, bool) {
+        let state = self
+            .spectrum_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let oldest = state.sweeps.front().map(|s| s.seq).unwrap_or(0);
+        let newest = state.sweeps.back().map(|s| s.seq).unwrap_or(0);
+        let n = n.clamp(1, crate::spectrum::SPECTRUM_CAP);
+        let rows: Vec<_> = match since {
+            Some(cursor) => state
+                .sweeps
+                .iter()
+                .filter(|s| s.seq > cursor)
+                .take(n)
+                .cloned()
+                .collect(),
+            None => {
+                let all: Vec<_> = state.sweeps.iter().cloned().collect();
+                let skip = all.len().saturating_sub(n);
+                all.into_iter().skip(skip).collect()
+            }
+        };
+        let page_cursor = match since {
+            Some(cursor) => rows.last().map(|s| s.seq).unwrap_or(cursor),
+            None => newest,
+        };
+        let truncated = since.is_some_and(|cursor| cursor.saturating_add(1) < oldest);
+        (rows, page_cursor, truncated)
+    }
+
+    pub fn spectrum_view(&self) -> crate::spectrum::SpectrumView {
+        let state = self
+            .spectrum_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let cursor = state.sweeps.back().map(|s| s.seq).unwrap_or(0);
+        crate::spectrum::SpectrumView {
+            instance: self.spectrum_instance,
+            active: self.is_spectrum(),
+            mode: self.mode_name().to_string(),
+            plan: state.plan.clone().unwrap_or_default(),
+            sweeps: state.sweeps.iter().cloned().collect(),
+            cursor,
+            retained: state.sweeps.len(),
+            capacity: state
+                .plan
+                .as_ref()
+                .map(|p| p.history.clamp(16, crate::spectrum::SPECTRUM_CAP))
+                .unwrap_or(crate::spectrum::SPECTRUM_CAP),
+            truncated: false,
+            note: SPECTRUM_NOTE.to_string(),
+        }
+    }
+
+    pub fn attach_spectrum_live(
+        &self,
+        capacity: usize,
+    ) -> Result<tokio::sync::broadcast::Receiver<crate::spectrum::SpectrumSweep>, ()> {
+        let tx = tokio::sync::broadcast::Sender::new(capacity.max(1));
+        if self.spectrum_live.set(tx.clone()).is_err() {
+            return Err(());
+        }
+        Ok(tx.subscribe())
+    }
+
+    pub fn subscribe_spectrum(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<crate::spectrum::SpectrumSweep>> {
+        self.spectrum_live.get().map(|tx| tx.subscribe())
     }
 
     /// Events with `seq > since`, oldest first, at most `n` — the cursor a
@@ -3802,6 +3977,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     "mode": shared.mode_name(),
                     "monitor": shared.is_monitor(),
                     "survey": shared.is_survey(),
+                    "spectrum": shared.is_spectrum(),
                     "started": shared.started,
                     "events": shared.event_count(),
                     // What **this process** has logged. `events` above is the
@@ -3995,9 +4171,15 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             // Same rule for a survey run: the mode is RX-only by definition,
             // and the refusal carries its own code so a page can say which
             // mode said no.
-            if shared.is_survey() {
-                return json!({"ok": false, "code": "survey",
-                              "error": "Survey mode is receive-only: transmitting is refused"});
+            if shared.is_passive() {
+                let mode = shared.mode_name();
+                let label = if mode == "survey" {
+                    "Survey"
+                } else {
+                    "Spectrum"
+                };
+                return json!({"ok": false, "code": mode,
+                              "error": format!("{label} mode is receive-only: transmitting is refused")});
             }
             let text = req.get("text").and_then(Value::as_str).unwrap_or("");
             if text.is_empty() {
@@ -4095,7 +4277,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
         // a page that gets "queued" for a table that is off would read as a
         // transmit that is not going to happen.
         "advert" => {
-            if shared.is_monitor() || shared.is_survey() {
+            if shared.is_monitor() || shared.is_passive() {
                 let mode = shared.mode_name();
                 return json!({"ok": false, "code": mode, "error": format!(
                     "advert: this is a {mode} run, which never transmits. Switch to relaying \
@@ -4208,11 +4390,10 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                          \"run\" (relaying)")})
                 }
             };
-            if shared.is_survey() {
-                return json!({"ok": false, "code": "survey", "error":
-                    "this run is scanning: stop the scan first (the Scan page's Stop button, \
-                     or POST /api/scan/stop) — the repeater comes back on its own, then switch \
-                     modes."});
+            if shared.is_passive() {
+                let mode = shared.mode_name();
+                return json!({"ok": false, "code": mode, "error": format!(
+                    "this run is {mode}: stop it first (its Stop control) — the previous mode comes back on its own, then switch modes.")});
             }
             if shared.is_fabric() {
                 return json!({"ok": false, "code": "fabric", "error":
@@ -4254,8 +4435,61 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 ),
             }})
         }
+        "spectrum" => match req.get("action").and_then(Value::as_str).unwrap_or("start") {
+            "start" => {
+                if shared.is_spectrum() {
+                    return json!({"ok": false, "code": "analyzing", "error":
+                        "this run is already analyzing the spectrum — stop it first"});
+                }
+                if shared.is_survey() {
+                    return json!({"ok": false, "code": "scanning", "error":
+                        "stop the survey before starting the spectrum analyzer"});
+                }
+                if shared.is_fabric() {
+                    return json!({"ok": false, "code": "fabric", "error":
+                        "the spectrum analyzer owns one radio; a [[radios]] fabric cannot be paused one member at a time"});
+                }
+                let resumes = if shared.is_monitor() {
+                    "monitor"
+                } else {
+                    "run"
+                };
+                shared.park_restart(crate::restart::Target::Spectrum {
+                    resume: resumes.to_string(),
+                });
+                json!({"ok": true, "data": {
+                    "queued": true,
+                    "radio": shared.radio,
+                    "resumes": resumes,
+                    "note": format!("starting RX-only spectrum analysis — relaying off, back to `{resumes}` after"),
+                }})
+            }
+            "stop" => {
+                if !shared.is_spectrum() {
+                    return json!({"ok": false, "code": "not_analyzing", "error":
+                        "this run is not analyzing the spectrum"});
+                }
+                // A directly launched `spectrum` command may have no `--resume`
+                // argument. Never invent `run` and unexpectedly start relaying;
+                // the safe fallback is RX-only monitor.
+                let resumes = crate::restart::resume_mode().unwrap_or_else(|| "monitor".into());
+                shared.park_restart(crate::restart::Target::Mode(resumes.clone()));
+                json!({"ok": true, "data": {
+                    "queued": true,
+                    "radio": shared.radio,
+                    "resumes": resumes,
+                    "note": format!("stopping spectrum analysis — resumes `{resumes}`"),
+                }})
+            }
+            other => json!({"ok": false, "error": format!(
+                "unknown spectrum action {other:?} (start|stop)")}),
+        },
         "scan" => match req.get("action").and_then(Value::as_str).unwrap_or("start") {
             "start" => {
+                if shared.is_spectrum() {
+                    return json!({"ok": false, "code": "spectrum", "error":
+                        "stop the spectrum analyzer before starting a survey; its previous mode will resume first"});
+                }
                 let resumes = if shared.is_monitor() {
                     "monitor"
                 } else {
@@ -4328,7 +4562,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
         },
         _ => {
             json!({"ok": false, "error": format!(
-                "unknown cmd {cmd:?} (ping|status|packets|nodes|send|shutdown|restart|scan)")})
+                "unknown cmd {cmd:?} (ping|status|packets|nodes|send|shutdown|restart|scan|spectrum)")})
         }
     }
 }
@@ -6044,5 +6278,37 @@ mod tests {
         assert_eq!(v.mode, "survey");
         assert_eq!(v.phase, "scanning");
         assert_eq!(v.resumes, None);
+    }
+
+    #[test]
+    fn spectrum_is_rx_only_and_cannot_nest_another_passive_mode() {
+        let s = Shared::with_stop("a", Vec::new(), crate::engine::Stop::default());
+        s.set_monitor(true);
+        let started = dispatch(&s, json!({"cmd": "spectrum", "action": "start"}));
+        assert_eq!(started["ok"], true, "{started}");
+        assert_eq!(started["data"]["resumes"], "monitor");
+        assert_eq!(
+            s.take_restart(),
+            Some(crate::restart::Target::Spectrum {
+                resume: "monitor".into()
+            })
+        );
+
+        s.set_monitor(false);
+        s.set_spectrum(true);
+        for request in [
+            json!({"cmd": "send", "text": "must not air"}),
+            json!({"cmd": "advert", "protocol": "both"}),
+            json!({"cmd": "scan", "action": "start"}),
+        ] {
+            let refused = dispatch(&s, request);
+            assert_eq!(refused["ok"], false, "{refused}");
+            assert_eq!(refused["code"], "spectrum", "{refused}");
+        }
+        assert!(s.take_tx().is_none(), "a passive-mode send was parked");
+        assert!(
+            s.take_restart().is_none(),
+            "a nested mode switch was parked"
+        );
     }
 }

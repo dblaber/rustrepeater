@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, ChevronDown, ChevronUp } from "lucide-react";
-import { get, post, postMcPathSize, postRadioLed, postRelayScan, ApiError, type ChannelRow, type IdentityEntity, type McAdvertiseView, type NodeInfoView, type PositionFileView, type ReloadAnswer, type Status } from "../api";
+import { get, post, postMcPathSize, postRadioLed, postRelayScan, isReceiveOnly, ApiError, type ChannelRow, type IdentityEntity, type McAdvertiseView, type NodeInfoView, type PositionFileView, type ReloadAnswer, type Status } from "../api";
 import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
 import { useRoute } from "../router";
@@ -175,6 +175,7 @@ export function ConfigPage() {
   // restart — which `/api/config` does not carry. The Troubleshooting section
   // reads it; a daemon that never answers it leaves the section saying so.
   const { data: status } = usePoll<Status>(() => get<Status>("/api/status"), 5000, [credential]);
+  const receiveOnly = isReceiveOnly(status);
   const [editor, setEditor] = useState("");
   /** The editor's one answer, in the shape every write on this app answers:
    * title, one clause, the paths as chips — and the wait when the daemon parked
@@ -370,10 +371,16 @@ export function ConfigPage() {
       v: `lost — ${link.last_error ?? "no error recorded"} · ${link.reconnect_attempts} reconnect attempt${link.reconnect_attempts === 1 ? "" : "s"}`,
     });
   }
-  if (status?.monitor) {
-    problems.push({ k: "Mode", v: "monitor — this run receives and decodes, never transmits" });
-  } else if (status?.mode === "survey" || status?.survey === true) {
-    problems.push({ k: "Mode", v: "survey — the scan window is open" });
+  if (receiveOnly) {
+    const mode = status?.mode ?? (status?.survey === true ? "survey" : "monitor");
+    problems.push({
+      k: "Mode",
+      v: mode === "spectrum"
+        ? "spectrum — RX-only analyzer; relaying and transmits are off"
+        : mode === "survey"
+          ? "survey — the scan window is open"
+          : "monitor — this run receives and decodes, never transmits",
+    });
   }
   if (mcSlots.length && !relaying) {
     problems.push({
@@ -394,7 +401,7 @@ export function ConfigPage() {
       v: "dormant — no MeshCore identity exists to resolve the flood-path hash; generate one on Identities",
     });
   }
-  if (!status?.monitor && status?.identity) {
+  if (!receiveOnly && status?.identity) {
     // Armed is the run's truth; an enabled entity no slot carries is dormant,
     // which is a state to fix rather than a value to print.
     if (status.identity.meshcore?.armed !== true) {

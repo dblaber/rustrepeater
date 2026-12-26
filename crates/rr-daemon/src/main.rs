@@ -41,6 +41,7 @@ mod restart;
 mod retry;
 mod server;
 mod signals;
+mod spectrum;
 mod state;
 mod txtest;
 mod viewer;
@@ -54,10 +55,11 @@ pub mod hex {
 
 use anyhow::Result;
 
-const MODES: [&str; 8] = [
+const MODES: [&str; 9] = [
     "run",
     "monitor",
     "survey",
+    "spectrum",
     "tx-test",
     "replay",
     "gen-frames",
@@ -70,6 +72,7 @@ usage: rustrepeater [mode] [args]
   run [config.toml]                        relay traffic (transmits)
   monitor [config.toml]                    RX dump only, no TX (default until a relay is confirmed)
   survey [config.toml]                     walk the [survey] grid; RX only, never TX
+  spectrum [config.toml]                   live RSSI/CAD analyzer; RX only, never TX
   tx-test [config.toml]                    transmit one frame, listen for echo
   replay <config.toml> <script.hexl>       offline inject→expect harness
   gen-frames <config.toml> <script.hexl>   write that harness's fixtures
@@ -83,9 +86,9 @@ usage: rustrepeater [mode] [args]
          --password <pw>  for passwd: take the password here instead of the
                           terminal — visible in `ps`, so prefer the prompt or a
                           pipe on a shared machine (piped stdin is read as-is)
-         --seconds <n> stop a run/monitor/survey after n seconds, cooperatively
+         --seconds <n> stop a run/monitor/survey/spectrum after n seconds, cooperatively
                        (the state flush still happens — prefer this to timeout(1))
-         --resume <mode>  with survey: when the scan's window closes, become
+         --resume <mode>  with survey/spectrum: when the run ends, become
                           <mode> again in the same process instead of exiting
                           (POST /api/scan/start injects this, so a scan started
                           from the dashboard cannot leave the repeater stopped)
@@ -109,11 +112,10 @@ fn main() -> Result<()> {
     // argument is shell history and `ps` output, so the interactive prompt is the
     // form to prefer; this exists because an operator once has to script it.
     let mut admin_password: Option<String> = None;
-    // `survey --resume <mode>`: the mode a scan returns to when its window
-    // closes. Only a scan has somewhere to return to, so only `survey` takes
-    // it (see the guard below); the dashboard's "Start a scan" injects it via
-    // `restart::exec_scan`, which is why it is a flag rather than a config key
-    // — it describes one run, not the operator's file.
+    // `survey`/`spectrum --resume <mode>`: the mode a passive run returns to
+    // when its window closes. Only those modes take it (see the guard below);
+    // the dashboard injects it through the restart target, which is why it is a
+    // flag rather than a config key — it describes one run, not the operator's file.
     let mut resume: Option<String> = None;
     let mut argv = std::env::args().skip(1);
     while let Some(a) = argv.next() {
@@ -186,21 +188,21 @@ fn main() -> Result<()> {
         _ => positional,
     };
 
-    if run_for.is_some() && !matches!(mode.as_str(), "run" | "monitor" | "survey") {
+    if run_for.is_some() && !matches!(mode.as_str(), "run" | "monitor" | "survey" | "spectrum") {
         // Silently ignoring a flag that sounds like a deadline is how a bench
         // run ends up lasting seven hours instead of one.
         anyhow::bail!(
-            "--seconds bounds a run/monitor/survey session; {mode} does not take it\n{USAGE}"
+            "--seconds bounds a run/monitor/survey/spectrum session; {mode} does not take it\n{USAGE}"
         );
     }
 
-    if resume.is_some() && mode != "survey" {
+    if resume.is_some() && !matches!(mode.as_str(), "survey" | "spectrum") {
         // A flag that promises to bring something back and is silently dropped
         // is the worst kind of flag: the operator would believe the repeater
         // returns on its own.
         anyhow::bail!(
-            "--resume belongs to `survey` (a scan is the only mode with something to \
-             return to); {mode} does not take it\n{USAGE}"
+            "--resume belongs to `survey` or `spectrum` (a passive mode with something \
+             to return to); {mode} does not take it\n{USAGE}"
         );
     }
 
@@ -261,7 +263,31 @@ fn main() -> Result<()> {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "rustrepeater.toml".into());
-            let cfg = apply_overrides(config::load(std::path::Path::new(&path))?, &usb, &spi)?;
+            let cfg = match (|| -> Result<config::Config> {
+                let cfg = apply_overrides(config::load(std::path::Path::new(&path))?, &usb, &spi)?;
+                // A passive run must not strand the previous mode when startup
+                // fails before the engine gets a radio handle. The later
+                // `--resume` path handles engine errors; this one covers config
+                // parsing, overrides and the fabric guard too.
+                survey_guard(&mode, cfg.is_fabric())?;
+                Ok(cfg)
+            })() {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    if let Some(m) = resume.as_deref() {
+                        if signals::stopped_by_signal() {
+                            return Err(e);
+                        }
+                        eprintln!("{mode} startup failed: {e:#}");
+                        println!("resuming `{m}` in the same process after the startup failure");
+                        // `exec_mode` removes `--resume` and `--seconds`; if the
+                        // resumed mode also cannot start, it exits rather than
+                        // repeatedly execing the same passive mode.
+                        restart::exec_mode(m);
+                    }
+                    return Err(e);
+                }
+            };
             if explicit_mode.is_none() {
                 // No mode word: the operator's last confirmed mode is the
                 // default. Only the two standing modes are ever recalled
@@ -286,8 +312,8 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            survey_guard(&mode, cfg.is_fabric())?;
             let stop = engine::Stop::default();
+            let shutdown_stop = stop.clone();
             // A supervisor's stop is a signal, and this is the run's only chance to
             // turn it into the cooperative one that flushes state and says goodbye
             // on the bus (`docker stop`/`systemctl stop` send SIGTERM).
@@ -298,15 +324,16 @@ fn main() -> Result<()> {
                 );
                 stop.request_after(std::time::Duration::from_secs(secs));
                 if resume.is_some() {
-                    // Only a scan has a window the dashboard should count
-                    // down; a bounded `run`/`monitor` stops and stays stopped.
+                    // Only a passive mode with a resume target has a window the
+                    // dashboard should count down; a bounded `run`/`monitor`
+                    // stops and stays stopped.
                     restart::note_scan_window(secs);
                 }
             }
             if let Some(m) = resume.as_deref() {
-                // So `dispatch("scan", action:"stop")` can name and switch to
-                // the mode this scan interrupts, rather than inferring it from
-                // the flags a survey loop happens to have set.
+                // So the passive mode's stop command can name and switch to
+                // the mode it interrupts, rather than inferring it from the
+                // flags the loop happens to have set.
                 restart::note_resume_mode(m);
             }
             let out = match mode.as_str() {
@@ -317,6 +344,7 @@ fn main() -> Result<()> {
                 // `survey_guard` refused a fabric config above, so this arm is only
                 // ever reached with the one radio the grid is walked on.
                 "survey" => engine::survey_run_stop(&cfg, stop),
+                "spectrum" => engine::spectrum_run_stop(&cfg, stop),
                 _ if cfg.is_fabric() => fabric::start_stop(&cfg, is_monitor(&mode), stop),
                 _ => engine::relay_run_stop(&cfg, is_monitor(&mode), None, stop),
             };
@@ -325,7 +353,11 @@ fn main() -> Result<()> {
             // above (flush + MQTT goodbye — fact 40's ordering, now also the
             // restart's); the exec replaces the image only after that, in this
             // same PID, so a supervisor sees one continuous process.
-            if let Some(target) = restart::take_pending() {
+            if shutdown_stop.shutdown_requested() {
+                // An explicit shutdown is not the end of a survey/analyzer
+                // window. Do not exec either a parked mode target or `--resume`.
+                let _ = restart::take_pending();
+            } else if let Some(target) = restart::take_pending() {
                 // A restart that changes mode remembers it, so the container's
                 // next restart — whose command names no mode — resumes the
                 // operator's confirmed choice instead of the fresh-box default.
@@ -334,30 +366,35 @@ fn main() -> Result<()> {
                 // nothing.
                 match &target {
                     restart::Target::Survey { resume, .. } => remember_mode(&cfg, resume),
+                    restart::Target::Spectrum { resume } => remember_mode(&cfg, resume),
                     restart::Target::Mode(m) => remember_mode(&cfg, m),
                     restart::Target::Same => {}
                 }
                 restart::apply(target);
             }
             if let Some(m) = resume.as_deref() {
-                if signals::stopped_by_signal() {
+                if shutdown_stop.shutdown_requested() {
+                    eprintln!(
+                        "  not resuming `{m}`: shutdown was requested, so the passive mode ends"
+                    );
+                } else if signals::stopped_by_signal() {
                     // `docker stop`/`systemctl stop` asked for **this process**
                     // to end. Re-execing into the repeater would keep the
                     // container running until the supervisor escalates to
                     // SIGKILL — fact 41's lesson, in a new place.
                     eprintln!(
                         "  not resuming `{m}`: this run was stopped by a signal, which asks \
-                         for the process to end, not for the scan to pause"
+                         for the process to end, not for the passive mode to pause"
                     );
                 } else {
                     if let Err(e) = out {
                         // A scan that failed still hands the radio back: the
                         // repeater must not stay stopped because a grid did not
                         // parse.
-                        eprintln!("scan ended with an error: {e:#}");
+                        eprintln!("passive mode ended with an error: {e:#}");
                         println!("resuming `{m}` in the same process");
                     } else {
-                        println!("scan window closed — resuming `{m}` in the same process");
+                        println!("passive mode finished — resuming `{m}` in the same process");
                     }
                     // The resumed mode is the standing one the scan interrupts:
                     // remember it so a restart after the scan resumes it rather
@@ -421,11 +458,10 @@ fn remember_mode(cfg: &config::Config, mode: &str) {
 /// engine keeps its own fabric branch on the restart hook for the same reason:
 /// a rule with two entry points has to say no at both.
 fn survey_guard(mode: &str, is_fabric: bool) -> Result<()> {
-    if mode == "survey" && is_fabric {
+    if matches!(mode, "survey" | "spectrum") && is_fabric {
         anyhow::bail!(
-            "survey scans one radio — a config with [[radios]] runs a task per radio plus the \
-             bridge. Point it at a config with a single [radio], or start `run` to serve every \
-             radio."
+            "{mode} needs one radio; [[radios]] cannot pause one member. Use a single [radio], \
+             or run the fabric."
         );
     }
     Ok(())

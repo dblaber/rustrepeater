@@ -33,6 +33,7 @@ import {
   get,
   ApiError,
   getEffective,
+  isReceiveOnly,
   postSend,
   type ChannelRow,
   type SendResult,
@@ -111,7 +112,7 @@ export function TxPage() {
     [credential],
   );
   const effective = usePoll(() => getEffective(), 15000, [credential]);
-  const monitor = status?.monitor === true;
+  const monitor = isReceiveOnly(status);
 
   const rows = useMemo<ChannelRow[]>(
     () => (effective.data?.channels ?? []).filter((c) => c.protocol === protocol),

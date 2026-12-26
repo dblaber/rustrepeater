@@ -20,19 +20,23 @@ import {
   Users,
 } from "lucide-react";
 import {
+  get,
   getMetrics,
   getNoise,
   getPhyFailures,
   type MetricBucket,
   type MetricsData,
   type SlotRow,
+  type Status,
   type UsageRow,
 } from "../api";
 import { usePoll } from "../hooks/usePoll";
+import { useSpectrum } from "../hooks/useSpectrum";
 import { useAuth } from "../context/AuthContext";
 import { StatCard } from "./StatCard";
 import { SignalHistogram } from "./SignalHistogram";
 import { NoisePanel } from "./NoisePanel";
+import { SpectrumAnalyzer } from "./SpectrumAnalyzer";
 import { PageTitle } from "./PageTitle";
 import {
   ColumnChart,
@@ -176,6 +180,7 @@ function slotSeries(buckets: MetricBucket[], order: string[], which: "rx" | "tx"
 
 export function MetricsPage() {
   const credential = useAuth().version();
+  const { data: status } = usePoll<Status>(() => get<Status>("/api/status"), 4000, [credential]);
   const [windowMin, setWindowMin] = useState(60);
   const { data, error } = usePoll<MetricsData>(
     () => getMetrics(windowMin),
@@ -194,6 +199,7 @@ export function MetricsPage() {
   // chart labels itself "retained ring" and cannot be read as part of the
   // chart's window. `n=1` keeps the payload small; the tally is the point.
   const { data: phySummary } = usePoll(() => getPhyFailures(1), 10000, [credential]);
+  const spectrum = useSpectrum();
   const phyTop = (phySummary?.sources ?? []).slice(0, 3);
   const phyUnsourced = phySummary?.unsourced ?? 0;
 
@@ -641,6 +647,7 @@ export function MetricsPage() {
         askedS={noiseWin}
       />
 
+      <SpectrumAnalyzer api={spectrum} radioLink={status?.radio_link} />
     </>
   );
 }

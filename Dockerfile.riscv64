@@ -115,8 +115,9 @@ WORKDIR /src
 # URL and pin the root Cargo.toml resolves the `rustmesh-*` crates from, and
 # tools/build-bins.sh reads them for its `cargo install --git` branch.
 ARG LIBS_URL=https://gitlab.com/corruptedstack/rustmesh
-ARG LIBS_TAG=v0.3.0
-ARG LIBS_BRANCH=
+ARG LIBS_TAG=
+ARG LIBS_BRANCH=feature/spectrum-analyzer
+# Development branch pin; keep this in lockstep with the root Cargo.toml.
 ENV LIBS_URL=${LIBS_URL} LIBS_TAG=${LIBS_TAG} LIBS_BRANCH=${LIBS_BRANCH}
 
 # The build identity, exactly as the sibling Dockerfile declares it: the commit

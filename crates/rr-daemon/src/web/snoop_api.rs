@@ -160,13 +160,7 @@ async fn pipe(
             "built_epoch": crate::buildinfo::built_epoch(),
             "libs": crate::buildinfo::libs_view(),
             "radio": api.shared.radio,
-            "mode": if api.shared.is_survey() {
-                "survey"
-            } else if api.shared.is_monitor() {
-                "monitor"
-            } else {
-                "run"
-            },
+            "mode": api.shared.mode_name(),
             "capacity": SNOOP_CAP,
             "retained": api.shared.snoop_retained(),
             // Rows this run has ever recorded, ring evictions included: a client

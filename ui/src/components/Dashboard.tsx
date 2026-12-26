@@ -218,7 +218,7 @@ export function Dashboard({ onShowBuild }: { onShowBuild: () => void }) {
         summary={
           <>
             {data.radio && data.radio.trim().length > 2 ? `${data.radio} · ` : ""}
-            {data.mode === "survey" ? "scanning" : data.monitor ? "monitoring" : "relaying"} · up{" "}
+            {data.mode === "spectrum" ? "analyzing" : data.mode === "survey" ? "scanning" : data.monitor ? "monitoring" : "relaying"} · up{" "}
             {uptime(data.started, now)}
           </>
         }
@@ -538,7 +538,9 @@ function Policy({
                   : `${effective.web_listen ?? "no web listener"} · control socket 127.0.0.1:${effective.server_port}`
               }
               note={`state ${effective.state_path}${
-                effective.monitor_only ? " · receive-only mode: transmissions refused" : ""
+                effective.monitor_only || effective.run_mode === "survey" || effective.run_mode === "spectrum"
+                  ? " · receive-only mode: transmissions refused"
+                  : ""
               }`}
             />
             {/* The binary's own identity, baked in at build time: the tag when

@@ -13,6 +13,7 @@ points and every one of them is parsed **and** validated by a test
 | `config.cad-scan.toml` | CAD-probe scanner instead of time-sliced dwells |
 | `config.wake.toml` | wake-slot cadence: one probed slot, the other in continuous RX |
 | `config.survey.toml` | passive survey grid (`survey` mode) |
+| `config.spectrum.toml` | RX-only swept-RSSI/CAD analyzer (`spectrum` mode) |
 | `config.web.toml` | dashboard-first local run |
 | `config.mqtt.toml` / `config.mqtt-split.toml` | one bus, and one broker per protocol |
 | `config.fabric.toml` / `config.sim-fabric.toml` | two radios; the second runs on simulated chips |
@@ -66,6 +67,7 @@ may start with `~`, which is expanded when the file is read.
 | `[web]` | the API and dashboard, and the one credential |
 | `[mqtt]` | the bus publisher — [`mqtt.md`](mqtt.md) |
 | `[survey]` | the passive scan grid |
+| `[spectrum]` | the RX-only swept-RSSI/CAD analyzer — [`spectrum-analyzer.md`](spectrum-analyzer.md) |
 
 ## Slots: the scan plan
 

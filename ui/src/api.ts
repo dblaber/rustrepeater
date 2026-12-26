@@ -449,6 +449,8 @@ export interface Effective {
   radios: string[];
   fabric: boolean;
   monitor_only: boolean;
+  /** The daemon's authoritative run mode, when it serves the field. */
+  run_mode?: RunMode;
   /** Whether this listener asks for the admin password at all — the daemon's own
    * `has_credential()`. The sign-in gate is armed from this fact, and so is the
    * first-run checklist's credential step: a loopback bench that arms no password
@@ -762,7 +764,7 @@ export type BusAirName = (typeof BUS_AIRS)[number];
 /** What this process is running, in the daemon's own words. The sidebar keys on
  * this one field: `monitor`/`survey` two lines down are the older pair and can
  * disagree with themselves while a scan is closing its window. */
-export type RunMode = "run" | "monitor" | "survey";
+export type RunMode = "run" | "monitor" | "survey" | "spectrum";
 
 /** The rustmesh family this binary links (operator ask, 2026-12-20: the
  * library's version/hash beside the daemon's; the 2026-12-21 follow-up keeps
@@ -812,6 +814,7 @@ export interface Status extends BuildInfo {
   mode?: RunMode;
   monitor: boolean;
   survey?: boolean;
+  spectrum?: boolean;
   started: number;
   /** The event cursor, including every line a restored `[state]` tail carried
    * in from earlier runs. A "this run" number must read `events_this_run`. */
@@ -868,6 +871,17 @@ export interface RadioLink {
   reconnect_attempts: number;
   /** What the loop is doing about it, in words — absent while up. */
   note?: string;
+}
+
+/** Every passive mode is receive-only, not just the literal `monitor` mode.
+ * The mode field is authoritative; the boolean flags are fallbacks for an
+ * older daemon that did not serve it. */
+export function isReceiveOnly(status: Status | null | undefined): boolean {
+  return status?.monitor === true
+    || status?.mode === "survey"
+    || status?.mode === "spectrum"
+    || status?.survey === true
+    || status?.spectrum === true;
 }
 
 export interface LogEvent {
@@ -2163,6 +2177,96 @@ export interface UsageRow {
 export async function getNoise(windowS?: number): Promise<ConditionView> {
   const q = windowS ? `?window_s=${windowS}` : "";
   return get<ConditionView>(`/api/noise${q}`);
+}
+
+/* -------------------------------------------------------------- spectrum --- */
+
+export interface SpectrumConf {
+  freqs: number[];
+  band: number[] | null;
+  step_khz: number;
+  bw_khz: number;
+  sf: number;
+  sync_word: number;
+  samples: number;
+  dwell_ms: number;
+  settle_ms: number;
+  method: string;
+  history: number;
+  experimental_samples: number;
+}
+
+export interface SpectrumBin {
+  freq_hz: number;
+  ts_ms: number;
+  rssi_dbm: number | null;
+  min_dbm: number | null;
+  max_dbm: number | null;
+  samples: number;
+  rejected: number;
+  detected: boolean | null;
+}
+
+export interface SpectrumSweep {
+  seq: number;
+  sweep_id: number;
+  ts_ms: number;
+  method: string;
+  freq_start_hz: number;
+  freq_end_hz: number;
+  step_hz: number;
+  bw_khz: number;
+  sf: number;
+  sync_word: number;
+  bins: SpectrumBin[];
+  power_bins: number[] | null;
+  center_freq_hz: number | null;
+  note: string | null;
+}
+
+export interface SpectrumView {
+  /** Daemon-process identity; cursors restart when this changes. */
+  instance: number;
+  active: boolean;
+  mode: string;
+  plan: SpectrumConf;
+  sweeps: SpectrumSweep[];
+  cursor: number;
+  retained: number;
+  capacity: number;
+  truncated: boolean;
+  note: string;
+}
+
+export interface SpectrumCommandResult {
+  queued: boolean;
+  radio: string;
+  resumes: string;
+  note: string;
+}
+
+export async function getSpectrum(since?: number, n = 64): Promise<SpectrumView> {
+  const q = new URLSearchParams();
+  if (since !== undefined) q.set("since", String(since));
+  q.set("n", String(n));
+  const query = q.toString();
+  return get<SpectrumView>(`/api/spectrum?${query}`);
+}
+
+export async function startSpectrum(): Promise<SpectrumCommandResult> {
+  return post<SpectrumCommandResult>("/api/spectrum/start", {});
+}
+
+export async function stopSpectrum(): Promise<SpectrumCommandResult> {
+  return post<SpectrumCommandResult>("/api/spectrum/stop", {});
+}
+
+export function spectrumWsUrl(since: number, n = 64): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const q = new URLSearchParams();
+  if (since > 0) q.set("since", String(since));
+  q.set("n", String(n));
+  return `${proto}//${window.location.host}/api/spectrum/events${withCredential(q.toString())}`;
 }
 
 /* --------------------------------------------------------------- transmit --- */

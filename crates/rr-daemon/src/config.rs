@@ -109,6 +109,10 @@ pub struct Config {
     /// presence.
     #[serde(default)]
     pub survey: Survey,
+    /// RX-only spectrum analyzer parameters (`[spectrum]`). The mode is chosen
+    /// by `rustrepeater spectrum` or the dashboard, never by table presence.
+    #[serde(default)]
+    pub spectrum: SpectrumConf,
     /// The file this config was read from, when it came from one
     /// (`load` sets it; it is never written). The API's `/api/config` reads it
     /// back so the operator sees the file they own — comments and all — rather
@@ -244,6 +248,60 @@ impl Default for Survey {
             symbols: default_survey_symbols(),
             baseline_hz: default_survey_baseline_hz(),
             decode_ms: default_survey_decode_ms(),
+        }
+    }
+}
+
+/// `[spectrum]` — the dedicated RX-only analyzer plan. Every field has a safe
+/// default so a config without the table can start the analyzer; the table is
+/// only read when the `spectrum` mode is selected.
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpectrumConf {
+    /// Extra explicit frequencies (Hz), in addition to `band`.
+    pub freqs: Vec<u32>,
+    /// Inclusive band edges `[start_hz, end_hz]`. `[]` explicitly disables
+    /// the default band, which is how a `freqs`-only plan is written.
+    pub band: Option<Vec<u32>>,
+    /// Frequency step in kHz.
+    pub step_khz: u32,
+    /// Receive filter bandwidth in kHz (62 means the chip's 62.5 kHz setting).
+    pub bw_khz: u32,
+    /// LoRa spreading factor used by RSSI and CAD sweeps.
+    pub sf: u8,
+    /// LoRa sync-word register value used by RSSI and CAD sweeps. RSSI itself
+    /// does not demodulate, but CAD does, so this is physical metadata rather
+    /// than an invented MeshCore assumption.
+    pub sync_word: u16,
+    /// Instantaneous RSSI readings per frequency.
+    pub samples: u32,
+    /// RX window per frequency, in milliseconds.
+    pub dwell_ms: u64,
+    /// Front-end settling delay before the first RSSI read, in milliseconds.
+    pub settle_ms: u64,
+    /// `rssi`, `cad`, `both`, or the explicitly experimental `spectral-scan`.
+    pub method: String,
+    /// Completed sweeps retained by the daemon (16–256).
+    pub history: usize,
+    /// Samples per bin for the experimental patched spectral scan.
+    pub experimental_samples: u16,
+}
+
+impl Default for SpectrumConf {
+    fn default() -> Self {
+        Self {
+            freqs: Vec::new(),
+            band: Some(vec![902_000_000, 928_000_000]),
+            step_khz: 250,
+            bw_khz: 250,
+            sf: 7,
+            sync_word: 0x1424,
+            samples: 4,
+            dwell_ms: 100,
+            settle_ms: 60,
+            method: "rssi".into(),
+            history: 128,
+            experimental_samples: 2048,
         }
     }
 }
@@ -4718,6 +4776,7 @@ impl Config {
             "[survey] decode_ms {} ms is outside 100..=10000",
             sv.decode_ms
         );
+        crate::spectrum::validate(&self.spectrum).map_err(|e| anyhow::anyhow!(e))?;
         if let Some(listen) = &self.web.listen {
             let port = self.web.port().ok_or_else(|| {
                 anyhow::anyhow!("[web] listen {listen:?} is not host:port (try \"127.0.0.1:8080\")")
