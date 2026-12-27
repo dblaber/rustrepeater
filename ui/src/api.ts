@@ -2718,7 +2718,7 @@ export interface SurveyView {
    * not infer a mode from which fields happen to be set, because a survey that
    * has heard nothing and an idle run answer with almost the same table.
    */
-  mode: "run" | "monitor" | "survey";
+  mode: RunMode;
   /** Whether a scan can start from this run as it stands: the grid lives in the
    * config file, so a run started from a file with no `[survey]` answers false
    * until one is written — and starting a scan writes the default grid. */
