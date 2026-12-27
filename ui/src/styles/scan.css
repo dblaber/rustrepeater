@@ -12,6 +12,10 @@
    the sort order is an `aria-sort` header plus a glyph, and the polling state
    is a sentence — the dot only marks which sentence is being told. */
 
+/* Survey and Spectrum share the Scan head without shrinking the segmented
+   control or letting its labels force the page wider than the viewport. */
+.scan-view-switch { flex: none; min-width: 0; }
+
 /* The head's control cluster: the poll cadence and a manual re-read. */
 .sc-head {
   display: flex;

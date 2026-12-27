@@ -7,6 +7,7 @@ export type Route =
   | "/log"
   | "/spectrum"
   | "/scan"
+  | "/scan/spectrum"
   | "/metrics"
   | "/nodes"
   | "/map"
@@ -23,6 +24,7 @@ const ROUTES: Route[] = [
   "/log",
   "/spectrum",
   "/scan",
+  "/scan/spectrum",
   "/metrics",
   "/nodes",
   "/map",
@@ -37,8 +39,9 @@ const ROUTE_LABELS: Record<Route, string> = {
   "/events": "Live packets",
   "/snoop": "Live packets",
   "/log": "Raw log",
-  "/spectrum": "Live spectrum",
-  "/scan": "Scan",
+  "/spectrum": "Scan spectrum",
+  "/scan": "Scan survey",
+  "/scan/spectrum": "Scan spectrum",
   "/metrics": "Metrics",
   "/nodes": "Nodes",
   "/map": "Map",
@@ -51,6 +54,7 @@ const ROUTE_LABELS: Record<Route, string> = {
 
 function pathToRoute(path: string): Route {
   const p = (path.split(/[?#]/)[0].replace(/\/+$/, "") || "/") as Route;
+  if (p === "/spectrum") return "/scan/spectrum";
   return (ROUTES as string[]).includes(p) ? p : "/";
 }
 
@@ -64,14 +68,23 @@ const Ctx = createContext<RouteApi | null>(null);
 export function RouterProvider({ children }: { children: ReactNode }) {
   const [route, setRoute] = useState<Route>(() => pathToRoute(window.location.pathname));
   useEffect(() => {
-    const onPop = () => setRoute(pathToRoute(window.location.pathname));
+    const onPop = () => {
+      // Keep old analyzer links working, but make the canonical Scan route the
+      // one the address bar and navigation show from then on.
+      if (window.location.pathname.replace(/\/+$/, "") === "/spectrum") {
+        window.history.replaceState(null, "", "/scan/spectrum");
+      }
+      setRoute(pathToRoute(window.location.pathname));
+    };
+    onPop();
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
   const navigate = (to: Route) => {
-    if (to !== pathToRoute(window.location.pathname)) {
-      window.history.pushState(null, "", to);
-      setRoute(to);
+    const target = to === "/spectrum" ? "/scan/spectrum" : to;
+    if (target !== pathToRoute(window.location.pathname)) {
+      window.history.pushState(null, "", target);
+      setRoute(target);
     }
   };
   return <Ctx.Provider value={{ route, navigate }}>{children}</Ctx.Provider>;

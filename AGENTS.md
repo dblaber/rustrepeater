@@ -817,8 +817,8 @@ the component that owns them),
 lucide-react icons, no component kit, no router library
 (eleven nav items over the history API: `/` `/events` `/scan` `/metrics` `/nodes`
 `/map` `/tx` `/slots` `/identities` `/channels` `/config`; `/snoop` is the old
-Packets deep link, `/log` opens Raw log and `/spectrum` opens Live → Spectrum,
-none a separate nav item).
+Packets deep link, `/log` opens Raw log and `/scan/spectrum` opens Scan → Spectrum
+(`/spectrum` redirects there), none a separate nav item).
 **Identities are named rows and slots select them** (2026-12-12, semantics fixed
 2026-12-13): an identity is an **entity** — every enabled `[mc_advertise]` /
 `[nodeinfo]` / `[position]` table (implicit entity, `id` = the kind string) and
@@ -1391,18 +1391,17 @@ merge snoop and events … airframes renamed Mesh Protocol").** The two halves:
   page's own help is one sentence: *A slot carries each identity. Writes apply
   themselves.* A generated row is dormant until `/slots` assigns it, and the
   generator's `Assign on Slots` button is the next click.
-- **Events, Snoop and Spectrum are one Live screen.** `ui/src/components/LivePage.tsx`
-  owns one page head and a three-button switch, **Packets** (`SnoopBody`, the
-  default), **Raw log** (`EventsConsoleBody`) and **Spectrum**
-  (`SpectrumAnalyzer`); the old wrappers remain for a standalone mount, but the
-  consolidated screen embeds the bodies so no page renders two titles. `/events`
-  is the canonical Packets route, `/snoop` is the old deep link and also opens
-  Packets, `/log` opens Raw log, and `/spectrum` opens the RX-only analyzer.
-  `tabOf()` in `nav.ts` makes all of them light the one **Live** nav item and
-  the one phone tab. The analyzer's socket and status poller exist only while
-  its view is mounted. Each open tab has its own one-run action — **Start RSSI
-  sweep**, **Start CAD sweep**, or **Start power histogram (experimental)** —
-  without a confirmation step or config write; the header retains **Stop analyzer**.
+- **Events, Snoop, Scan and Spectrum are separate screens.** `LivePage.tsx`
+  owns Packets (`SnoopBody`) and Raw log (`EventsConsoleBody`); `ScanPage.tsx`
+  and `ScanSpectrumPage.tsx` share the **Survey / Spectrum** switch under Scan.
+  `/events` is canonical Packets, `/snoop` is its old deep link, and `/log` is
+  Raw log. `/scan` is Survey, `/scan/spectrum` is the RX-only analyzer, and the
+  legacy `/spectrum` URL redirects there. `tabOf()` lights Live for packets/log
+  and Scan for spectrum, including the phone's More sheet. The analyzer's socket
+  and status poller exist only while its Scan route is mounted. Each open tab has
+  its own one-run action — **Start RSSI sweep**, **Start CAD sweep**, or **Start
+  power histogram (experimental)** — without a confirmation step or config write;
+  the header retains **Stop analyzer**.
   RSSI/CAD partial snapshots update the current trace and replace the current
   sweep's waterfall row in place; completed sweeps append at the bottom so fixed
   rows scroll history upward. Experimental scans have a selected-center time

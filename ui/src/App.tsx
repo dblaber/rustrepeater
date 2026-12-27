@@ -10,6 +10,7 @@ import { BuildAboutDialog } from "./components/BuildAboutDialog";
 import { Dashboard } from "./components/Dashboard";
 import { LivePage } from "./components/LivePage";
 import { ScanPage } from "./components/ScanPage";
+import { ScanSpectrumPage } from "./components/ScanSpectrumPage";
 import { MetricsPage } from "./components/MetricsPage";
 import { NodesPage } from "./components/NodesPage";
 import { MapPage } from "./components/MapPage";
@@ -138,7 +139,8 @@ function Shell() {
       case "/events": return <LivePage view="packets" />;
       case "/snoop": return <LivePage view="packets" />;
       case "/log": return <LivePage view="raw" />;
-      case "/spectrum": return <LivePage view="spectrum" />;
+      case "/spectrum": return <ScanSpectrumPage />;
+      case "/scan/spectrum": return <ScanSpectrumPage />;
       case "/scan": return <ScanPage />;
       case "/metrics": return <MetricsPage />;
       case "/nodes": return <NodesPage />;
@@ -157,8 +159,8 @@ function Shell() {
   // "where am I", since the bar never lights a tab for a page it does not hold.
   const [more, setMore] = useState(false);
   useEffect(() => setMore(false), [route]);
-  // `/snoop`, `/log` and `/spectrum` are Live-screen views, so they answer to the Live tab:
-  // every "which section is lit" question goes through `tabOf`.
+  // `/snoop` and `/log` are Live views; `/spectrum` and `/scan/spectrum` belong to Scan.
+  // Every "which section is lit" question goes through `tabOf`.
   const onTabs = TAB_ROUTES.includes(tabOf(route));
   // Closing hands focus back to whichever control opened the sheet: a dialog that
   // vanishes leaves a keyboard user with no cursor, and the opener is the one
