@@ -31,6 +31,12 @@
   gap: 8px;
   min-width: 0;
 }
+.spectrum-toolbar .window-pick .btn,
+.spectrum-mode-actions .btn {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 
 .spectrum-status {
   color: var(--muted);
@@ -48,6 +54,11 @@
   flex-wrap: wrap;
   gap: 8px;
 }
+
+.spectrum-help > summary { min-height: 44px; }
+.spectrum-help:not([open]) > .spectrum-help-body { display: none; }
+.spectrum-help-body p { margin: 0 0 6px; }
+.spectrum-help-body p:last-child { margin-bottom: 0; }
 
 .spectrum-experimental-note {
   max-width: 65ch;

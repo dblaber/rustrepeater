@@ -42,7 +42,7 @@ function dbm(v: number | null | undefined): string {
 
 function methodName(method: string): string {
   if (method === "cad") return "CAD activity";
-  if (method === "spectral-scan") return "Experimental scan";
+  if (method === "spectral-scan") return "Power histogram (experimental)";
   return "RSSI sweep";
 }
 
@@ -641,10 +641,10 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
       ? activeMethods.includes("rssi") || activeMethods.includes("both")
       : activeMethods.includes("cad") || activeMethods.includes("both");
   const startLabel = method === "spectral-scan"
-    ? "Start experimental scan"
+    ? "Start power histogram (experimental)"
     : method === "cad" ? "Start CAD sweep" : `Start ${methodName(method)}`;
   const runningLabel = method === "spectral-scan"
-    ? "Experimental scan running"
+    ? "Power histogram (experimental) · running"
     : method === "cad" ? "CAD sweep running" : `${methodName(method)} running`;
   const levels = latest ? validLevels(latest.bins) : [];
   const peak = latest?.bins
@@ -690,7 +690,7 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
               type="button"
               className={`btn sm ghost${method === m ? " on" : ""}`}
               aria-pressed={method === m}
-              title={m === "spectral-scan" ? "View experimental results; start the experimental scan to measure them" : "View this measurement"}
+              title={m === "spectral-scan" ? "View the experimental power histogram" : "View this measurement"}
               onClick={() => {
                 methodTouched.current = true;
                 setMethod(m);
@@ -715,7 +715,7 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
           </label>
         ) : null}
         <span className={`spectrum-status ${status}${stale ? " stale" : ""}`}>
-          <b>{pending ? "switching" : linkLost ? "radio lost" : status}</b> · {pending ? (pending === "experimental" ? "starting experimental scan" : pending === "start" ? "starting analyzer" : "resuming previous mode") : linkLost ? "showing the last sweep" : stale ? "stale · stream offline" : view?.active ? "analyzing" : "idle"}
+          <b>{pending ? "switching" : linkLost ? "radio lost" : status}</b> · {pending ? (pending === "experimental" ? "starting power histogram (experimental)" : pending === "start" ? "starting analyzer" : "resuming previous mode") : linkLost ? "showing the last sweep" : stale ? "stale · stream offline" : view?.active ? "analyzing" : "idle"}
         </span>
       </div>
       <div className="spectrum-mode-actions">
@@ -726,12 +726,19 @@ export function SpectrumAnalyzer({ api, radioLink }: { api: SpectrumApi; radioLi
           onClick={() => method === "spectral-scan" ? void api.tryExperimental() : void api.start(method)}
         >
           {pending === "experimental"
-            ? "Starting experimental…"
+            ? "Starting power histogram (experimental)…"
             : pending === "start"
               ? "Starting…"
               : modeRunning ? runningLabel : startLabel}
         </button>
       </div>
+      <details className="inline-help spectrum-help">
+        <summary>About this scan</summary>
+        <div className="n spectrum-help-body">
+          <p>RSSI sweep measures signal level; CAD activity measures LoRa detections.</p>
+          <p>Power histogram (experimental) uses a research patch and returns 33 power-bin counts per center. Bins are not frequencies or calibrated dBm.</p>
+        </div>
+      </details>
       {method === "spectral-scan" ? (
         <p className="spectrum-experimental-note">
           Research-only RX sweep; power-bin counts, not frequency or dBm.
