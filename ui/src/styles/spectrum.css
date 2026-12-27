@@ -191,6 +191,48 @@
 .spectrum-center-activity { min-width: 0; }
 .spectrum-center-activity .table-wrap { max-height: 240px; overflow: auto; }
 
+.spectrum-frequency { min-width: 0; }
+.spectrum-frequency-map {
+  min-width: 0;
+  overflow: hidden;
+  cursor: pointer;
+  background: var(--well);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.spectrum-frequency-map:focus-visible {
+  outline: 2px solid var(--accent-rule);
+  outline-offset: 2px;
+}
+.spectrum-frequency-map > svg {
+  display: block;
+  width: 100%;
+  height: 150px;
+}
+.spectrum-frequency-bar { fill: var(--violet); }
+.spectrum-frequency-zero { fill: var(--border-strong); }
+.spectrum-frequency-missing {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+}
+.spectrum-frequency-selected {
+  stroke: var(--teal);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+.spectrum-frequency-selected-label {
+  fill: var(--teal);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+.spectrum-frequency-tick {
+  fill: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
 .spectrum-power-axis {
   color: var(--muted);
   font-size: 11px;

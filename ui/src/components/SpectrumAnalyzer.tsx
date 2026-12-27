@@ -323,6 +323,155 @@ function PowerWaterfall({ sweeps, center }: { sweeps: SpectrumSweep[]; center: n
   );
 }
 
+type CenterActivityRow = {
+  center: number;
+  latest: SpectrumSweep;
+  latestResult: SpectrumSweep | null;
+  nonzero: number;
+  max: number | null;
+};
+
+const FREQUENCY_MAP_W = 720;
+const FREQUENCY_MAP_H = 150;
+const FREQUENCY_MAP_BASELINE = 104;
+const FREQUENCY_MAP_BAR_MAX = 76;
+
+/** Center-level activity on a real MHz axis. The 33 power bins remain a
+ * separate histogram: this map never claims that they are frequency bins. */
+function CenterFrequencyMap({
+  activity,
+  selected,
+  onSelect,
+}: {
+  activity: CenterActivityRow[];
+  selected: number | null;
+  onSelect: (center: number) => void;
+}) {
+  const rows = [...activity].sort((a, b) => a.center - b.center);
+  if (rows.length === 0) return null;
+  const minCenter = rows[0].center;
+  const maxCenter = rows[rows.length - 1].center;
+  const frequencySpan = maxCenter - minCenter;
+  const pitch = Math.min(40, FREQUENCY_MAP_W / rows.length);
+  const width = Math.max(2, Math.min(pitch * 0.72, 40));
+  const xFor = (center: number) => frequencySpan === 0
+    ? (FREQUENCY_MAP_W - width) / 2
+    : ((center - minCenter) / frequencySpan) * (FREQUENCY_MAP_W - width);
+  const chooseIndex = (index: number) => {
+    const row = rows[Math.max(0, Math.min(rows.length - 1, index))];
+    if (row) onSelect(row.center);
+  };
+  const chooseNearest = (fraction: number) => {
+    const clamped = Math.max(0, Math.min(1, fraction));
+    const frequency = minCenter + clamped * frequencySpan;
+    let best = rows[0];
+    for (const row of rows) {
+      if (Math.abs(row.center - frequency) < Math.abs(best.center - frequency)) best = row;
+    }
+    onSelect(best.center);
+  };
+  const tickCount = Math.min(5, rows.length);
+  const ticks = Array.from({ length: tickCount }, (_, index) =>
+    rows[Math.round((index * (rows.length - 1)) / Math.max(1, tickCount - 1))],
+  ).filter((row, index, all) => all.findIndex((candidate) => candidate.center === row.center) === index);
+  const selectedRow = rows.find((row) => row.center === selected);
+
+  return (
+    <div className="spectrum-frequency">
+      <div className="spectrum-power-caption">Center-frequency activity · MHz · center-level only</div>
+      <div
+        className="spectrum-frequency-map"
+        role="slider"
+        tabIndex={0}
+        aria-label="Experimental center-frequency activity map"
+        aria-orientation="horizontal"
+        aria-valuemin={minCenter}
+        aria-valuemax={maxCenter}
+        aria-valuenow={selectedRow?.center}
+        aria-valuetext={selectedRow ? `${freqMHz(selectedRow.center)} MHz` : "no center selected"}
+        onClick={(event) => {
+          const bounds = event.currentTarget.getBoundingClientRect();
+          if (bounds.width > 0) chooseNearest((event.clientX - bounds.left) / bounds.width);
+        }}
+        onKeyDown={(event) => {
+          const current = rows.findIndex((row) => row.center === selected);
+          let next: number | null = null;
+          if (event.key === "ArrowLeft") next = current <= 0 ? rows.length - 1 : current - 1;
+          else if (event.key === "ArrowRight") next = current < 0 ? 0 : current === rows.length - 1 ? 0 : current + 1;
+          else if (event.key === "Home") next = 0;
+          else if (event.key === "End") next = rows.length - 1;
+          if (next !== null) {
+            event.preventDefault();
+            chooseIndex(next);
+          }
+        }}
+      >
+        <svg viewBox={`0 0 ${FREQUENCY_MAP_W} ${FREQUENCY_MAP_H}`} preserveAspectRatio="none" aria-hidden="true" focusable="false">
+          <line x1="0" x2={FREQUENCY_MAP_W} y1={FREQUENCY_MAP_BASELINE} y2={FREQUENCY_MAP_BASELINE} className="spectrum-grid" />
+          {rows.map((row) => {
+            const values = row.latest.power_bins ?? [];
+            const hasResult = values.length > 0;
+            const nonzero = hasResult ? values.filter((value) => value > 0).length : 0;
+            const max = hasResult ? Math.max(...values) : null;
+            const missing = !hasResult;
+            const zero = hasResult && nonzero === 0;
+            const x = xFor(row.center);
+            const height = hasResult
+              ? Math.max(2, (nonzero / POWER_BIN_COUNT) * FREQUENCY_MAP_BAR_MAX)
+              : 6;
+            const y = FREQUENCY_MAP_BASELINE - height;
+            return (
+              <rect
+                key={row.center}
+                x={x.toFixed(2)}
+                y={y.toFixed(2)}
+                width={width.toFixed(2)}
+                height={height.toFixed(2)}
+                className={missing ? "spectrum-frequency-missing" : zero ? "spectrum-frequency-zero" : "spectrum-frequency-bar"}
+                fillOpacity={missing ? 1 : zero ? 1 : 0.35 + 0.65 * (nonzero / POWER_BIN_COUNT)}
+                data-center={row.center}
+                data-nonzero={hasResult ? nonzero : undefined}
+                data-max={max ?? undefined}
+                data-missing={missing ? "true" : undefined}
+                data-selected={selected === row.center ? "true" : undefined}
+              >
+                <title>{`${freqMHz(row.center)} MHz center · ${missing ? "latest attempt missing" : `${nonzero} nonzero / ${max}`}`}</title>
+              </rect>
+            );
+          })}
+          {selectedRow ? (
+            <>
+              <line
+                x1={xFor(selectedRow.center) + width / 2}
+                x2={xFor(selectedRow.center) + width / 2}
+                y1="20"
+                y2={FREQUENCY_MAP_BASELINE + 8}
+                className="spectrum-frequency-selected"
+              />
+              <text
+                x={xFor(selectedRow.center) + width / 2}
+                y="14"
+                textAnchor={selectedRow.center === minCenter ? "start" : selectedRow.center === maxCenter ? "end" : "middle"}
+                className="spectrum-frequency-selected-label"
+              >{freqMHz(selectedRow.center)} MHz</text>
+            </>
+          ) : null}
+          {ticks.map((row, index) => (
+            <text
+              key={row.center}
+              x={xFor(row.center) + width / 2}
+              y="136"
+              textAnchor={index === 0 ? "start" : index === ticks.length - 1 ? "end" : "middle"}
+              className="spectrum-frequency-tick"
+            >{freqMHz(row.center)}</text>
+          ))}
+        </svg>
+      </div>
+      <div className="spectrum-power-caption">Bar height = nonzero power bins · hollow = missing · click or arrow keys to select</div>
+    </div>
+  );
+}
+
 function CenterActivity({
   sweeps,
   selected,
@@ -360,6 +509,7 @@ function CenterActivity({
   }
   return (
     <section className="spectrum-center-activity" aria-label="Experimental center activity">
+      <CenterFrequencyMap activity={activity} selected={selected} onSelect={onSelect} />
       <div className="spectrum-power-caption">Center activity · latest attempt per center · counts, not dBm</div>
       <div className="table-wrap">
         <table className="data">

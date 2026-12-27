@@ -1406,8 +1406,10 @@ merge snoop and events … airframes renamed Mesh Protocol").** The two halves:
   RSSI/CAD partial snapshots update the current trace and replace the current
   sweep's waterfall row in place; completed sweeps append at the bottom so fixed
   rows scroll history upward. Experimental scans have a selected-center time
-  waterfall and a bounded center-activity table with **Use** actions; rows are
-  keyed by sweep ID, method and center so one cycle's centers cannot collapse.
+  waterfall, an MHz center-frequency activity map (click or arrow keys to select;
+  center-level activity only), and a bounded center-activity table with **Use**
+  actions; rows are keyed by sweep ID, method and center so one cycle's centers
+  cannot collapse.
   Experimental history defaults to 4096 center rows so a selected-center
   waterfall does not flap as old cycles are evicted. Partial snapshots are
   marked `partial`, have no completed cursor, and never enter the completed
