@@ -6,6 +6,7 @@ import {
   stopSpectrum,
   spectrumWsUrl,
   spectrumSweepKey,
+  SPECTRUM_PAGE_SIZE,
   type SpectrumMethod,
   type SpectrumSweep,
   type SpectrumView,
@@ -242,7 +243,7 @@ export function useSpectrum(): SpectrumApi {
     const load = async (since?: number) => {
       const id = ++generation;
       try {
-        const page = await getSpectrum(since, 256);
+        const page = await getSpectrum(since, SPECTRUM_PAGE_SIZE);
         if (closed || id !== generation) return;
         const previousInstance = instanceRef.current;
         if (previousInstance !== null && page.instance !== previousInstance) {
@@ -312,7 +313,7 @@ export function useSpectrum(): SpectrumApi {
       await load(cursorRef.current > 0 ? cursorRef.current : undefined);
       if (closed) return;
       setStatus("connecting");
-      const sock = new WebSocket(spectrumWsUrl(cursorRef.current, 256));
+      const sock = new WebSocket(spectrumWsUrl(cursorRef.current, SPECTRUM_PAGE_SIZE));
       socket = sock;
       sock.onopen = () => {
         if (!closed && socket === sock) setStatus("live");

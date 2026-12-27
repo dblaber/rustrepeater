@@ -3307,7 +3307,14 @@ impl Shared {
             .unwrap_or_else(|p| p.into_inner())
             .plan
             .as_ref()
-            .map(|p| p.history.clamp(16, crate::spectrum::SPECTRUM_CAP))
+            .map(|p| {
+                if sweep.method == "spectral-scan" {
+                    p.experimental_history
+                        .clamp(16, crate::spectrum::EXPERIMENTAL_SPECTRUM_CAP)
+                } else {
+                    p.history.clamp(16, crate::spectrum::SPECTRUM_CAP)
+                }
+            })
             .unwrap_or(crate::spectrum::SPECTRUM_CAP);
         {
             let mut state = self
@@ -3368,7 +3375,18 @@ impl Shared {
             .unwrap_or_else(|p| p.into_inner());
         let oldest = state.sweeps.front().map(|s| s.seq).unwrap_or(0);
         let newest = state.sweeps.back().map(|s| s.seq).unwrap_or(0);
-        let n = n.clamp(1, crate::spectrum::SPECTRUM_CAP);
+        let page_cap = state
+            .plan
+            .as_ref()
+            .map(|p| {
+                if p.method == "spectral-scan" {
+                    crate::spectrum::EXPERIMENTAL_SPECTRUM_CAP
+                } else {
+                    crate::spectrum::SPECTRUM_CAP
+                }
+            })
+            .unwrap_or(crate::spectrum::SPECTRUM_CAP);
+        let n = n.clamp(1, page_cap);
         let rows: Vec<_> = match since {
             Some(cursor) => state
                 .sweeps
@@ -3409,7 +3427,14 @@ impl Shared {
             capacity: state
                 .plan
                 .as_ref()
-                .map(|p| p.history.clamp(16, crate::spectrum::SPECTRUM_CAP))
+                .map(|p| {
+                    if p.method == "spectral-scan" {
+                        p.experimental_history
+                            .clamp(16, crate::spectrum::EXPERIMENTAL_SPECTRUM_CAP)
+                    } else {
+                        p.history.clamp(16, crate::spectrum::SPECTRUM_CAP)
+                    }
+                })
                 .unwrap_or(crate::spectrum::SPECTRUM_CAP),
             truncated: false,
             note: SPECTRUM_NOTE.to_string(),

@@ -34,7 +34,8 @@ sync_word = 9396 # 0x24B4; CAD uses this physical setting
 samples = 4
 dwell_ms = 100
 settle_ms = 60
-history = 128
+history = 128 # RSSI/CAD completed sweeps
+experimental_history = 4096 # center rows; retains multiple 105-center cycles
 method = "both" # rssi, cad, both; spectral-scan is experimental only
 
 # The patched spectral-scan method is deliberately not the default. It needs

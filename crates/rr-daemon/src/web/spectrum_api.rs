@@ -141,6 +141,11 @@ async fn pipe(
 ) {
     let (mut sink, mut incoming) = socket.split();
     let view = api.shared.spectrum_view();
+    let page_cap = if view.plan.method == "spectral-scan" {
+        crate::spectrum::EXPERIMENTAL_SPECTRUM_CAP
+    } else {
+        crate::spectrum::SPECTRUM_CAP
+    };
     if !send(
         &mut sink,
         json!({
@@ -175,7 +180,7 @@ async fn pipe(
         return;
     };
 
-    let backlog = (q.n.unwrap_or(64).min(crate::spectrum::SPECTRUM_CAP as u64) as usize).max(1);
+    let backlog = (q.n.unwrap_or(64).min(page_cap as u64) as usize).max(1);
     // Cursor zero is also the no-`since` case: drain everything retained,
     // including a sweep published between subscribing and this read. A
     // newest-page-only snapshot can omit that sweep when the ring is full.
@@ -357,5 +362,40 @@ mod tests {
         assert!(view.current.is_none());
         assert_eq!(view.sweeps.len(), 1);
         assert_eq!(view.cursor, 1);
+    }
+
+    #[test]
+    fn experimental_history_retains_multiple_center_cycles() {
+        let a = api("");
+        a.shared.spectrum_start(crate::config::SpectrumConf {
+            method: "spectral-scan".into(),
+            ..Default::default()
+        });
+        for i in 0u32..300 {
+            a.shared.push_spectrum(crate::spectrum::SpectrumSweep {
+                seq: 0,
+                sweep_id: 1,
+                ts_ms: u64::from(i),
+                method: "spectral-scan".into(),
+                freq_start_hz: 902_000_000,
+                freq_end_hz: 902_000_000,
+                step_hz: 250_000,
+                bw_khz: 250,
+                sf: 7,
+                sync_word: 0x1424,
+                bins: vec![],
+                power_bins: Some(vec![0; 33]),
+                center_freq_hz: Some(902_000_000 + (i % 105) * 250_000),
+                note: None,
+                partial: false,
+                expected_bins: 0,
+            });
+        }
+        let view = a.shared.spectrum_view();
+        assert_eq!(view.capacity, crate::spectrum::EXPERIMENTAL_SPECTRUM_CAP);
+        assert_eq!(view.sweeps.len(), 300);
+        assert_eq!(view.retained, 300);
+        let (rows, _, _) = a.shared.spectrum_rows(None, 4096);
+        assert_eq!(rows.len(), 300);
     }
 }

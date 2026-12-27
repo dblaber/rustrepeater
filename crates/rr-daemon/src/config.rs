@@ -281,8 +281,11 @@ pub struct SpectrumConf {
     pub settle_ms: u64,
     /// `rssi`, `cad`, `both`, or the explicitly experimental `spectral-scan`.
     pub method: String,
-    /// Completed sweeps retained by the daemon (16–256).
+    /// RSSI/CAD completed sweeps retained by the daemon (16–256).
     pub history: usize,
+    /// Experimental center rows retained by the daemon (16–4096). A default
+    /// 105-center cycle needs more than the RSSI/CAD ring to avoid flapping.
+    pub experimental_history: usize,
     /// Samples per bin for the experimental patched spectral scan.
     pub experimental_samples: u16,
 }
@@ -301,6 +304,7 @@ impl Default for SpectrumConf {
             settle_ms: 60,
             method: "rssi".into(),
             history: 128,
+            experimental_history: crate::spectrum::EXPERIMENTAL_SPECTRUM_CAP,
             experimental_samples: 2048,
         }
     }
