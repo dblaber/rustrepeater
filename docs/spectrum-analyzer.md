@@ -144,10 +144,8 @@ The research and WadaMesh comparison are in
 
 ## Release pin
 
-This feature branch deliberately pins the library repository's
-`feature/spectrum-analyzer` branch in `Cargo.toml` and in both Dockerfiles so the
-daemon and the container's `rmesh` build the same experimental library code.
-That is a development pin, not a release pin. After the library merge request
-merges, move `Cargo.toml`, `Cargo.lock`, `tools/build-bins.sh` inputs and both
-Dockerfiles to the merged ref or release tag together, then rerun CI before
-cutting a release. No real-RF validation is claimed for either measurement path.
+Release v0.5.0 pins the library repository's immutable `v0.5.0` tag in
+`Cargo.toml`, `Cargo.lock` and both Dockerfiles, so the daemon and the
+container's `rmesh` build the same library code. The experimental patched scan
+remains an explicit research opt-in. No real-RF validation is claimed for
+either measurement path.
