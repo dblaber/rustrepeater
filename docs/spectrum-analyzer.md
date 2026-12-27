@@ -9,8 +9,8 @@ carry a cursor.
 ## Start and stop
 
 Use the start button in the open tab on `/spectrum`: **Start RSSI sweep**,
-**Start CAD sweep**, or **Start experimental scan**. Each starts a one-run
-method override without changing the saved config. An empty
+**Start CAD sweep**, or **Start power histogram (experimental)**. Each starts a
+one-run method override without changing the saved config. An empty
 `POST /api/spectrum/start` uses the method already in `[spectrum]`; the CLI form
 is:
 
@@ -22,6 +22,8 @@ rustrepeater spectrum path/to/config.toml --method rssi
 The analyzer owns one radio. Starting it cooperatively stops relaying, flushes
 state and performs the MQTT goodbye before the same-PID exec; **Stop analyzer**
 resumes the previous `run` or `monitor` mode. A `[[radios]]` fabric is refused.
+The scan controls include a collapsed **About this scan** disclosure comparing
+RSSI, CAD, and the experimental power histogram.
 Sends and on-demand adverts are refused in analyzer mode, and a survey cannot be
 started underneath it. A directly launched analyzer with no recorded previous
 mode falls back to `monitor`, never to an unexpected relay run.
@@ -116,8 +118,9 @@ reports a timeout rather than leaving the control disabled forever.
 ## Experimental patched spectral scan
 
 `method = "spectral-scan"` is an explicit research opt-in, never the default.
-The dashboard's **Experimental scan** tab selects a result view and shows its
-**Start experimental scan** button. That button starts a one-run override: the
+The dashboard's **Power histogram (experimental)** tab selects a result view and
+shows its **Start power histogram (experimental)** button. That button starts a
+one-run override: the
 daemon starts `spectrum --method spectral-scan` without changing the saved
 config. To make the method permanent, set `method = "spectral-scan"` in
 `[spectrum]` and restart the analyzer. A config with no `[spectrum]` table uses

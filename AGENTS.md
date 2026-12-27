@@ -1401,8 +1401,8 @@ merge snoop and events … airframes renamed Mesh Protocol").** The two halves:
   `tabOf()` in `nav.ts` makes all of them light the one **Live** nav item and
   the one phone tab. The analyzer's socket and status poller exist only while
   its view is mounted. Each open tab has its own one-run action — **Start RSSI
-  sweep**, **Start CAD sweep**, or **Start experimental scan** — without a
-  confirmation step or config write; the header retains **Stop analyzer**.
+  sweep**, **Start CAD sweep**, or **Start power histogram (experimental)** —
+  without a confirmation step or config write; the header retains **Stop analyzer**.
   RSSI/CAD partial snapshots update the current trace and replace the current
   sweep's waterfall row in place; completed sweeps append at the bottom so fixed
   rows scroll history upward. Experimental scans have a selected-center time
