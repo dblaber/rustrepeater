@@ -54,7 +54,8 @@ sync_word = 9396          # 0x24B4; physical CAD setting
 samples = 4
 dwell_ms = 100
 settle_ms = 60
-history = 128
+history = 128             # RSSI/CAD completed sweeps
+experimental_history = 4096 # experimental center rows; multiple full cycles
 method = "both"           # rssi | cad | both | spectral-scan
 # experimental_samples = 2048
 ```
@@ -63,6 +64,11 @@ method = "both"           # rssi | cad | both | spectral-scan
 explicit no-band spelling, useful when `freqs` is the whole plan. Frequencies
 are sorted and deduplicated. History is bounded and process-local: a mode exec
 starts a new ring rather than presenting old sweeps as new radio settings.
+`experimental_history` defaults to 4096 center rows because an experimental
+cycle emits one row per center; the smaller RSSI/CAD `history` is unchanged.
+This keeps a selected center's waterfall from alternating as old rows are
+evicted. Extremely large plans can still wrap the bounded ring, and the API
+reports truncation rather than hiding it.
 
 The current trace also has a `current` snapshot while a sweep is running. RSSI
 and CAD publish it after each frequency with `partial: true` and

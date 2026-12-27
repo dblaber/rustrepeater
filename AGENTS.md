@@ -1408,8 +1408,10 @@ merge snoop and events … airframes renamed Mesh Protocol").** The two halves:
   rows scroll history upward. Experimental scans have a selected-center time
   waterfall and a bounded center-activity table with **Use** actions; rows are
   keyed by sweep ID, method and center so one cycle's centers cannot collapse.
-  Partial snapshots are marked `partial`, have no completed cursor, and never
-  enter the completed history. The bodies keep every control:
+  Experimental history defaults to 4096 center rows so a selected-center
+  waterfall does not flap as old cycles are evicted. Partial snapshots are
+  marked `partial`, have no completed cursor, and never enter the completed
+  history. The bodies keep every control:
   kind chips, live strip, follow-scroll, clear, re-sync, protocol/kind/decrypted
   filters, retention, ring facts and the packet viewer.
   `events_this_run`/`liveFrom` rules are unchanged. The copy stays short: one

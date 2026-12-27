@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 /// client that falls behind is told to resync instead of receiving an
 /// unbounded backlog.
 pub const SPECTRUM_CAP: usize = 256;
+/// Experimental scans emit one row per center in a cycle. Keep enough rows for
+/// a useful selected-center time waterfall instead of evicting a center between
+/// cycles; RSSI/CAD retain the smaller limit above.
+pub const EXPERIMENTAL_SPECTRUM_CAP: usize = 4096;
 
 /// One frequency point in a swept RSSI or CAD sweep.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +177,12 @@ pub fn validate(conf: &crate::config::SpectrumConf) -> Result<(), String> {
             SPECTRUM_CAP
         ));
     }
+    if !(16..=EXPERIMENTAL_SPECTRUM_CAP).contains(&conf.experimental_history) {
+        return Err(format!(
+            "[spectrum] experimental_history must be 16–{} center rows",
+            EXPERIMENTAL_SPECTRUM_CAP
+        ));
+    }
     if !matches!(
         conf.method.as_str(),
         "rssi" | "cad" | "both" | "spectral-scan"
@@ -240,6 +250,12 @@ mod tests {
         assert!(
             validate(&c).is_err(),
             "the configured history cannot exceed the ring's actual capacity"
+        );
+        c = conf();
+        c.experimental_history = EXPERIMENTAL_SPECTRUM_CAP + 1;
+        assert!(
+            validate(&c).is_err(),
+            "experimental history cannot exceed its center-row ring"
         );
     }
 }

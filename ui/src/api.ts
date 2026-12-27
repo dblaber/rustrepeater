@@ -2183,6 +2183,9 @@ export async function getNoise(windowS?: number): Promise<ConditionView> {
 
 export type SpectrumMethod = "rssi" | "cad" | "both" | "spectral-scan";
 
+/** Matches the daemon's experimental center-row page/retention capacity. */
+export const SPECTRUM_PAGE_SIZE = 4096;
+
 export interface SpectrumConf {
   freqs: number[];
   band: number[] | null;
