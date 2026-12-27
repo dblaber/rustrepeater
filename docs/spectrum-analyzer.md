@@ -81,12 +81,18 @@ the current sweep's row in place; a completed sweep replaces that partial row,
 and later completed sweeps append at the bottom so older history moves upward.
 Partial snapshots never enter the daemon's completed history or advance its
 cursor. Experimental scans also have a selected-center time waterfall: its axis
-is power bins 0–32, not frequency, and colour shows sample counts. A bounded
-**center-activity table** lists the most recent centers, their last successful
-sweep, nonzero/max counts, and a **Use** action for choosing one. The initial
-center is the most recent measured center once, then stays stable. Zero counts
-are baseline ticks; missing values stay missing. The histogram, activity table
-and waterfall label bins 0, 8, 16, 24 and 32.
+is power bins 0–32, not frequency, and colour shows sample counts. A
+**center-frequency activity map** puts every measured center on an MHz axis;
+bar height is the latest attempt's nonzero power-bin count (0–33), with missing
+attempts shown as hollow markers and valid zero results as solid baseline ticks.
+The map is a slider: click or use
+arrow keys to select a center. It shows center-level activity only, never a
+claim that the 33 bins are frequencies. A bounded **center-activity table**
+lists the most recent centers, their last successful sweep, nonzero/max counts,
+and a **Use** action for choosing one. The initial center is the most recent
+measured center once, then stays stable. Zero counts are baseline ticks; missing
+values stay missing. The histogram, activity table and waterfall label bins 0,
+8, 16, 24 and 32.
 
 ## HTTP and websocket
 
