@@ -42,7 +42,7 @@ import {
 } from "../api";
 import { useAuth } from "../context/AuthContext";
 import { useRoute } from "../router";
-import { EXPERIMENTAL } from "../nav";
+import { ScanViewSwitch } from "./ScanViewSwitch";
 import { clock, countdown, formatNumber, rssiDba } from "../format";
 import { PageTitle } from "./PageTitle";
 import { usePoll } from "../hooks/usePoll";
@@ -225,12 +225,10 @@ export function ScanPage() {
         title="Scan"
         summary="Which presets show activity near this radio — receive only, nothing transmits."
       >
-        {/* One group, the shape Channels and Slots use for a head cluster:
-            the marker is the nav table's own constant, so the page says the
-            same words the sidebar and the More sheet say, and `.badge.mono`
-            keeps the operator's exact casing — `.badge` would uppercase it. */}
+        {/* Survey and Spectrum share the Scan head; the status badge stays
+            beside the view switch so the run state remains visible. */}
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          <span className="badge dim mono">{EXPERIMENTAL}</span>
+          <ScanViewSwitch current="survey" />
           <span className={`badge ${scanning ? "teal" : "dim"}`}>
             <Radar size={13} />
             {scanning ? "scanning" : view ? "not scanning" : "no answer"}

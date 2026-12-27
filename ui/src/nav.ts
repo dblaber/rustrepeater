@@ -36,18 +36,12 @@ export interface NavItem {
   icon: NavIcon;
 }
 
-/** Scan is an experimental feature (operator ask). The marker is spelled once
- *  here: the nav label below and the Scan page's own head both read this
- *  constant, so the words cannot drift between the sidebar, the More sheet
- *  and the page. The word is the marker — no tint or glyph carries it alone. */
-export const EXPERIMENTAL = "(Experimental)";
-
 export const NAV: readonly NavItem[] = [
   { to: "/", label: "Overview", short: "Overview", icon: LayoutDashboard },
   { to: "/events", label: "Live", short: "Live", icon: MessagesSquare },
-  // The marker rides the `label` only: `short` never renders for Scan,
-  // because the tab bar maps `TAB_ROUTES` and Scan is not one of the tabs.
-  { to: "/scan", label: `Scan ${EXPERIMENTAL}`, short: "Scan", icon: Radar },
+  // Scan is not one of the phone's bottom tabs; its spectrum view still
+  // resolves here so the sidebar and More sheet show the right section.
+  { to: "/scan", label: "Scan", short: "Scan", icon: Radar },
   { to: "/metrics", label: "Metrics", short: "Metrics", icon: ChartNoAxesGantt },
   { to: "/nodes", label: "Nodes", short: "Nodes", icon: Users },
   { to: "/map", label: "Map", short: "Map", icon: MapPin },
@@ -62,11 +56,11 @@ export const NAV: readonly NavItem[] = [
  *  route outside this set lights More. */
 export const TAB_ROUTES: readonly Route[] = ["/", "/events", "/nodes"];
 
-/** `/snoop`, `/log` and `/spectrum` are deep links into the Live screen, not
- *  sections of their own — so they resolve to the Live tab (and light the Live
- *  nav item) wherever a route has to answer "which section am I in". */
+/** `/snoop` and `/log` are Live views. The old `/spectrum` link and the
+ *  canonical `/scan/spectrum` route both belong to Scan, including on phones
+ *  where Scan is reached through More rather than a bottom tab. */
 export function tabOf(route: Route): Route {
-  return route === "/snoop" || route === "/log" || route === "/spectrum"
-    ? "/events"
-    : route;
+  if (route === "/snoop" || route === "/log") return "/events";
+  if (route === "/spectrum" || route === "/scan/spectrum") return "/scan";
+  return route;
 }

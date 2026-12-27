@@ -1,6 +1,6 @@
 # Spectrum analyzer
 
-The **Live → Spectrum** card is a live, RX-only swept-RSSI/CAD
+The **Scan → Spectrum** card is a live, RX-only swept-RSSI/CAD
 instrument. It is not an IQ/FFT analyzer and it does not claim simultaneous
 band coverage. Each record is a sequential sweep or an explicitly marked
 partial snapshot with a daemon timestamp and sweep ID; completed records also
@@ -8,7 +8,8 @@ carry a cursor.
 
 ## Start and stop
 
-Use the start button in the open tab on `/spectrum`: **Start RSSI sweep**,
+Use the start button in the open tab on `/scan/spectrum` (the legacy `/spectrum`
+URL redirects there): **Start RSSI sweep**,
 **Start CAD sweep**, or **Start power histogram (experimental)**. Each starts a
 one-run method override without changing the saved config. An empty
 `POST /api/spectrum/start` uses the method already in `[spectrum]`; the CLI form
