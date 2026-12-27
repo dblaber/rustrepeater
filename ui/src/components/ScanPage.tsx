@@ -43,6 +43,7 @@ import {
 import { useAuth } from "../context/AuthContext";
 import { useRoute } from "../router";
 import { ScanViewSwitch } from "./ScanViewSwitch";
+import { ScanStatusBadge } from "./ScanStatusBadge";
 import { clock, countdown, formatNumber, rssiDba } from "../format";
 import { PageTitle } from "./PageTitle";
 import { usePoll } from "../hooks/usePoll";
@@ -229,10 +230,7 @@ export function ScanPage() {
             beside the view switch so the run state remains visible. */}
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <ScanViewSwitch current="survey" />
-          <span className={`badge ${scanning ? "teal" : "dim"}`}>
-            <Radar size={13} />
-            {scanning ? "scanning" : view ? "not scanning" : "no answer"}
-          </span>
+          <ScanStatusBadge current="survey" mode={view?.mode} />
         </div>
       </PageTitle>
 

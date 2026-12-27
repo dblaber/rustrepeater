@@ -4,6 +4,7 @@ import { usePoll } from "../hooks/usePoll";
 import { useSpectrum } from "../hooks/useSpectrum";
 import { PageTitle } from "./PageTitle";
 import { ScanViewSwitch } from "./ScanViewSwitch";
+import { ScanStatusBadge } from "./ScanStatusBadge";
 import { SpectrumAnalyzer } from "./SpectrumAnalyzer";
 import "../styles/live.css";
 
@@ -20,7 +21,10 @@ export function ScanSpectrumPage() {
         summary="Spectrum · sequential RX-only sweeps; partial traces update as bins arrive."
         help={<p>Starting the analyzer pauses relaying; stopping resumes the previous mode.</p>}
       >
-        <ScanViewSwitch current="spectrum" />
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <ScanViewSwitch current="spectrum" />
+          <ScanStatusBadge current="spectrum" mode={status?.mode} />
+        </div>
       </PageTitle>
       <SpectrumAnalyzer api={spectrum} radioLink={status?.radio_link} />
     </div>
