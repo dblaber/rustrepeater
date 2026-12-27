@@ -10,6 +10,27 @@ recipe is [`docs/publishing.md`](docs/publishing.md). A tag is immutable once
 pushed: a mistake is a new release, never a moved tag. Each version's full notes
 are in [`docs/releases/`](docs/releases/).
 
+## v0.5.0 — 2026-12-27
+
+The differences are stated against v0.4.0.
+
+- **RX-only spectrum analysis** under **Scan → Spectrum**: sequential RSSI and
+  CAD sweeps, partial progress, bounded completed-sweep history and live
+  websocket updates. Starting the analyzer cooperatively stops relaying and
+  resumes the previous mode when stopped; sends and on-demand adverts are
+  refused while it owns the radio.
+- **Per-mode controls and stable views**: the analyzer has method-specific
+  controls, a stable waterfall and center-activity table, plus a center-frequency
+  activity map. Scan status remains visible across views.
+- **Experimental power histogram**: the patched spectral-scan method is an
+  explicit research opt-in, never the default. Its 33 values are power-bin
+  counts, not frequency bins or calibrated dBm; real-RF validation is still
+  required.
+- **RX LED pulse**: the MeshToad green LED pulses for received packets.
+- **Library release**: rustmesh v0.5.0 adds the experimental SX1262
+  spectral-scan command path and simulator contract. The daemon, both
+  Dockerfiles and the tool install lines now pin that immutable tag.
+
 ## v0.4.0 — 2026-12-24
 
 The differences are stated against v0.3.1.

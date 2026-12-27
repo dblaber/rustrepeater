@@ -407,8 +407,8 @@ permissive library and tool repository: the `rustmesh-*` radio and protocol crat
 GPL daemon and dashboard; the tools are independent and usable in scripts.
 
 ```sh
-cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.3.0 rustmesh-cli
-cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.3.0 rustmesh-spike
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.5.0 rustmesh-cli
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.5.0 rustmesh-spike
 ```
 
 `rmesh` initialises the radio, does one thing, and exits — no daemon or config
@@ -639,8 +639,8 @@ this tree's dependency pin follows the library's `main` branch between releases 
 re-pins to the release tag when one is cut:
 
 ```sh
-cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.3.0 rustmesh-cli   --locked
-cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.3.0 rustmesh-spike --locked
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.5.0 rustmesh-cli   --locked
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.5.0 rustmesh-spike --locked
 rmesh devices
 rspike
 ```

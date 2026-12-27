@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "rr-daemon"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -917,13 +917,13 @@ dependencies = [
 
 [[package]]
 name = "rustmesh-airtime"
-version = "0.3.0"
-source = "git+https://gitlab.com/corruptedstack/rustmesh?branch=feature%2Fspectrum-analyzer#ea172dee8cf0dc13f6369a2396f36aa710433cc3"
+version = "0.5.0"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.5.0#a7bc50d73405a74fbec1f2016246ae6cd5357658"
 
 [[package]]
 name = "rustmesh-ch341"
-version = "0.3.0"
-source = "git+https://gitlab.com/corruptedstack/rustmesh?branch=feature%2Fspectrum-analyzer#ea172dee8cf0dc13f6369a2396f36aa710433cc3"
+version = "0.5.0"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.5.0#a7bc50d73405a74fbec1f2016246ae6cd5357658"
 dependencies = [
  "rusb",
  "thiserror",
@@ -931,8 +931,8 @@ dependencies = [
 
 [[package]]
 name = "rustmesh-meshcore"
-version = "0.3.0"
-source = "git+https://gitlab.com/corruptedstack/rustmesh?branch=feature%2Fspectrum-analyzer#ea172dee8cf0dc13f6369a2396f36aa710433cc3"
+version = "0.5.0"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.5.0#a7bc50d73405a74fbec1f2016246ae6cd5357658"
 dependencies = [
  "aes",
  "base64",
@@ -946,8 +946,8 @@ dependencies = [
 
 [[package]]
 name = "rustmesh-meshtastic"
-version = "0.3.0"
-source = "git+https://gitlab.com/corruptedstack/rustmesh?branch=feature%2Fspectrum-analyzer#ea172dee8cf0dc13f6369a2396f36aa710433cc3"
+version = "0.5.0"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.5.0#a7bc50d73405a74fbec1f2016246ae6cd5357658"
 dependencies = [
  "aes",
  "base64",
@@ -963,8 +963,8 @@ dependencies = [
 
 [[package]]
 name = "rustmesh-radio"
-version = "0.3.0"
-source = "git+https://gitlab.com/corruptedstack/rustmesh?branch=feature%2Fspectrum-analyzer#ea172dee8cf0dc13f6369a2396f36aa710433cc3"
+version = "0.5.0"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.5.0#a7bc50d73405a74fbec1f2016246ae6cd5357658"
 dependencies = [
  "anyhow",
  "rustmesh-airtime",
@@ -976,8 +976,8 @@ dependencies = [
 
 [[package]]
 name = "rustmesh-sim"
-version = "0.3.0"
-source = "git+https://gitlab.com/corruptedstack/rustmesh?branch=feature%2Fspectrum-analyzer#ea172dee8cf0dc13f6369a2396f36aa710433cc3"
+version = "0.5.0"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.5.0#a7bc50d73405a74fbec1f2016246ae6cd5357658"
 dependencies = [
  "rustmesh-airtime",
  "rustmesh-sx1262",
@@ -985,8 +985,8 @@ dependencies = [
 
 [[package]]
 name = "rustmesh-spidev"
-version = "0.3.0"
-source = "git+https://gitlab.com/corruptedstack/rustmesh?branch=feature%2Fspectrum-analyzer#ea172dee8cf0dc13f6369a2396f36aa710433cc3"
+version = "0.5.0"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.5.0#a7bc50d73405a74fbec1f2016246ae6cd5357658"
 dependencies = [
  "anyhow",
  "gpio-cdev",
@@ -996,8 +996,8 @@ dependencies = [
 
 [[package]]
 name = "rustmesh-sx1262"
-version = "0.3.0"
-source = "git+https://gitlab.com/corruptedstack/rustmesh?branch=feature%2Fspectrum-analyzer#ea172dee8cf0dc13f6369a2396f36aa710433cc3"
+version = "0.5.0"
+source = "git+https://gitlab.com/corruptedstack/rustmesh?tag=v0.5.0#a7bc50d73405a74fbec1f2016246ae6cd5357658"
 dependencies = [
  "rustmesh-airtime",
  "thiserror",
