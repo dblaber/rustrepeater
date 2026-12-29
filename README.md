@@ -298,29 +298,31 @@ loop visits slots in order. The same keys are editable in the dashboard.
 ```toml
 [device]
 name = "rustrepeater"
-node_id = "0xDEADBEEF"       # id forwarded packets are stamped with
+# A signed nodeinfo supplies the Meshtastic node number; do not also set node_id.
 
 [radio]
 backend = "ch341"
 [radio.usb]
 port = "5-2.1"               # physical socket: survives replugs and reboots
 
-[slot]                       # primary slot; additional slots use [[slots]]
-name = "longfast"
+[slot]                       # LF20: Meshtastic LongFast, US slot 20
+name = "longfast-us"
 protocol = "meshtastic"
-freq_hz = 906875000          # US LongFast
+freq_hz = 906_875_000
 bw_khz = 250
 sf = 11
 cr = 5
+identities = ["mt-main"]
 # preamble, sync_word, ldro and dwell_ms: derived when unset
 
 [[slots]]
-name = "meshcore-us"
+name = "meshcore-us"         # MeshCore US/Canada standard
 protocol = "meshcore"
-freq_hz = 910525000          # US/Canada standard
+freq_hz = 910_525_000
 bw_khz = 62                  # 62.5 kHz
 sf = 7
 cr = 5
+identities = ["mc-main"]
 
 [channel]                    # Meshtastic channel TX uses
 name = "mychan"              # hashed with the PSK into the header byte
@@ -341,10 +343,41 @@ path_hash = "auto"           # identity's own bytes; absent reads as "auto"
 same_slot = true             # single-radio shape: forward out the air the
                              # frame arrived on
 
+[[identities]]               # one row per identity; ids are unique
+id = "mc-main"
+kind = "mc_advertise"
+enabled = true
+name = "rustrepeater"
+adv_type = "repeater"        # MeshCore advert type
+interval_s = 169200          # 47 h
+key = "~/.config/rustrepeater/mc-identity.key"
+
+[[identities]]
+id = "mt-main"
+kind = "nodeinfo"
+enabled = true
+long_name = "rustrepeater"
+short_name = "RR"
+interval_s = 10800           # 3 h
+key = "~/.config/rustrepeater/mt-identity.key"
+
+[state]
+path = "~/.config/rustrepeater/state.json"  # persistent schedules and seen cache
+
 [web]
 listen = "0.0.0.0:8080"       # LAN dashboard; use 127.0.0.1:8080 for local-only
 admin_password_env = "RR_ADMIN_PASSWORD"
 ```
+
+For multiple named identities, use separate `[[identities]]` rows. Give each row a
+unique `id` and a `kind` (`mc_advertise`, `nodeinfo` or `position`), then assign a
+row to a slot with `identities = ["<id>"]`. A slot carries one identity; an
+unassigned row is dormant. The first enabled, slot-assigned entity of a kind is the
+primary identity, including for `path_hash = "auto"`.
+
+The example enables one MeshCore advert and one Meshtastic nodeinfo. Set
+`enabled = false` on a row to leave it off. `adv_type` is the TOML key for a declared
+MeshCore advert's type; `key` is a path, never key material.
 
 The example listens on all interfaces so a Raspberry Pi dashboard is reachable from
 the LAN; for a local-only source install, use `127.0.0.1:8080`. Keep the admin
@@ -359,8 +392,9 @@ a real one is gitignored. [`configuration.md`](docs/configuration.md) is the
 reference.
 
 **Losing the identity keys matters.** The MeshCore and Meshtastic keypairs are
-created `0600` next to the `[state]` file and never regenerated — that key is the
-node peers know. Back it up; losing it makes you a different node.
+created `0600` beside `[state] path` (or in the per-user config directory when no
+state path is set) and never regenerated — that key is the node peers know. Back
+it up; losing it makes you a different node.
 
 ## Build from source
 
