@@ -305,31 +305,37 @@ backend = "ch341"
 [radio.usb]
 port = "5-2.1"               # physical socket: survives replugs and reboots
 
-[[slots]]
+[slot]                       # primary slot; additional slots use [[slots]]
 name = "longfast"
 protocol = "meshtastic"
 freq_hz = 906875000          # US LongFast
-# sf, bw_khz, cr, preamble, sync_word, dwell_ms: derived from protocol if unset
+bw_khz = 250
+sf = 11
+cr = 5
+# preamble, sync_word, ldro and dwell_ms: derived when unset
 
 [[slots]]
 name = "meshcore-us"
 protocol = "meshcore"
 freq_hz = 910525000          # US/Canada standard
+bw_khz = 62                  # 62.5 kHz
+sf = 7
+cr = 5
 
 [channel]                    # Meshtastic channel TX uses
 name = "mychan"              # hashed with the PSK into the header byte
-psk_b64 = "<b64-psk>"
+psk_b64 = "AAECAwQFBgcICQoLDA0ODw=="  # replace with your channel key
 
 [[mc_channels]]              # MeshCore group channels to decrypt and send on
 name = "mychan"
-secret_b64 = "<b64-secret>"
+secret_b64 = "AAECAwQFBgcICQoLDA0ODw=="  # replace with your group secret
 
 [relay]
 role = "client"              # firmware's rebroadcast timing
 
 [mc_relay]
-# enabled absent = ON; dormant until a MeshCore identity gives the stamp
-# something to resolve to.
+# enabled absent = ON; dormant until a MeshCore identity is assigned to a slot
+# to provide the stamp.
 path_hash = "auto"           # identity's own bytes; absent reads as "auto"
                              # when enabled is absent too
 same_slot = true             # single-radio shape: forward out the air the
