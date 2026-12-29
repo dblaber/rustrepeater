@@ -446,9 +446,14 @@ permissive library and tool repository: the `rustmesh-*` radio and protocol crat
 `rmesh` (`rustmesh-cli`) and `rspike` (`rustmesh-spike`). This repository is the
 GPL daemon and dashboard; the tools are independent and usable in scripts.
 
+The exact pin is declared in `Cargo.toml`'s `[workspace.dependencies]`; `Cargo.lock`
+records the resolved commit. Replace `<rustmesh-tag>` below with that tag. The
+matching page in [`docs/releases/`](docs/releases/) has the commands for a specific
+release.
+
 ```sh
-cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.5.0 rustmesh-cli
-cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.5.0 rustmesh-spike
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag '<rustmesh-tag>' rustmesh-cli
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag '<rustmesh-tag>' rustmesh-spike
 ```
 
 `rmesh` initialises the radio, does one thing, and exits — no daemon or config
@@ -640,7 +645,7 @@ issues against.
 is a read-only mirror kept for CI and GitHub readers; a push to it is the primary's
 mirror job, never a place to commit. The library half it builds on is
 [https://gitlab.com/corruptedstack/rustmesh](https://gitlab.com/corruptedstack/rustmesh),
-pinned to its `v0.5.0` tag.
+with the exact tag or branch declared in `Cargo.toml`.
 
 Everything else is a dependency from the library repository: the eight `rustmesh-*`
 libraries in `Cargo.toml`'s `[workspace.dependencies]` (dual MIT OR Apache-2.0),
@@ -674,12 +679,12 @@ and `AGENTS.md` are written `cargo run -p rustmesh-cli …` / `-p rustmesh-spike
 how the development workspace runs them. In this tree those packages are
 dependencies, so `cargo run -p` and `cargo build -p` cannot reach them; `cargo
 install` puts their binaries on disk and needs the package named, because a `--git`
-source holds two packages with binaries. The install lines and this tree's dependency
-pin both use the `v0.5.0` release tag:
+source holds two packages with binaries. The same `<rustmesh-tag>` substitution
+applies to these `--locked` install commands:
 
 ```sh
-cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.5.0 rustmesh-cli   --locked
-cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag v0.5.0 rustmesh-spike --locked
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag '<rustmesh-tag>' rustmesh-cli   --locked
+cargo install --git https://gitlab.com/corruptedstack/rustmesh --tag '<rustmesh-tag>' rustmesh-spike --locked
 rmesh devices
 rspike
 ```
@@ -712,7 +717,7 @@ Two licences, and this tree holds only one of them:
 | | Licence |
 | --- | --- |
 | **This repository** — the repeater daemon in `crates/rr-daemon` and the dashboard in `ui/` | **GPL-3.0-or-later** ([`LICENSE`](LICENSE)) |
-| **The libraries it builds on** — [https://gitlab.com/corruptedstack/rustmesh](https://gitlab.com/corruptedstack/rustmesh) at `v0.5.0`: the CH341/SX1262/spidev transports, the radio bring-up layer, the simulated chip, the LoRa airtime math, both protocol codecs, and the `rmesh` and `rspike` binaries | **MIT OR Apache-2.0** ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)) |
+| **The libraries it builds on** — [https://gitlab.com/corruptedstack/rustmesh](https://gitlab.com/corruptedstack/rustmesh) at the pin declared in `Cargo.toml`: the CH341/SX1262/spidev transports, the radio bring-up layer, the simulated chip, the LoRa airtime math, both protocol codecs, and the `rmesh` and `rspike` binaries | **MIT OR Apache-2.0** ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)) |
 
 The line is drawn by provenance, not tidiness: relay and rebroadcast policy in the
 daemon (frame eligibility, device-role contention windows, modem-preset table,

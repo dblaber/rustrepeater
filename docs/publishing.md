@@ -44,7 +44,8 @@ longer exists.
    `tag = "vX.Y.Z"` in `Cargo.toml` and both Dockerfiles
    (`ARG LIBS_TAG=vX.Y.Z`, `ARG LIBS_BRANCH=`), regenerate `Cargo.lock`,
    write `docs/releases/vX.Y.Z.md`, commit, push `main`, tag `vX.Y.Z`,
-   push the tag.
+   push the tag. The README deliberately does not duplicate the library tag; it
+   points to `Cargo.toml` and the versioned release notes instead.
 3. **Release pages.** The GitLab tag pipeline creates the GitLab release
    page from `docs/releases/$CI_COMMIT_TAG.md` (`gitlab-release` job; strict
    `^v[0-9]+\.[0-9]+\.[0-9]+$` rule, so only release tags make one). Once the
